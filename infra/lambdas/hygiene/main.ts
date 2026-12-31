@@ -53,6 +53,7 @@ import {
   reconcileQueueGateEffect,
   requireNativeQueueCiEffect,
 } from "./queue-gate.ts";
+import { s3SharedArchives, type SharedArchives } from "./shared-archives.ts";
 import { HYGIENE_API_LOOKUP_BUDGET_MS, HYGIENE_API_WRITE_BUDGET_MS, lookupDeadline, writeDeadline } from "./lookup-budget.ts";
 import { isQueueTip } from "./queue-identity.ts";
 import { isTrainVerdictRequest, trainVerdict, trainVerdictPrs, TRAIN_VERDICT_KIND, type TrainVerdictRequest, type TrainVerdictResult } from "./train-verdict.ts";
@@ -65,6 +66,7 @@ export const OPTIONAL_ENV = [
   "DISCUSSION_QUEUE_URL",
   "VERIFY_MERGE_GROUP_CI",
   "QUEUE_CI_BUCKET",
+  "BASE_ARCHIVE_BUCKET",
   "ORCHESTRATOR_BOT_USER_ID",
   "READ_BROKER_FUNCTION_NAME",
   "TRAIN_VERDICT_ONLY",
@@ -85,6 +87,8 @@ export interface HygienePorts {
   /** Override the broker token source (tests). */
   tokens?: TokenSource;
   queueStore?: QueueCheckpoint["store"];
+  /** Override the shared base archives (tests); production reads BASE_ARCHIVE_BUCKET. */
+  sharedArchives?: SharedArchives;
   fetch?: FetchLike;
   sleep?: (ms: number) => Promise<void>;
   scratchDir?: string;
@@ -126,7 +130,10 @@ export function transientHygieneSkipReason(error: unknown): TransientHygieneSkip
   if (e instanceof Error && e.message === "hygiene: PR head changed during evaluation") return "head-changed";
   if (e instanceof GitHubError) {
     if (e.status === 422 && /diff is taking too long/i.test(e.message)) return "diff-timeout";
-    if (e.status === 502 || e.status === 503 || e.status === 504) return "github-5xx";
+    // 500 too: on 2026-12-24/25 GitHub answered 500 on `POST /check-runs` 123 times in 6 h, each logged as
+    // hygiene.failed. With async retries at 0 the event is dropped either way; the reconciler sweep recovers it,
+    // as for 502-504. Matches the >= 500 rule in adapters.ts, handler.ts and lib/github.ts.
+    if (e.status === 500 || e.status === 502 || e.status === 503 || e.status === 504) return "github-5xx";
   }
   return undefined;
 }
@@ -147,6 +154,7 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
   }
   if (verifyCi && !cfg.QUEUE_CI_BUCKET) throw new Error("hygiene: missing QUEUE_CI_BUCKET");
   const checkpoint = verifyCi ? { bucket: cfg.QUEUE_CI_BUCKET!, store: ports.queueStore ?? new S3ObjectStore() } : undefined;
+  const sharedArchives = ports.sharedArchives ?? (cfg.BASE_ARCHIVE_BUCKET ? s3SharedArchives(new S3ObjectStore(), cfg.BASE_ARCHIVE_BUCKET) : undefined);
   const log = ports.logger ?? makeLogger({ fn: "hygiene" });
   // Effect log events go to the same JSON lines as `log` (message as `msg`, annotations as fields).
   const effectLogs = EffectLogger.layer([EffectLogger.make(({ logLevel, message, fiber }) => {
@@ -173,8 +181,8 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
   const timedSleep = (ms: number) => (times ? times.time("sleep", () => innerSleep(ms)) : innerSleep(ms));
   const lookupBudgetMs = ports.lookupBudgetMs ?? HYGIENE_API_LOOKUP_BUDGET_MS;
   const writeBudgetMs = ports.writeBudgetMs ?? HYGIENE_API_WRITE_BUDGET_MS;
-  // One lookup deadline per evaluation, plus a separate write client whose deadline reserves time after lookups so
-  // a recovered API can still receive pr.opened/sync/checks once the lookup budget is spent.
+  // One lookup deadline per evaluation, plus a separate write client whose budget starts at its first write, so the
+  // writes after a long base-archive load still get their full budget.
   const createTaskApiClients = () => {
     const startedAt = Date.now();
     const common = {
@@ -185,7 +193,7 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
     };
     return {
       lookupApi: new TaskApiClient({ ...common, deadline: lookupDeadline(startedAt, lookupBudgetMs) }),
-      writeApi: new TaskApiClient({ ...common, deadline: writeDeadline(startedAt, lookupBudgetMs, writeBudgetMs) }),
+      writeApi: new TaskApiClient({ ...common, deadline: writeDeadline(writeBudgetMs) }),
     };
   };
   const trustedLoader = new TrustedConfigLoader(cfg.DEFAULT_BRANCH ?? "main", 5 * 60_000, Date.now, ports.scratchDir);
@@ -612,7 +620,7 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
       const { lookupApi: api, writeApi } = createTaskApiClients();
       const gh = new GitHubClient({ tokens, readTokens, repo: cfg.CONTENT_REPO, baseUrl: cfg.GITHUB_API_BASE, fetch: timedFetch("github_http"), sleep: timedSleep, budget });
       const trees = yield* Effect.acquireRelease(
-        Effect.sync(() => new HeadTrees(gh, ports.scratchDir, undefined, steps, headFiles, undefined, { sleep: timedSleep })),
+        Effect.sync(() => new HeadTrees(gh, ports.scratchDir, undefined, steps, headFiles, undefined, { sleep: timedSleep }, sharedArchives)),
         (t) => Effect.sync(() => t.cleanup()),
       );
       // Evaluated as a merge group (head files always read, no open-PR count), never as a queue tip.
@@ -653,7 +661,7 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
       const { lookupApi: api, writeApi } = createTaskApiClients();
       const gh = new GitHubClient({ tokens, readTokens, repo: cfg.CONTENT_REPO, baseUrl: cfg.GITHUB_API_BASE, fetch: timedFetch("github_http"), sleep: timedSleep, budget });
       const trees = yield* Effect.acquireRelease(
-        Effect.sync(() => new HeadTrees(gh, ports.scratchDir, undefined, steps, headFiles, undefined, { sleep: timedSleep })),
+        Effect.sync(() => new HeadTrees(gh, ports.scratchDir, undefined, steps, headFiles, undefined, { sleep: timedSleep }, sharedArchives)),
         (t) => Effect.sync(() => t.cleanup()),
       );
       return yield* Effect.gen(function* () {
@@ -749,7 +757,11 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
                 catch: (e) => e,
               })),
             );
-        log.info("hygiene.done", { delivery: event.delivery, kind: event.kind, ...res, github_calls: gh.used, step_ms: steps.report(), record_cache: { ...treeValidation.records.stats }, rate_limit: gh.rateLimit, calls_by: gh.callsBy, read_refused: Object.keys(gh.readRefused).length ? gh.readRefused : undefined });
+        // rss_mb: the process's resident memory at the end of the run, to see how close a warm instance is to its 10 GB
+        // (41 Runtime.OutOfMemory in 6 h on 2026-12-24/25, which leave no log line of their own).
+        // base_sha / advance_outcome: which base commit(s) the run validated against and how the warm base got there
+        // (hit, identical, advanced:hops=N, behind-ephemeral:hops=N, full-reload:<reason>, group-...).
+        log.info("hygiene.done", { delivery: event.delivery, kind: event.kind, ...res, base_sha: steps.noted("base_sha"), advance_outcome: steps.noted("advance_outcome"), base_reclaim_rss_mb: steps.noted("base_reclaim_rss_mb"), github_calls: gh.used, step_ms: steps.report(), rss_mb: Math.round(process.memoryUsage.rss() / 2 ** 20), record_cache: { ...treeValidation.records.stats }, rate_limit: gh.rateLimit, calls_by: gh.callsBy, read_refused: Object.keys(gh.readRefused).length ? gh.readRefused : undefined });
         return res;
       }).pipe(
         Effect.catch((raw): Effect.Effect<HygieneResult, unknown> => {
@@ -776,7 +788,9 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
             return Effect.succeed({ evaluated: [], closed: [], intake: [], skipped: transient });
           }
           log.error("hygiene.failed", { delivery: event.delivery, kind: event.kind, error: e, github_calls: gh.used, step_ms: steps.report(), calls_by: gh.callsBy, read_refused: Object.keys(gh.readRefused).length ? gh.readRefused : undefined });
-          return Effect.fail(raw); // async invoke: Lambda retries, then the reconciler's sweep catches up (REQ-741)
+          // Async invoke with 0 retries: the event goes to the hygiene async-failures DLQ (2026-12-25) and the
+          // reconciler's resync catches the PR up (REQ-741).
+          return Effect.fail(raw);
         }),
       );
     },

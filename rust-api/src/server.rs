@@ -23,7 +23,7 @@
 //! connection of its own.
 use crate::{
     api_config::Settings, api_workers::{Fault, Hooks, Job, Jobs, Listener, Syncing, Work, start_api_workers}, app::{self, Call, Lane, Stopped, refusal}, autoreview, aws::{Lambda, system_now}, checker::loader,
-    contentsync::{ContentSync, ContentSyncOptions, GitHubContentFetcher, LoadRepo, Log}, context::{App, CallError, Content, Ctx, DiskLoader, Flags, Host, Outbound}, db::{Db, DbOptions, Shared, open_db_with, open_reader},
+    contentsync::{ContentSync, ContentSyncOptions, GitHubContentFetcher, LoadRepo, Log}, context::{App, AssignRound, CallError, Content, Ctx, DiskLoader, Flags, Host, Outbound}, db::{Db, DbOptions, Shared, open_db_with, open_reader},
     github::{GITHUB_TIMEOUT, HttpGitHubClient}, http_boundary::{self as http, INTERNAL_BODY_LIMIT, PUBLIC_BODY_LIMIT, RawRequest, Reply}, http_client::{Http, Stop},
     issuefiler::{Broker, BrokerIssueFiler, ISSUE_FILER_TIMEOUT, ReadCredential}, js, mutation_boundary::{Door, at_the_door}, leases::{self, apply_worker_outage_grace}, links, people::record_throughput_changes, pr_reconcile::{self, CheckedAt, GitHubPullReader, reconcile_prs},
     snapshot::export_data, snapshot_service::SnapshotService, tasks::import_repo, prepared, turns::{self, Class, Turns, class_of}, util::{ApiError, Category, Error, Res},
@@ -260,10 +260,13 @@ impl Server {
         refusal(&call.c, ApiError::new(Category::Unavailable, reason).into())
     }
 
-    /// The answer to a write that cannot wait any longer.
-    fn busy(&self, call: &Call) -> Reply {
+    /// The answer to a write that cannot wait any longer. For the live status, the `class` it waited in, if it came that far, and
+    /// `why`: "door" (no connection for the checks before the writer), "repeat" (too many repeats of its key wait, or the first of them
+    /// took too long), "class-full" (no place in its class), "turn" (no turn in time), "writer" (its turn came, but a job had the
+    /// writer, or its time was over before it could begin) or "prepare" (it waited for the knowledge atlas).
+    fn busy(&self, call: &Call, class: Option<Class>, why: &'static str) -> Reply {
         let p = self.turns.pressure();
-        let (_, retry) = self.app.record_write_refusal(p.saturated, p.waiting);
+        let (_, retry) = self.app.record_write_refusal_of(class, why, p.saturated, p.waiting);
         refusal(&call.c, turns::busy_with(retry).into())
     }
 
@@ -274,7 +277,7 @@ impl Server {
             None => tokio::time::Instant::now() + DOOR_TIME,
         };
         let permit = tokio::select! { biased; () = self.stop.wait() => return Err(self.aborted(&call, "request-aborted")), p = timeout_at(wait, self.at_doors.acquire()) => p };
-        let Ok(Ok(permit)) = permit else { return Err(self.busy(&call)) };
+        let Ok(Ok(permit)) = permit else { return Err(self.busy(&call, None, "door")) };
         permit.forget();
         let (this, permit) = (self.clone(), Permit(self.clone(), |s| &s.at_doors));
         let out = spawn_blocking(move || {
@@ -296,8 +299,29 @@ impl Server {
             let (this, permit) = (self.clone(), Permit(self.clone(), |s| &s.reads));
             let read = spawn_blocking(move || {
                 // From here on it runs to its end, whatever the client does, and the shutdown waits for it.
-                let _held = permit;
-                (this.app.read(call, waited_out, this.reader()), active)
+                // Release the `reads` pool permit whenever a reader-lane handler runs an outbound call in `Db::released`
+                // (e.g., `POST /api/v1/auth/device/poll`) so concurrent outbound polls never starve other reads (#131707).
+                let slot = std::rc::Rc::new(std::cell::RefCell::new(Some(permit)));
+                let slot_rel = slot.clone();
+                let slot_acq = slot.clone();
+                let srv = this.clone();
+                let rt = Handle::current();
+                let db = this.reader().with_permit_hooks(
+                    move || {
+                        let _ = slot_rel.borrow_mut().take();
+                    },
+                    move || {
+                        if rt.block_on(srv.reads.acquire()).map(|p| p.forget()).is_ok() {
+                            *slot_acq.borrow_mut() = Some(Permit(srv.clone(), |s| &s.reads));
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                );
+                let out = (this.app.read(call, waited_out, db), active);
+                drop(slot);
+                out
             });
             let latch = match read.await {
                 Ok((Ok(reply), _)) => return reply,
@@ -313,14 +337,50 @@ impl Server {
         }
     }
 
+    /// Runs `github::startDeviceFlow` off-writer before entering `Class::Other` for the fast local insert (#131707).
+    async fn device_start(self: &Arc<Self>, call: Call, active: Active, until: tokio::time::Instant) -> Reply {
+        // Fail fast before calling GitHub when `Class::Other` admission is already saturated.
+        let Some(probe) = self.turns.admit(Class::Other) else { return self.busy(&call, Some(Class::Other), "class-full") };
+        drop(probe);
+        let permit = tokio::select! {
+            biased;
+            () = self.stop.wait() => return self.aborted(&call, "request-aborted"),
+            p = timeout_at(until, WritePermit::get(self)) => match p {
+                Ok(Some(p)) => p,
+                _ => return self.busy(&call, Some(Class::Other), "turn"),
+            },
+        };
+        let (app, request_id) = (self.app.clone(), call.c.request_id.clone());
+        let prefetched = spawn_blocking(move || {
+            let _held = permit;
+            crate::auth::prefetch_device_start(&app, &request_id)
+        });
+        match prefetched.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return refusal(&call.c, e),
+            Err(_) => return failed(),
+        }
+        struct ClearStart<'a>(&'a App, &'a str);
+        impl Drop for ClearStart<'_> {
+            fn drop(&mut self) {
+                crate::auth::clear_prefetched_device_start(self.0, self.1);
+            }
+        }
+        let req_id = call.c.request_id.clone();
+        let _cleanup = ClearStart(&self.app, &req_id);
+        self.write(Class::Other, call, active, until).await
+    }
+
     /// Answers a request on the writer when its turn comes, sharing one pre-execution `until` deadline across all
     /// wait/prepare rounds so multi-round waits return `503 writes-overloaded` cleanly well below `IDLE` (#59497).
     async fn write(self: &Arc<Self>, class: Class, mut call: Call, mut active: Active, until: tokio::time::Instant) -> Reply {
         // Held until the answer, or until the client is gone: it counts whatever the request waits for.
-        let Some(admitted) = self.turns.admit(class) else { return self.busy(&call) };
+        let Some(admitted) = self.turns.admit(class) else { return self.busy(&call, Some(class), "class-full") };
         let admitted = Arc::new(admitted);
         let entered = std::time::Instant::now();
-        let wait_label = match class { Class::Quick => "quick", Class::Assign => "assign", Class::Other => "other" };
+        let wait_label = class.label();
+        // For the live status: when the present round began, and how long the request waited for `prepare` before it.
+        let (mut round_began, mut prepared_ms) = (entered, None);
         // Content that comes in while it waits has to be prepared again. After the last round the request does that itself.
         for round in 0.. {
             let waited = timeout_at(until, async {
@@ -336,7 +396,7 @@ impl Server {
                 () = self.stop.wait() => return self.aborted(&call, "request-aborted"),
                 w = waited => w,
             };
-            let Ok(Some((turn, permit))) = waited else { return self.busy(&call) };
+            let Ok(Some((turn, permit))) = waited else { return self.busy(&call, Some(class), "turn") };
             let lock_deadline = until.into_std();
             let (this, admitted) = (self.clone(), admitted.clone());
             let out = spawn_blocking(move || {
@@ -345,9 +405,10 @@ impl Server {
                 // Issue #118161: bound writer acquisition by the request deadline so a background writer stall
                 // never lets a write mutate the DB after the caller/CDN already timed out.
                 let held = Db::try_hold_in_turn_class(&this.writer, &this.turns, class, turn, lock_deadline);
-                this.app.note_writer_wait(wait_label, entered.elapsed().as_millis() as u64);
+                let assign = (class == Class::Assign && held.is_some()).then(|| AssignRound { turn_ms: round_began.elapsed().as_millis() as u64, prepare_ms: prepared_ms });
+                this.app.note_writer_wait(wait_label, entered.elapsed().as_millis() as u64, assign);
                 let Some(mut db) = held else {
-                    return Ok(this.busy(&call));
+                    return Ok(this.busy(&call, Some(class), "writer"));
                 };
                 if class == Class::Assign && round < 3 {
                     let ctx = this.app.ctx(db);
@@ -362,15 +423,15 @@ impl Server {
                     // A failure is left to the request, which then sweeps inline.
                     let swept = leases::sweep_ahead_of_request(&ctx, &make_reader).unwrap_or(false);
                     let held = started.elapsed().saturating_sub(ctx.db.released_duration()).as_millis() as u64;
-                    let Some(d) = ctx.into_db() else { return Ok(this.busy(&call)) };
+                    let Some(d) = ctx.into_db() else { return Ok(this.busy(&call, Some(class), "writer")) };
                     db = d;
                     if swept {
                         this.app.note_writer_hold("http-sweep", held);
                     }
                 }
-                if std::time::Instant::now() >= lock_deadline {
+                if db.reacquire_timed_out() || std::time::Instant::now() >= lock_deadline {
                     drop(db);
-                    return Ok(this.busy(&call));
+                    return Ok(this.busy(&call, Some(class), "writer"));
                 }
                 let reply = this.app.answer_timed(call, db);
                 drop(active);
@@ -379,31 +440,45 @@ impl Server {
             match out.await {
                 Ok(Ok(reply)) => return reply,
                 Ok(Err(unprepared)) => (call, active) = unprepared,
-                Err(_) => return failed(),
+                Err(_) => {
+                    self.app.record_write_internal_error();
+                    return failed();
+                }
             }
             // It needs a reader. When the public reads have them all for that long, the client can come again.
+            let parked = std::time::Instant::now();
             if timeout_at(until, self.prepare()).await.is_err() {
-                return self.busy(&call);
+                return self.busy(&call, Some(class), "prepare");
             }
+            (round_began, prepared_ms) = (std::time::Instant::now(), Some(parked.elapsed().as_millis() as u64));
         }
         unreachable!()
     }
 
     /// `prepare` beside everything else, unless the server stops. The shutdown waits for it.
     fn prepare_soon(self: Arc<Self>, runtime: &Handle) {
+        runtime.spawn(self.prepare_tracked());
+    }
+
+    /// `prepare`, unless the server stops, for whoever waits for it. The shutdown waits for it too.
+    fn prepare_tracked(self: Arc<Self>) -> BoxFuture<'static, ()> {
         let active = Active::enter(&self.active);
-        if !self.stop.stopped() {
-            runtime.spawn(async move { self.prepare().await; drop(self); drop(active) });
+        if self.stop.stopped() {
+            return async {}.boxed();
         }
+        async move { self.prepare().await; drop(self); drop(active) }.boxed()
     }
 
     /// Builds on a reader what assignments and the sweep would build on the writer. A failure shows there.
     async fn prepare(self: &Arc<Self>) {
         let _one = self.preparing.lock().await;
+        // Not a heavy turn: Assign requests wait for this (`write`), and behind a content sync they ran out of time and built the
+        // atlas on the writer instead (2026-12-23). It is recorded in the memory watch all the same.
         let Ok(permit) = self.reads.acquire().await.map(|p| p.forget()).map(|()| Permit(self.clone(), |s| &s.reads)) else { return };
         let this = self.clone();
         let _ = spawn_blocking(move || {
             let _held = permit;
+            let _job = this.app.heavy_job("prepare");
             let _ = prepared::prepare(&this.app.ctx(this.reader()));
         }).await;
     }
@@ -474,15 +549,19 @@ impl Server {
         }
         // A request that repeats another waits for that one here, without a place at the writer.
         while let (None, Some(who)) = (&call.c.claim, &call.identity) {
-            let repeat = match at_the_door(&self.app, &call.c, who) { Door::Open(claim) => { call.c.claim = claim; break } Door::Wait(repeat) => repeat, Door::Full => return sent(self.busy(&call)) };
+            let repeat = match at_the_door(&self.app, &call.c, who) { Door::Open(claim) => { call.c.claim = claim; break } Door::Wait(repeat) => repeat, Door::Full => return sent(self.busy(&call, None, "repeat")) };
             call.c.claim = tokio::select! {
                 biased;
                 () = self.stop.wait() => return sent(self.aborted(&call, "request-aborted")),
-                w = timeout_at(until, repeat.wait()) => match w { Ok(claim) => claim, Err(_) => return sent(self.busy(&call)) },
+                w = timeout_at(until, repeat.wait()) => match w { Ok(claim) => claim, Err(_) => return sent(self.busy(&call, None, "repeat")) },
             };
         }
         sent(if app::lane(&self.app, &call) == Lane::Write {
-            self.write(class_of(call.route.method, call.route.path), call, active, until).await
+            if call.route.method == "POST" && call.route.path == "/api/v1/auth/device/start" {
+                self.device_start(call, active, until).await
+            } else {
+                self.write(class_of(call.route.method, call.route.path), call, active, until).await
+            }
         } else {
             self.read(call, active, until).await
         })
@@ -733,11 +812,19 @@ fn job(server: &Arc<Server>, name: &'static str, log: &Log, run: impl Fn(&Ctx) -
 
 /// Writes the export beside the requests: it reads every table and takes seconds. A throughput change that it finds missing in the
 /// audit log is written after it, as with the snapshot, and is in the next export.
+/// How long the export waits for its turn among the heavy jobs before it skips a run. The next run is 15 minutes later.
+const EXPORT_WAIT: Duration = Duration::from_secs(300);
+
 fn export_job(server: &Arc<Server>, dir: PathBuf, db: PathBuf) -> Job {
     let (server, dir, db) = (server.clone(), Arc::new(dir), Arc::new(db));
     Arc::new(move || {
         let (server, dir, db) = (server.clone(), dir.clone(), db.clone());
         let run = move || -> Res {
+            let waiting = Instant::now();
+            let Some(_turn) = server.app.heavy_turn_blocking("export", || server.stop.stopped() || waiting.elapsed() > EXPORT_WAIT) else {
+                eprintln!("{{\"msg\":\"export.deferred\",\"reason\":\"another heavy job\"}}");
+                return Ok(());
+            };
             let ctx = server.app.ctx(Db::hold_reader(&open_reader(&db)?));
             let ctx = ctx.deferring_throughput_audit(ctx.now());
             export_data(&ctx, &dir, 1000)?;
@@ -759,7 +846,7 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
     let bye = |name: &str| log(&format!("task api shutting down ({name})"));
     let stop = Stop::default();
     let (hooks, kicks) = Hooks::new();
-    let ssr_assets_base = s.outside.ssr_assets_base.clone();
+    let ssr_assets = s.outside.ssr_assets.take();
     let ssr_assets_proxy = s.outside.proxy.clone();
     let (clients, fetcher) = clients(&mut s, &stop, &hooks, &log)?;
     let s = Arc::new(s);
@@ -775,6 +862,10 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
         let root = &s.repo_root;
         if let Some(sync) = &s.content_sync && std::fs::create_dir_all(&sync.state_dir).is_err() {
             hook("ALERT content-sync-failed {\"msg\":\"content-sync.state_dir_unavailable\"}");
+        }
+        // Beside the database: a disk that is there and that the service may write to.
+        if let Some(dir) = s.db_path.parent().filter(|d| d.is_dir()) {
+            crate::checker::shelf::set_dir(dir);
         }
         let writer = open_db_with(Some(&s.db_path), DbOptions { wal_autocheckpoint: s.sqlite_wal_autocheckpoint }).map_err(shown)?;
         // Capped at 8 by default so reader connections do not oversubscribe CPU/memory on larger hosts; SQLITE_READERS overrides.
@@ -795,6 +886,8 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
             crate::node_ssr::load_ssr_assets_from_file(&app, path);
         }
         links::watch(&app, &writer, |_| {});
+        crate::memory_watch::start(&app, Some(s.db_path.with_file_name("memory-trail.json")));
+        let startup = app.heavy_job("startup-import");
         let repo = load(root, None)?;
         {
             let ctx = app.ctx(Db::hold(&writer));
@@ -802,6 +895,7 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
             import_repo(&ctx, "startup", "system:import", Some(repo.into()), settle).map_err(shown)?;
             let _ = links::kept(&ctx);
         }
+        drop(startup);
         let readers = (0..readers).map(|_| reader()).collect::<Result<_, _>>()?;
         // Unless READ_WORKERS=0: snapshots are built beside the requests, over a reader of their own.
         if s.snapshots_aside {
@@ -828,8 +922,8 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
     });
     if let Some(sync) = &content_sync {
         let _ = clients.content_sync.set(Arc::downgrade(sync));
-        let (server, runtime) = (Arc::downgrade(&server), Handle::current());
-        let _ = sync.imported.set(Box::new(move || if let Some(server) = server.upgrade() { server.prepare_soon(&runtime) }));
+        let server = Arc::downgrade(&server);
+        let _ = sync.imported.set(Box::new(move || match server.upgrade() { Some(server) => server.prepare_tracked(), None => async {}.boxed() }));
     }
     // The worker's first sweep tick comes one interval after start, but next/claim/heartbeat sweep on demand. Extend the leases
     // for the downtime before listening so no request expires them without the grace (#28884). Fail-open on purpose: a failure
@@ -843,7 +937,7 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
     server.clone().prepare_soon(&Handle::current());
     let reviews = s.auto_review.is_some();
     let (checked, stopping, line) = (Mutex::new(CheckedAt::default()), stop.clone(), log.clone());
-    let (dispatch_stop, dispatch_reader, resettled, resettle_log) = (stop.clone(), server.clone(), server.clone(), log.clone());
+    let (dispatch_stop, dispatch_reader, resettled, resettle_reader, resettle_log) = (stop.clone(), server.clone(), server.clone(), server.clone(), log.clone());
     let jobs = Jobs {
         sweep: {
             let sweep_reader = server.clone();
@@ -858,7 +952,13 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
             let make_reader = || dispatch_reader.reader();
             autoreview::dispatch_with_reader(ctx, &|| dispatch_stop.stopped(), Some(&make_reader)).map(drop)
         })),
-        resettle: reviews.then(|| Arc::new(move |id: String| job(&resettled, "auto-review-resettle", &resettle_log, move |ctx| autoreview::resettle(ctx, &id).map(drop))()) as Arc<dyn Fn(String) -> Work + Send + Sync>),
+        resettle: reviews.then(|| Arc::new(move |id: String| {
+            let from = resettle_reader.clone();
+            job(&resettled, "auto-review-resettle", &resettle_log, move |ctx| {
+                let make_reader = || from.reader();
+                autoreview::resettle_with_reader(ctx, &id, Some(&make_reader)).map(drop)
+            })()
+        }) as Arc<dyn Fn(String) -> Work + Send + Sync>),
         content_sync: content_sync.clone().map(|c| Arc::new(Synced(c)) as Arc<dyn Syncing>),
         content_interval_seconds: s.content_sync.as_ref().and_then(|c| c.interval_seconds),
         export_data: s.export_dir.clone().map(|dir| export_job(&server, dir, s.db_path.clone())),
@@ -866,8 +966,8 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
         reconcile_interval_seconds: Some(pr_reconcile::INTERVAL_SECONDS as f64),
         log: log.clone(),
     };
-    if let Some(base) = ssr_assets_base {
-        crate::node_ssr::spawn_ssr_assets_poller(server.app.clone(), base, ssr_assets_proxy, stop.clone());
+    if let Some(source) = ssr_assets {
+        crate::node_ssr::spawn_ssr_assets_poller(server.app.clone(), source, ssr_assets_proxy, log.clone(), stop.clone());
     }
     let workers = start_api_workers(jobs, listener.clone(), (hooks, kicks), stop);
     log(&format!("task api listening on {}:{}", s.hostname, listener.addr.port()));

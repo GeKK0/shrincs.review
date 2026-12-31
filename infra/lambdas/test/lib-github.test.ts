@@ -421,6 +421,58 @@ describe("GitHubClient", () => {
     await expect(gh.enqueuePullRequest("PR_node")).rejects.toThrow(/UNPROCESSABLE/);
   });
 
+  it("tolerates GraphQL NOT_FOUND errors for null fields only when allowNotFoundNulls is set", async () => {
+    let payload: unknown = {
+      data: { repository: { object: { f0: { mode: 0o100644 }, f1: null } } },
+      errors: [{ type: "NOT_FOUND", path: ["repository", "object", "f1"], message: "Could not resolve file for path 'missing.md'." }],
+    };
+    const { gh } = client([(r) => (r.url.pathname === "/graphql" ? jsonResponse(payload) : undefined)]);
+    const query = "query { repository(owner: \"a\", name: \"b\") { object(oid: \"c\") { ... on Commit { f0: file(path: \"a\") { mode } f1: file(path: \"b\") { mode } } } } }";
+
+    // Default behavior remains strict and rejects NOT_FOUND.
+    await expect(gh.graphql(query)).rejects.toMatchObject({ name: "GitHubError", graphqlType: "NOT_FOUND" });
+    // Opt-in accepts NOT_FOUND whose path resolves to null in data.
+    await expect(gh.graphql(query, {}, { allowNotFoundNulls: true })).resolves.toEqual({
+      repository: { object: { f0: { mode: 0o100644 }, f1: null } },
+    });
+
+    // Mixed NOT_FOUND + RATE_LIMITED still fails closed and preserves graphqlType = "RATE_LIMITED".
+    payload = {
+      data: { repository: { object: { f0: null } } },
+      errors: [
+        { type: "NOT_FOUND", path: ["repository", "object", "f0"], message: "missing" },
+        { type: "RATE_LIMITED", message: "API rate limit exceeded" },
+      ],
+    };
+    await expect(gh.graphql(query, {}, { allowNotFoundNulls: true })).rejects.toMatchObject({
+      name: "GitHubError",
+      graphqlType: "RATE_LIMITED",
+    });
+
+    // NOT_FOUND whose path does not point to null, or without a path, or with null data still fails closed.
+    for (const bad of [
+      {
+        data: { repository: { object: { f0: { mode: 0o100644 } } } },
+        errors: [{ type: "NOT_FOUND", path: ["repository", "object", "f0"], message: "not null" }],
+      },
+      {
+        data: { repository: { object: { f0: null } } },
+        errors: [{ type: "NOT_FOUND", path: ["repository", "object", "f9"], message: "missing key" }],
+      },
+      {
+        data: { repository: { object: { f0: null } } },
+        errors: [{ type: "NOT_FOUND", message: "no path" }],
+      },
+      {
+        data: null,
+        errors: [{ type: "NOT_FOUND", path: ["repository", "object", "f0"], message: "null data" }],
+      },
+    ]) {
+      payload = bad;
+      await expect(gh.graphql(query, {}, { allowNotFoundNulls: true })).rejects.toBeInstanceOf(GitHubError);
+    }
+  });
+
   it("budgets GraphQL query retries with the main token, identical POST bytes and manual redirects", async () => {
     const sends: RequestInit[] = [];
     const { gh, sleeps } = client([], {

@@ -16,16 +16,30 @@ import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 // checkpointed; any other failure of one redelivery is logged + counted and retried next run, and a broken broker
 // (invoke error) stops this run's redeliveries. The run always finishes (checkpoint, re-sync) and only then throws
 // ReconcilerRunError if anything failed, so the `-errors` alarm still means "redelivery/re-sync is not working".
-import { RedeliveryRefusedError, type HookDelivery, type ReconcilerCheckpoint, type ReconcilerDeps, type ResyncFailureState } from "./ports.ts";
+import { RedeliveryRefusedError, type HookDelivery, type MissingGatePull, type ReconcilerCheckpoint, type ReconcilerDeps, type ResyncFailureState } from "./ports.ts";
 
 export const UNVERIFIED_LABEL = "hygiene:lease-unverified";
 export const AUTHOR_UNVERIFIED_LABEL = "hygiene:author-unverified";
 /** Labels whose open PRs are re-evaluated when the Task API answers again. */
 export const UNVERIFIED_LABELS: readonly string[] = [UNVERIFIED_LABEL, AUTHOR_UNVERIFIED_LABEL];
-/** Maximum GitHub issues pages walked in a resync pass (matches broker's page clamp). */
+/** Per-label page clamp enforced by broker-reconciler (10 × 100 = 1,000 issues per label). */
 export const MAX_ISSUE_PAGES = 10;
-/** Default cooldown before re-triggering hygiene for the same lease-unverified PR. */
+/** Default total GitHub issues pages walked across hold labels in a resync pass (covers all 10 broker pages per label). */
+export const DEFAULT_MAX_ISSUE_PAGES = MAX_ISSUE_PAGES * UNVERIFIED_LABELS.length;
+/** Default cooldown before re-triggering hygiene for the same held PR in steady state. */
 export const DEFAULT_RESYNC_COOLDOWN_MS = 30 * 60_000;
+/** Shortened post-recovery cooldown (also the production Lambda default) so outage-wave hold backlogs drain promptly. */
+export const POST_RECOVERY_RESYNC_COOLDOWN_MS = 10 * 60_000;
+/** Default grace window after PR update before missing-gate backfill triggers hygiene. */
+export const DEFAULT_MISSING_GATE_GRACE_MS = 5 * 60_000;
+/** Default per-(PR, head_sha) cooldown between missing-gate backfill hygiene invokes. */
+export const DEFAULT_MISSING_GATE_COOLDOWN_MS = 15 * 60_000;
+/** Default cap on missing-gate PRs backfilled to hygiene per reconciler run. */
+export const DEFAULT_MAX_MISSING_GATE_PER_RUN = 100;
+/** Default cap on open-PR pages walked during missing-gate backfill per run. */
+export const DEFAULT_MAX_MISSING_GATE_PAGES = 10;
+/** Default concurrency for async hygiene dispatches during missing-gate backfill. */
+export const MISSING_GATE_CONCURRENCY = 5;
 /** Failed dispatches for one PR before retrying backs off instead of holding its listing page every run. */
 export const RESYNC_FAILURE_BACKOFF_AFTER = 2;
 /** Ceiling for the failure retry backoff (the first backoff equals the resync cooldown). */
@@ -42,6 +56,8 @@ export interface ReconcilerResult {
   pending_redeliveries: number;
   redelivered: string[];
   resynced: number[];
+  /** Open non-draft PRs past the grace window with zero `shrincs-gate` runs that were backfilled to hygiene. */
+  missing_gate_backfilled: number[];
   api_reachable: boolean;
   truncated: boolean;
   /** Redeliveries GitHub refused for good (checkpointed, not retried). */
@@ -101,6 +117,16 @@ function resyncEvent(pr: number, now: Date): NormalizedEvent {
   };
 }
 
+function missingGateEvent(p: MissingGatePull, now: Date): NormalizedEvent {
+  return {
+    kind: "pull_request.synchronize", delivery: `reconciler-gate-${p.number}-${now.getTime()}`, repo: null, sender: { id: null, login: null },
+    pr: {
+      number: p.number, head_sha: p.head_sha, base_ref: p.base_ref ?? "", head_ref: p.head_ref ?? "", head_repo: null,
+      title: "", author_id: 0, author_login: "", state: "open", merged: false, merge_commit_sha: null,
+    },
+  };
+}
+
 /** One run; throws ReconcilerRunError (after saving the checkpoint and doing the re-sync) when anything failed. */
 export function reconcile(d: ReconcilerDeps): Promise<ReconcilerResult> {
   return Effect.runPromise(Effect.flatMap(reconcileRun(d), (res) =>
@@ -155,7 +181,7 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
   const error = d.error ?? d.log;
   const res: ReconcilerResult = {
     deliveries_scanned: 0, delivery_scan_truncated: false, pending_redeliveries: 0,
-    redelivered: [], resynced: [], api_reachable: false, truncated: false, redeliver_refused: 0, redeliver_failed: 0, errors: [],
+    redelivered: [], resynced: [], missing_gate_backfilled: [], api_reachable: false, truncated: false, redeliver_refused: 0, redeliver_failed: 0, errors: [],
   };
   const cp = parseCheckpoint(yield* port(() => d.checkpoint.getObject()));
   const resyncedMap = (cp.resynced ??= {});
@@ -227,9 +253,14 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
       }
     }
     res.api_reachable = reachable;
+    if (!res.api_reachable) {
+      cp.api_was_down = true;
+    }
     if (res.api_reachable) {
-      const maxIssuePages = c.maxIssuePages ?? MAX_ISSUE_PAGES;
-      const cooldownMs = c.resyncCooldownMs ?? DEFAULT_RESYNC_COOLDOWN_MS;
+      const recoveredFromOutage = cp.api_was_down === true;
+      if (recoveredFromOutage) delete cp.api_was_down;
+      const maxIssuePages = c.maxIssuePages ?? DEFAULT_MAX_ISSUE_PAGES;
+      const cooldownMs = c.resyncCooldownMs ?? (recoveredFromOutage ? POST_RECOVERY_RESYNC_COOLDOWN_MS : DEFAULT_RESYNC_COOLDOWN_MS);
       const failureBackoffBaseMs = cooldownMs > 0 ? cooldownMs : DEFAULT_RESYNC_COOLDOWN_MS;
       const seenPrs = new Set<number>();
       const placements = new Map<number, { label: string; page: number }[]>();
@@ -360,7 +391,7 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
                 finishedForward.set(label, true);
                 forwardPages.set(label, 1);
               } else if (page >= MAX_ISSUE_PAGES) {
-                // The broker clamps requests to MAX_ISSUE_PAGES; wrap to page 1 next run instead of looping on it.
+                // The broker clamps requests to MAX_ISSUE_PAGES per label; wrap to page 1 next run instead of looping on it.
                 finishedForward.set(label, true);
                 pageCap = true;
                 forwardPages.set(label, 1);
@@ -464,6 +495,100 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
     }
   });
 
+  const backfillMissingGates = Effect.gen(function* () {
+    const listMissingGate = d.broker.listOpenPullsForGateBackfill;
+    if (!listMissingGate) return;
+    if (d.remainingMs && d.remainingMs() < 25_000) {
+      res.truncated = true;
+      return;
+    }
+    const maxPages = c.maxMissingGatePages ?? DEFAULT_MAX_MISSING_GATE_PAGES;
+    const maxPerRun = c.maxMissingGatePerRun ?? DEFAULT_MAX_MISSING_GATE_PER_RUN;
+    const graceMs = c.missingGateGraceMs ?? DEFAULT_MISSING_GATE_GRACE_MS;
+    const cooldownMs = c.missingGateCooldownMs ?? DEFAULT_MISSING_GATE_COOLDOWN_MS;
+    const concurrency = Math.max(1, c.missingGateConcurrency ?? MISSING_GATE_CONCURRENCY);
+    const rawBackfilled = cp.missing_gate_backfilled;
+    const backfilledMap: Record<string, string> =
+      rawBackfilled && typeof rawBackfilled === "object" && !Array.isArray(rawBackfilled) ? rawBackfilled : {};
+    const atMs = (value: unknown) => {
+      const n = typeof value === "string" ? Date.parse(value) : NaN;
+      return Number.isFinite(n) ? n : 0;
+    };
+    let page = typeof cp.missing_gate_page === "number" && Number.isInteger(cp.missing_gate_page) && cp.missing_gate_page >= 1
+      ? cp.missing_gate_page
+      : 1;
+    let nextPage = page;
+    const seen = new Set<number>();
+    const candidates: { pull: MissingGatePull; lastAt: number }[] = [];
+    const listing = yield* Effect.exit(Effect.gen(function* () {
+      let pagesWalked = 0;
+      let exhausted = false;
+      while (pagesWalked < maxPages) {
+        if (d.remainingMs && d.remainingMs() < 20_000) {
+          res.truncated = true;
+          break;
+        }
+        const batch = yield* port(() => listMissingGate({ per_page: c.pageSize, page }));
+        pagesWalked++;
+        for (const p of batch.pulls) {
+          if (!Number.isInteger(p.number) || p.number <= 0 || !p.head_sha) continue;
+          if (p.draft === true || p.gate_run_count !== 0) continue;
+          const updatedAtMs = Date.parse(p.updated_at);
+          if (!Number.isFinite(updatedAtMs) || now.getTime() - updatedAtMs < graceMs) continue;
+          if (seen.has(p.number)) continue;
+          seen.add(p.number);
+          const key = `${p.number}:${p.head_sha}`;
+          const lastAt = atMs(backfilledMap[key]);
+          if (cooldownMs > 0 && lastAt > 0 && now.getTime() - lastAt < cooldownMs) continue;
+          candidates.push({ pull: p, lastAt });
+        }
+        const hasMore = batch.has_more ?? batch.pulls.length >= c.pageSize;
+        if (!hasMore) {
+          nextPage = 1;
+          exhausted = true;
+          break;
+        }
+        page++;
+        nextPage = page;
+      }
+      if (!exhausted && pagesWalked >= maxPages) res.truncated = true;
+    }));
+    if (Exit.isFailure(listing) && Cause.hasInterrupts(listing.cause)) return yield* listing;
+    candidates.sort((x, y) => x.lastAt - y.lastAt);
+    if (candidates.length > maxPerRun) res.truncated = true;
+    const toDispatch = candidates.slice(0, maxPerRun);
+    yield* Effect.forEach(
+      toDispatch,
+      ({ pull: p }) =>
+        Effect.gen(function* () {
+          if (d.remainingMs && d.remainingMs() < 10_000) {
+            res.truncated = true;
+            return;
+          }
+          const invoked = yield* Effect.result(port(() => d.invokeHygiene(missingGateEvent(p, now))));
+          if (Result.isSuccess(invoked)) {
+            backfilledMap[`${p.number}:${p.head_sha}`] = now.toISOString();
+            cp.missing_gate_backfilled = backfilledMap;
+            res.missing_gate_backfilled.push(p.number);
+            d.log("reconciler.missing-gate-backfill", { pr: p.number, head_sha: p.head_sha, outcome: "invoked" });
+          } else {
+            const e = invoked.failure;
+            res.errors.push(`missing-gate pr ${p.number}: ${msg(e)}`);
+            error("reconciler.missing-gate-backfill-failed", { pr: p.number, head_sha: p.head_sha, error: msg(e) });
+          }
+        }),
+      { concurrency, discard: true },
+    );
+    if (Exit.isSuccess(listing)) {
+      if (nextPage > 1) cp.missing_gate_page = nextPage;
+      else delete cp.missing_gate_page;
+    } else {
+      const e = Cause.squash(listing.cause);
+      res.errors.push(`missing-gate: ${msg(e)}`);
+      error("reconciler.missing-gate-list-failed", { error: msg(e) });
+    }
+  });
+
   const saveCheckpoint = Effect.gen(function* () {
     cp.pending = (cp.pending ?? []).filter((row) => !cp.redelivered[row.guid] && Date.parse(row.delivered_at) >= since);
     res.pending_redeliveries = cp.pending.length;
@@ -474,6 +599,13 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
     const keep = since - 86_400_000;
     for (const [g, at] of Object.entries(cp.redelivered)) if (Date.parse(at) < keep) delete cp.redelivered[g];
     for (const [prNum, at] of Object.entries(resyncedMap)) if (Date.parse(at) < keep) delete resyncedMap[prNum];
+    if (cp.missing_gate_backfilled) {
+      for (const [key, at] of Object.entries(cp.missing_gate_backfilled)) {
+        const parsedAt = Date.parse(at);
+        if (!Number.isFinite(parsedAt) || parsedAt < keep) delete cp.missing_gate_backfilled[key];
+      }
+      if (Object.keys(cp.missing_gate_backfilled).length === 0) delete cp.missing_gate_backfilled;
+    }
     if (cp.resync_failures) {
       for (const [prNum, state] of Object.entries(cp.resync_failures)) {
         const at = Date.parse(state?.last_at ?? "");
@@ -486,7 +618,7 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
   });
 
   // Settle every dispatched mutation before saving once. As with finally, a save failure takes precedence.
-  const outcome = yield* Effect.exit(Effect.andThen(redeliver, resync));
+  const outcome = yield* Effect.exit(Effect.andThen(Effect.andThen(redeliver, resync), backfillMissingGates));
   yield* saveCheckpoint;
   yield* outcome;
   return res;

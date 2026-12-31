@@ -157,18 +157,52 @@ pub(crate) fn service_states(mode: &str, overloaded: bool) -> (&'static str, &'s
     }
 }
 
-fn status_incidents(ctx: &Ctx, now: Ms, now_iso: &str, stats: &crate::context::WriteOverloadStats) -> Res<Vec<Value>> {
+fn status_incidents(
+    ctx: &Ctx,
+    now: Ms,
+    now_iso: &str,
+    stats: &crate::context::WriteOverloadStats,
+    write_errors: &crate::context::WriteErrorStats,
+    mcp_health: &crate::context::McpHealthStats,
+) -> Res<Vec<Value>> {
     let mut incidents = Vec::new();
-    if let Some(since) = stats.since
-        && (stats.refusals >= 2 || stats.refusals_5m >= 3 || stats.saturated)
-    {
+    if stats.is_degraded() && let Some(since) = stats.since {
         incidents.push(json!({
             "at": js::iso(since),
             "summary": format!(
                 "Task API writes overloaded: {} write(s) refused in the last 5 minutes; retry after {} s",
-                stats.refusals_5m.max(stats.refusals),
+                stats.refusals_5m,
                 js::number_text(stats.retry_after),
             ),
+        }));
+    }
+    if write_errors.is_degraded() && let Some(since) = write_errors.since {
+        incidents.push(json!({
+            "at": js::iso(since),
+            "summary": format!(
+                "Task API write failures: {} internal error(s) in the last 5 minutes",
+                write_errors.errors_5m,
+            ),
+        }));
+    }
+    if mcp_health.is_degraded() {
+        let at = mcp_health.still_building_since.or(mcp_health.rebuild_since).unwrap_or(now);
+        let summary = if mcp_health.rebuilding && mcp_health.still_building_since.is_some() {
+            format!(
+                "MCP corpus rebuilding: {} still-building refusal(s) in the last 5 minutes",
+                mcp_health.still_building_5m,
+            )
+        } else if mcp_health.rebuilding {
+            "MCP corpus rebuild in progress".to_owned()
+        } else {
+            format!(
+                "MCP corpus unavailable: {} still-building refusal(s) in the last 5 minutes",
+                mcp_health.still_building_5m,
+            )
+        };
+        incidents.push(json!({
+            "at": js::iso(at),
+            "summary": summary,
         }));
     }
     if let Some(reason) = crate::autoreview::active_budget_cap(ctx, now)? {
@@ -197,9 +231,13 @@ pub fn status_object(ctx: &Ctx) -> Res<Value> {
     let now = iso(now_ms);
     let m = mode(ctx)?;
     let stats = ctx.app.write_overload_stats();
-    let (api, leasing) = service_states(&m, stats.since.is_some());
+    let write_errors = ctx.app.write_error_stats();
+    let mcp_health = ctx.app.mcp_health_stats();
+    let write_degraded = stats.is_degraded() || write_errors.is_degraded();
+    let (api, leasing) = service_states(&m, write_degraded);
+    let mcp_state = if m == "paused" { "paused" } else if mcp_health.is_degraded() { "degraded" } else { "ok" };
     let proto = protocol_info(ctx, "latest")?;
-    let incidents = status_incidents(ctx, now_ms, &now, &stats)?;
+    let incidents = status_incidents(ctx, now_ms, &now, &stats, &write_errors, &mcp_health)?;
     let mut out = Object::new();
     // Active task window (ADR 0041): how many windowed tasks are on offer, active and waiting. No key while it is off.
     if let Some(window) = window_status(ctx)? {
@@ -217,6 +255,7 @@ pub fn status_object(ctx: &Ctx) -> Res<Value> {
         "components": [
             { "name": "task-api", "state": api },
             { "name": "leasing", "state": leasing },
+            { "name": "mcp", "state": mcp_state },
         ],
         "mode": m,
         "pauses": pauses(ctx)?,
@@ -244,6 +283,30 @@ pub fn status_object(ctx: &Ctx) -> Res<Value> {
                 "retry_after": js::num(stats.retry_after),
                 "waiting": stats.waiting,
                 "saturated": stats.saturated,
+            }),
+        );
+    }
+    if let (Some(since), Some(until)) = (write_errors.since, write_errors.until) {
+        out.insert(
+            "write_errors".into(),
+            json!({
+                "since": js::iso(since),
+                "until": js::iso(until),
+                "errors_1m": write_errors.errors_1m,
+                "errors_5m": write_errors.errors_5m,
+            }),
+        );
+    }
+    if mcp_health.is_degraded() {
+        out.insert(
+            "mcp".into(),
+            json!({
+                "rebuilding": mcp_health.rebuilding,
+                "rebuild_since": mcp_health.rebuild_since.map(js::iso),
+                "still_building_since": mcp_health.still_building_since.map(js::iso),
+                "still_building_until": mcp_health.still_building_until.map(js::iso),
+                "still_building_1m": mcp_health.still_building_1m,
+                "still_building_5m": mcp_health.still_building_5m,
             }),
         );
     }
@@ -1237,21 +1300,21 @@ mod tests {
     fn issue_55134_review_recorded_at_excludes_repo_sourced_history() {
         let rev_repo_only = Arc::new(RecordFile {
             path: "findings/FND-000001/reviews/REV-000001.md".into(),
-            data: json!({ "id": "REV-000001", "authors": [10], "created": "2026-12-01T00:00:00Z" }),
-            body: String::new(),
+            data: json!({ "id": "REV-000001", "authors": [10], "created": "2026-12-01T00:00:00Z" }).into(),
+            body: "".into(),
         });
         let rev_server = Arc::new(RecordFile {
             path: "findings/FND-000001/reviews/REV-000002.md".into(),
-            data: json!({ "id": "REV-000002", "authors": [11], "created": "2026-12-01T00:00:00Z" }),
-            body: String::new(),
+            data: json!({ "id": "REV-000002", "authors": [11], "created": "2026-12-01T00:00:00Z" }).into(),
+            body: "".into(),
         });
         let repo = RepoContent {
             findings: vec![FindingBundle {
                 dir: "findings/FND-000001".into(),
                 finding: Arc::new(RecordFile {
                     path: "findings/FND-000001/finding.md".into(),
-                    data: json!({ "id": "FND-000001", "authors": [1] }),
-                    body: String::new(),
+                    data: json!({ "id": "FND-000001", "authors": [1] }).into(),
+                    body: "".into(),
                 }),
                 reviews: vec![rev_repo_only, rev_server],
                 decisions: vec![],

@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { loadPolicy } from "../../../checker/src/policy.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import { handleHygiene, type GithubPort, type HygieneDeps, type PrDetails, type TaskApiPort } from "../hygiene/handler.ts";
-import { reconcile } from "../reconciler/handler.ts";
+import { POST_RECOVERY_RESYNC_COOLDOWN_MS, reconcile } from "../reconciler/handler.ts";
 import type { ReconcilerDeps } from "../reconciler/ports.ts";
 
 const policy = loadPolicy(new URL("../../..", import.meta.url).pathname);
@@ -94,5 +94,68 @@ describe("reconciler hold recovery", () => {
     expect(second.resynced).toEqual([]);
     expect(invoked).toEqual([5]);
     expect(posted).toHaveLength(1);
+  });
+
+  it("backfills an orphaned missing-gate PR through hygiene end-to-end and enforces shortened hold retry cooldown", async () => {
+    const posted: { external_id: string; conclusion: string; head_sha: string }[] = [];
+    const pr: PrDetails = {
+      number: 12, head_sha: HEAD, head_ref: "t/TASK-000001/7/FND-000010", title: "FND-000010 sec: a short claim summary",
+      body: FORM, author_id: 42, author_login: "alice", changed_files: 1,
+    };
+    const github: GithubPort = {
+      getPr: async () => pr,
+      listCommits: async () => [{ sha: "c".repeat(40), message: MSG }],
+      listFiles: async () => [{ path: "findings/FND-000010/finding.md", status: "added", bytes: 300 }],
+      readFile: async (_sha, path) => (path === "findings/FND-000010/finding.md" ? FINDING : undefined),
+      listApprovals: async () => [],
+      prsForMergeGroup: async () => [12],
+      isMaintainer: async () => false,
+      postCheckRun: async (run) => void posted.push(run),
+      setLabels: async () => {},
+      close: async () => { throw new Error("a verified record PR must not be closed"); },
+    };
+    const api: TaskApiPort = {
+      verifyLease: async () => ({ valid: true, reason: "ok", in_grace: false, kind: "area-review", reserved_ids: ["FND-000010"] }),
+      postEvent: async () => {},
+      person: async () => ({ tier: "T1", open_prs: 1 }),
+      approvers: async () => [],
+    };
+    const hygiene: HygieneDeps = { policy, github, api, isQueueTip: async () => false, validateTree: async () => [], repoUrl: "https://github.com/example/repo" };
+
+    expect(POST_RECOVERY_RESYNC_COOLDOWN_MS).toBeLessThan(30 * 60_000);
+    const nowMs = Date.parse("2026-12-16T12:15:00Z");
+    let stored: string | undefined;
+    const deps: ReconcilerDeps = {
+      config: { lookbackHours: 24, maxRedeliveriesPerRun: 5, maxPages: 2, maxResyncPerRun: 400, pageSize: 100 },
+      broker: {
+        listHookDeliveries: async () => ({ deliveries: [] }),
+        redeliverHookDelivery: async () => {},
+        listIssues: async () => [],
+        listOpenPullsForGateBackfill: async () => ({
+          pulls: [{
+            number: 12,
+            head_sha: HEAD,
+            base_ref: "main",
+            head_ref: pr.head_ref,
+            updated_at: "2026-12-16T12:00:00Z",
+            gate_run_count: 0,
+          }],
+          has_more: false,
+        }),
+      },
+      checkpoint: { getObject: async () => stored, putObject: async (body) => void (stored = body) },
+      taskApiReachable: async () => true,
+      invokeHygiene: async (ev: NormalizedEvent) => {
+        await handleHygiene(ev, hygiene);
+      },
+      now: () => new Date(nowMs),
+      sleep: async () => {},
+      log: () => {},
+    };
+
+    const r = await reconcile(deps);
+    expect(r.missing_gate_backfilled).toEqual([12]);
+    expect(posted).toHaveLength(1);
+    expect(posted[0]).toMatchObject({ external_id: "pr:12", conclusion: "success", head_sha: HEAD });
   });
 });

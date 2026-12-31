@@ -269,3 +269,11 @@ exceptions:
     granted_by: "Rob1Ham"
     granted_at: "2026-12-20"
     expires: "2027-03-20"
+  - id: 364187907
+    login: "P2P-02"
+    tier: T2
+    reason: "Lift 20-lease new-account cap after 18/18 merged PRs (11 lead-research records and 7 reviews) with 0 reversals; granted by the owner on the request in the issue."
+    issue: 152475
+    granted_by: "Rob1Ham"
+    granted_at: "2026-12-24"
+    expires: "2027-03-24"

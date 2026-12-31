@@ -14,6 +14,18 @@ export interface HookDelivery {
   action: string | null;
 }
 
+export interface MissingGatePull {
+  number: number;
+  head_sha: string;
+  base_ref?: string;
+  head_ref?: string;
+  draft?: boolean;
+  /** ISO timestamp of when the PR was created or last updated; used for the grace window. */
+  updated_at: string;
+  /** Number of `shrincs-gate` check runs currently on `head_sha` (0 means missing). */
+  gate_run_count: number;
+}
+
 export interface ReconcilerBrokerPort {
   /** GET /app/hook/deliveries?per_page=&cursor= (newest first). */
   listHookDeliveries(q: { remainingPages: number; cursor?: string }): Promise<{ deliveries: HookDelivery[]; next_cursor?: string; truncated?: boolean; pages?: number }>;
@@ -24,6 +36,8 @@ export interface ReconcilerBrokerPort {
   redeliverHookDelivery(id: string): Promise<void>;
   /** GET /repos/{owner}/{repo}/issues?state=open&labels=hygiene:lease-unverified (PRs carry `pull_request`), run by broker-reconciler. */
   listIssues(q: { state: "open"; labels: string; per_page: number; page: number }): Promise<{ number: number; pull_request?: unknown }[]>;
+  /** Optional bounded listing of open PRs for missing-gate backfill (open non-draft PRs with zero `shrincs-gate` check runs). */
+  listOpenPullsForGateBackfill?(q: { per_page: number; page: number }): Promise<{ pulls: MissingGatePull[]; has_more?: boolean }>;
 }
 
 /** GitHub refused one redelivery (`status` from the broker; undefined when GitHub gave none). */
@@ -62,6 +76,12 @@ export interface ReconcilerCheckpoint {
   resync_next_label?: string;
   /** PR number → bounded retry state for failed hygiene dispatches, cleared on a successful dispatch. */
   resync_failures?: Record<string, ResyncFailureState>;
+  /** `${pr}:${head_sha}` → ISO time we last triggered a missing-gate backfill for this PR head. */
+  missing_gate_backfilled?: Record<string, string>;
+  /** Next page to read in the missing-gate backfill pass across runs. */
+  missing_gate_page?: number;
+  /** Set when Task API `/healthz` was unreachable on a previous run; cleared once recovery runs with shortened cooldown. */
+  api_was_down?: boolean;
   last_run?: string;
   /** Start of the last successful delivery scan, independent of failed runs. */
   scanned_at?: string;
@@ -78,10 +98,20 @@ export interface ReconcilerDeps {
     maxPages: number;
     maxResyncPerRun: number;
     pageSize: number;
-    /** Hard ceiling on issue-listing pages (matches broker clamp of 10). */
+    /** Total issue-listing pages across hold labels per run (default 20 = 10 broker pages per label). */
     maxIssuePages?: number;
-    /** Minimum wait before resyncing the same lease-unverified PR again (default 30m). */
+    /** Minimum wait before resyncing the same held PR again (default 10m). */
     resyncCooldownMs?: number;
+    /** Maximum open missing-gate PRs backfilled to hygiene per run (default 100). */
+    maxMissingGatePerRun?: number;
+    /** Maximum open-PR pages walked per missing-gate backfill run (default 10). */
+    maxMissingGatePages?: number;
+    /** Minimum PR age since `updated_at` before triggering missing-gate backfill (default 5m). */
+    missingGateGraceMs?: number;
+    /** Minimum wait before re-triggering missing-gate backfill for the same `(pr, head_sha)` (default 15m). */
+    missingGateCooldownMs?: number;
+    /** Maximum concurrent async hygiene invocations during missing-gate backfill (default 5). */
+    missingGateConcurrency?: number;
   };
   broker: ReconcilerBrokerPort;
   /** S3 GetObject/PutObject of one JSON checkpoint (undefined when absent). */

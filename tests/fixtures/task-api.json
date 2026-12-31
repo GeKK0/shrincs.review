@@ -997,6 +997,10 @@
        {
         "name": "leasing",
         "state": "ok"
+       },
+       {
+        "name": "mcp",
+        "state": "ok"
        }
       ],
       "mode": "normal",

@@ -3,7 +3,7 @@
 // culprits, bisecting when the output names none), re-read every head, then push main once (live) or record what
 // would have been pushed (dry-run). GitHub's queue keeps platform PRs; while it has entries the train holds, because a
 // push that bypasses the queue restarts every merge group (merge-queue runbook 3.1).
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -53,8 +53,16 @@ export interface TrainConfig {
   readonly holdForQueue?: boolean;
   /** Without `holdForQueue`: yield once the head of GitHub's queue has waited this long (ms; default 20 minutes). */
   readonly queueStarveMs?: number;
+  /** How long the train stays yielded to that entry before treating it as stuck and pushing again (ms; default 15 minutes). */
+  readonly queueYieldMs?: number;
+  /** PR heads per `git fetch` (default `FETCH_GROUP_SIZE`). */
+  readonly fetchGroupSize?: number;
+  /** Skip the geometric repack above this many packs (default `GEOMETRIC_REPACK_MAX_PACKS`). */
+  readonly geometricRepackMaxPacks?: number;
   /** Pause between scan pages (ms). */
   readonly scanPageDelayMs?: number;
+  /** Pages of the full open-PR scan read per cycle; the scan resumes from its cursor on the next cycle (default 20). */
+  readonly fullScanPagesPerCycle?: number;
   /** File that keeps the parked PRs across restarts (a restart otherwise re-discovers every refused PR). */
   readonly parkFile?: string;
   /** When true in live mode, auto-close PRs dropped for actionable merge/check failures with structured feedback. */
@@ -71,11 +79,15 @@ export interface TrainConfig {
   readonly gcPruneExpire?: string;
   /** Per-command timeout (ms) for mirror maintenance commands (default 10 minutes). */
   readonly gcTimeoutMs?: number;
+  /** `git multi-pack-index repack --batch-size` when the geometric repack fails (default `MIDX_REPACK_BATCH_SIZE`). */
+  readonly midxRepackBatchSize?: string;
   /**
    * Ask for the merge-group verdicts of the candidates while the batch is built and checked, not after (default true).
    * The verdict step still requires a passing verdict for every head pushed; only the calls move earlier.
    */
   readonly verdictPrefetch?: boolean;
+  /** Pause (ms) before re-fetching `main` after a failed push whose immediate fetch still sees `currentBase` (default `PUSH_SETTLE_DELAY_MS`). */
+  readonly pushSettleDelayMs?: number;
 }
 
 export class TrainConfigError extends Schema.TaggedError<TrainConfigError>()(
@@ -278,6 +290,72 @@ export const DEFAULT_PRUNE_PACKED_INTERVAL_MS = 10 * 60_000;
 export const DEFAULT_GC_INTERVAL_MS = 6 * 3600_000;
 export const DEFAULT_GC_PRUNE_EXPIRE = "1.hour.ago";
 export const DEFAULT_GC_TIMEOUT_MS = 600_000;
+/**
+ * A `git fetch` or `repack` that is killed or fails leaves its partial pack behind as `objects/pack/tmp_*` (or
+ * `.tmp-*`, `objects/tmp_obj_*`). Git deletes those only in `git prune`, which the mirror GC runs only after a
+ * successful repack. On 2026-12-25 the train host's 200 GB disk filled with 641 of them (130 GB) after every repack
+ * since 2026-12-22 had failed, and the train stopped for ten hours. Files older than this are never in use: a fetch or
+ * repack that old has been killed by its own timeout.
+ */
+export const STALE_TEMP_PACK_AGE_MS = 3600_000;
+export const DEFAULT_TEMP_PACK_SWEEP_INTERVAL_MS = 10 * 60_000;
+/** `git multi-pack-index repack --batch-size`: the most pack data one bounded consolidation step rewrites. */
+export const MIDX_REPACK_BATCH_SIZE = "2g";
+/**
+ * Above this many packs the mirror GC skips the geometric `git repack` and consolidates in bounded multi-pack-index
+ * steps only. From 2026-12-26 02:34Z every geometric repack was killed at its 600 s timeout: each GC (every 6 h and
+ * at every restart) stood the train still for ten minutes and achieved nothing.
+ */
+export const GEOMETRIC_REPACK_MAX_PACKS = 200;
+const TEMP_PACK_NAME = /^(tmp_|\.tmp-)/;
+/**
+ * Time a fetch into an empty mirror gets: on first start, or after the mirror repair recreated it. That fetch downloads
+ * the whole repository with every open PR's head. On 2026-12-25 git's default 180 s killed it twice; with 45 minutes
+ * the recreated mirror filled in about 47 minutes of cycle (10 GB downloaded in about 10, then about 30 of index-pack
+ * on the host's 2 vCPUs), too close to the limit. Only the download uses the GitHub App token (valid an hour).
+ */
+export const INITIAL_FETCH_TIMEOUT_MS = 90 * 60_000;
+/**
+ * PR heads asked for in one `git fetch`. GitHub's time to prepare the pack grows much faster than the number of heads:
+ * on 2026-12-30 the same 100 heads took it 68 s in one request, 11 s as two of 50 and 12 s as four of 25. Larger
+ * requests ran into git's 180 s timeout, each retry started again from nothing while more PRs became ready, and the
+ * train stood still for up to two hours (2026-12-29 04:10Z to 06:03Z). A finished group also stays in the mirror when a
+ * later one fails, so the next cycle asks only for the rest.
+ */
+export const FETCH_GROUP_SIZE = 40;
+/**
+ * Time a live `git push` of `main` gets. On 2026-12-25 17:18Z an 834-PR push (~52.8 MB uploaded) hit git's 180 s
+ * default timeout and was SIGKILLed right as GitHub finished advancing `main`.
+ */
+export const PUSH_TIMEOUT_MS = 10 * 60_000;
+/**
+ * Pause before re-fetching `main` after a failed push whose immediate fetch still sees the old tip: on 2026-12-25
+ * 17:18Z GitHub landed `149d32a039` seconds after our immediate ancestry check saw `b8ab79b6bf`.
+ */
+export const PUSH_SETTLE_DELAY_MS = 5_000;
+/** Extra attempts of the same idempotent push when `main` is still unchanged after the settle check. */
+export const PUSH_SAME_BASE_RETRIES = 2;
+/** Max time to wait for prefetched verdicts after `fetchMirror` before letting `buildChecked` proceed in parallel. */
+export const VERDICT_PREFETCH_WAIT_MS = 180_000;
+/**
+ * Wait this long after a push before polling `st.pushed` PRs individually over GraphQL: webhooks and scans clear
+ * normal merges and `report.unconfirmed` only flags PRs still open past ten minutes. Polling at 10 s caused 20-34
+ * redundant `pullsByNumberQuery` calls on the very next cycle after a large push (2026-12-25).
+ */
+export const CONFIRM_PUSHED_AFTER_MS = 10 * 60_000;
+/**
+ * `git fetch` errors that mean the mirror itself is damaged, not GitHub or the network. On 2026-12-25 the disk filled
+ * at 02:25Z; after the 12:11Z reboot every fetch failed with "commit … exists in commit-graph but not in the object
+ * database", and the train merged nothing until an operator repaired the mirror by hand.
+ */
+export const COMMIT_GRAPH_DAMAGE = /exists in commit-graph but not in the object database|commit-graph (?:file|chain)[^\n]*(?:corrupt|invalid|too small)|multi-pack-index[^\n]*(?:corrupt|invalid|missing|checksum)/i;
+// "Could not read <oid>" is what git printed once the commit-graph was gone and the objects were too (2026-12-25 14:30Z);
+// the first pattern missed it, so the train dropped its indexes every cycle and never recreated the mirror.
+export const MIRROR_OBJECT_DAMAGE = /\bbad object\b|missing (?:blob|tree|commit|tag) object|did not send all necessary objects|(?:unable to|could not) read [0-9a-f]{40}|could not parse object [0-9a-f]{40}|unable to parse commit [0-9a-f]{40}|object file [^\n]* is empty|loose object [0-9a-f]{40}[^\n]* is corrupt|packfile [^\n]* cannot be accessed|fatal: not a git repository/i;
+/** A full disk or a dropped connection also breaks a fetch's pack; starting the mirror over would not help either. */
+const NOT_MIRROR_DAMAGE = /No space left on device|early EOF|RPC failed|Could not resolve host|Connection (?:reset|timed out)|HTTP [45]\d\d/i;
+const isMirrorDamage = (e: GitCommandError) =>
+  e.command === "fetch" && !NOT_MIRROR_DAMAGE.test(e.stderr) && (COMMIT_GRAPH_DAMAGE.test(e.stderr) || MIRROR_OBJECT_DAMAGE.test(e.stderr));
 /** Consecutive identical `(headOid, fetchedRefOid)` `head-moved` drops before escalating to permanent park + close. */
 export const STALE_HEAD_MOVED_CLOSE_THRESHOLD = 3;
 export const MAX_HEADS_CACHE = 20_000;
@@ -323,12 +401,21 @@ interface ParkedEntry {
   readonly why: string;
 }
 
+interface FullPass {
+  /** Cursor after the last page read; null before the first page. */
+  after: string | null;
+  /** Open PRs read since the pass began, by its pages or by incremental scans in between. */
+  readonly seen: Set<number>;
+}
+
 interface TrainInternalState {
   readonly eligible: Map<number, Extract<Verdict, { ok: true }>>;
   readonly skips: Map<number, Extract<Verdict, { ok: false }>>;
   /** Epoch ms when `applyPull` last read each open PR from GitHub. */
   readonly checkedAtMs: Map<number, number>;
   scanCheckpoint: string;
+  /** The full open-PR scan under way: read a slice per cycle, with batches in between. */
+  fullPass: FullPass | undefined;
   lastFullScan: number;
   /** Earliest epoch ms to retry a periodic full scan after a transient full-scan failure. */
   fullScanRetryAt: number;
@@ -339,6 +426,7 @@ interface TrainInternalState {
   firstCycleAt: number | undefined;
   lastRefPruneAt: number | undefined;
   lastPrunePackedAt: number | undefined;
+  lastTempPackSweepAt: number | undefined;
   lastGcAt: number | undefined;
   readonly parked: Map<number, ParkedEntry>;
   /** Consecutive identical `(headOid, fetchedRefOid)` `head-moved` drops to detect stuck GitHub pull refs. */
@@ -364,7 +452,17 @@ interface PendingClose {
 /** Cycles in which a dropped PR's comment and close are tried before the train gives up (logged with `final: true`). */
 const CLOSE_ATTEMPTS = 10;
 /** Cooldown before retrying a periodic full open-PR scan after a transient GitHub failure. */
-const FULL_SCAN_RETRY_BACKOFF_MS = 15 * 60_000;
+/**
+ * After a failed slice, the pass resumes from its cursor this much later. It was 15 minutes, set for the old 30-minute
+ * scan; for a 20-page slice it stalled the pass at 2,000 of 4,700 open PRs while GitHub answered a 502 or a GraphQL
+ * error every few slices, and the train ran out of PRs it knew to be ready (2026-12-24).
+ */
+const FULL_SCAN_RETRY_BACKOFF_MS = 60_000;
+/**
+ * With 8,900 open PRs a full scan was 356 pages and took 32 minutes, during which the train merged nothing (2026-12-24).
+ * It now reads this many pages per cycle (about 2 minutes) and batches in between.
+ */
+const DEFAULT_FULL_SCAN_PAGES_PER_CYCLE = 20;
 
 function loadParkedMap(parkFile: string | undefined): Map<number, ParkedEntry> {
   const parked = new Map<number, ParkedEntry>();
@@ -418,6 +516,7 @@ export const layer = Layer.effect(
       skips: new Map(),
       checkedAtMs: new Map(),
       scanCheckpoint: "",
+      fullPass: undefined,
       lastFullScan: 0,
       fullScanRetryAt: 0,
       lastWaitingRefresh: 0,
@@ -426,6 +525,7 @@ export const layer = Layer.effect(
       firstCycleAt: undefined,
       lastRefPruneAt: undefined,
       lastPrunePackedAt: undefined,
+      lastTempPackSweepAt: undefined,
       lastGcAt: undefined,
       parked: loadParkedMap(cfg.parkFile),
       staleHeadMoves: new Map(),
@@ -514,8 +614,96 @@ export const layer = Layer.effect(
       return true;
     };
 
+    /**
+     * Deletes leftover temporary packs (`STALE_TEMP_PACK_AGE_MS`) from killed or failed fetches and repacks. Runs at
+     * startup, before each GC and at most every `DEFAULT_TEMP_PACK_SWEEP_INTERVAL_MS` at the end of a cycle, whether
+     * or not the repack succeeds. File ages use the wall clock, as the file times do.
+     */
+    const sweepTempPacks = Effect.fn("Train.sweepTempPacks")(function* (force = false) {
+      const st = yield* Ref.get(stRef);
+      const nowMs = yield* Clock.currentTimeMillis;
+      if (!force && st.lastTempPackSweepAt !== undefined && nowMs - st.lastTempPackSweepAt < DEFAULT_TEMP_PACK_SWEEP_INTERVAL_MS) return;
+      st.lastTempPackSweepAt = nowMs;
+      const swept = yield* Effect.sync(() => {
+        const cutoff = Date.now() - STALE_TEMP_PACK_AGE_MS;
+        let files = 0;
+        let bytes = 0;
+        let failed = 0;
+        for (const dir of [join(cfg.mirrorDir, "objects", "pack"), join(cfg.mirrorDir, "objects")]) {
+          let names: string[];
+          try {
+            names = readdirSync(dir);
+          } catch {
+            continue;
+          }
+          for (const name of names) {
+            if (!TEMP_PACK_NAME.test(name)) continue;
+            const path = join(dir, name);
+            try {
+              const stat = statSync(path);
+              if (!stat.isFile() || stat.mtimeMs > cutoff) continue;
+              unlinkSync(path);
+              files++;
+              bytes += stat.size;
+            } catch {
+              failed++;
+            }
+          }
+        }
+        return { files, bytes, failed };
+      });
+      if (swept.files > 0 || swept.failed > 0) {
+        yield* Effect.logWarning("train.temp-packs-removed").pipe(
+          Effect.annotateLogs({ files: swept.files, mb: Math.round(swept.bytes / 1e6), failed: swept.failed }),
+        );
+      }
+    });
+
+    const mirrorHasBase = (): boolean => {
+      if (existsSync(join(cfg.mirrorDir, "refs", "heads", cfg.base))) return true;
+      try {
+        return readFileSync(join(cfg.mirrorDir, "packed-refs"), "utf8").includes(` refs/heads/${cfg.base}\n`);
+      } catch {
+        return false;
+      }
+    };
+
+    const mirrorHasCommitGraph = (): boolean =>
+      existsSync(join(cfg.mirrorDir, "objects", "info", "commit-graph")) ||
+      existsSync(join(cfg.mirrorDir, "objects", "info", "commit-graphs", "commit-graph-chain"));
+
+    /**
+     * Write a reachable commit-graph when the mirror has `base` but no commit-graph yet (startup on an existing
+     * graph-less mirror, or right after mirror recreate / initial fetch). On 2026-12-25 after the 15:24Z mirror
+     * recreate, 0 GC ran before the 6 h gate and `buildBatch` took 33.5 min on a graph-less mirror. Non-fatal.
+     */
+    const ensureCommitGraph = Effect.fn("Train.ensureCommitGraph")(function* (reason: string) {
+      if (mirrorHasCommitGraph() || !mirrorHasBase()) return false;
+      const timeoutMs = cfg.gcTimeoutMs ?? DEFAULT_GC_TIMEOUT_MS;
+      const startedAt = yield* Clock.currentTimeMillis;
+      const ok = yield* git.run(["commit-graph", "write", "--reachable"], { timeoutMs }).pipe(
+        Effect.as(true),
+        Effect.catchTag("TrainGit.CommandError", (e) =>
+          Effect.logWarning("train.commit-graph-failed").pipe(
+            Effect.annotateLogs({ reason, error: e.message.slice(0, 200) }),
+            Effect.as(false),
+          ),
+        ),
+      );
+      if (ok) {
+        yield* Effect.logInfo("train.commit-graph-written").pipe(
+          Effect.annotateLogs({ reason, ms: (yield* Clock.currentTimeMillis) - startedAt }),
+        );
+      }
+      return ok;
+    });
+
     const ensureMirror = Effect.fn("Train.ensureMirror")(function* () {
-      if (existsSync(join(cfg.mirrorDir, "HEAD"))) return;
+      if (existsSync(join(cfg.mirrorDir, "HEAD"))) {
+        yield* sweepTempPacks(true);
+        yield* ensureCommitGraph("ensure-mirror");
+        return;
+      }
       yield* Effect.try({
         try: () => mkdirSync(cfg.mirrorDir, { recursive: true }),
         catch: (cause) => new TrainStateError({ operation: "ensureMirror.mkdir", cause }),
@@ -525,135 +713,137 @@ export const layer = Layer.effect(
       yield* git.run(["config", "gc.auto", "0"]);
     });
 
-    const scan = Effect.fn("Train.scan")(function* (fullScan: boolean) {
+    type OpenPrsPage = { repository: { pullRequests: { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: GqlPull[] } } };
+    const openPrsPage = (after: string | null): Effect.Effect<OpenPrsPage, GitHubError> =>
+      gh.graphql<OpenPrsPage>(OPEN_PRS_QUERY, { owner: cfg.owner, name: cfg.name, base: cfg.base, after });
+
+    /** Everything updated since the checkpoint, newest first; moves the checkpoint to the newest PR read. */
+    const scanIncremental = Effect.fn("Train.scanIncremental")(function* () {
       const st = yield* Ref.get(stRef);
-      const seenNumbers = fullScan ? new Set<number>() : undefined;
+      const scanNowMs = yield* Clock.currentTimeMillis;
       let after: string | null = null;
       let newest = "";
       let seen = 0;
-      let reachedCheckpoint = false;
-      type OpenPrsPage = { repository: { pullRequests: { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: GqlPull[] } } };
+      for (;;) {
+        const page: OpenPrsPage["repository"]["pullRequests"] = (yield* openPrsPage(after)).repository.pullRequests;
+        let stop = false;
+        for (const p of page.nodes) {
+          if (!newest) newest = p.updatedAt;
+          if (p.updatedAt < st.scanCheckpoint) {
+            stop = true;
+            break;
+          }
+          st.fullPass?.seen.add(p.number);
+          applyPull(st, p, scanNowMs);
+          seen++;
+        }
+        if (stop || !page.pageInfo.hasNextPage) break;
+        after = page.pageInfo.endCursor;
+        if (cfg.scanPageDelayMs) yield* Effect.sleep(Duration.millis(cfg.scanPageDelayMs));
+      }
+      if (newest) st.scanCheckpoint = newest;
+      st.lastScanAt = scanNowMs;
+      return seen;
+    });
+
+    /**
+     * The next slice of the full open-PR scan, which catches what incremental scans cannot (a PR whose checks changed
+     * without its `updatedAt`, a PR closed elsewhere). It reads `fullScanPagesPerCycle` pages from where the last slice
+     * stopped, so batches go on between slices. Ordered by `updatedAt`, newest first: a PR updated meanwhile moves to the
+     * top, where the incremental scans read it, and the cursor does not shift when PRs close.
+     */
+    const scanFullSlice = Effect.fn("Train.scanFullSlice")(function* () {
+      const st = yield* Ref.get(stRef);
       const scanNowMs = yield* Clock.currentTimeMillis;
-      const runPages = Effect.gen(function* () {
+      const pass = (st.fullPass ??= { after: null, seen: new Set() });
+      const starting = pass.after === null;
+      const maxPages = cfg.fullScanPagesPerCycle ?? DEFAULT_FULL_SCAN_PAGES_PER_CYCLE;
+      let newest = "";
+      let pages = 0;
+      let seen = 0;
+      const readPages = Effect.gen(function* () {
         for (;;) {
-          const data: OpenPrsPage = yield* gh.graphql<OpenPrsPage>(
-            OPEN_PRS_QUERY,
-            { owner: cfg.owner, name: cfg.name, base: cfg.base, after },
-          );
-          const page = data.repository.pullRequests;
-          let stop = false;
+          const page: OpenPrsPage["repository"]["pullRequests"] = (yield* openPrsPage(pass.after)).repository.pullRequests;
           for (const p of page.nodes) {
             if (!newest) newest = p.updatedAt;
-            if (st.scanCheckpoint && p.updatedAt < st.scanCheckpoint) {
-              reachedCheckpoint = true;
-              if (!fullScan) {
-                stop = true;
-                break;
-              }
-            }
-            seenNumbers?.add(p.number);
+            pass.seen.add(p.number);
             applyPull(st, p, scanNowMs);
             seen++;
           }
-          if (stop || !page.pageInfo.hasNextPage) return "completed" as const;
+          pages++;
+          if (!page.pageInfo.hasNextPage) return "completed" as const;
+          pass.after = page.pageInfo.endCursor;
+          if (pages >= maxPages) return "paused" as const;
           const ghStats = yield* gh.stats();
-          if ((ghStats.lastRate?.remaining ?? Infinity) < (cfg.minGraphqlRemaining ?? 0)) return "budget-floor" as const;
-          after = page.pageInfo.endCursor;
+          if ((ghStats.lastRate?.remaining ?? Infinity) < (cfg.minGraphqlRemaining ?? 0)) return "paused" as const;
           if (cfg.scanPageDelayMs) yield* Effect.sleep(Duration.millis(cfg.scanPageDelayMs));
         }
       });
-
-      const outcome = yield* runPages.pipe(
+      const outcome = yield* readPages.pipe(
         Effect.catchTag(
           ["TrainGitHub.HttpError", "TrainGitHub.GraphQLError", "TrainGitHub.TransportError"],
           (e) =>
             Effect.gen(function* () {
-              if (!fullScan) return yield* Effect.fail(e);
+              // Batching goes on; the pass resumes from its cursor after the backoff (incident 2026-12-20).
               const detail = e._tag === "TrainGitHub.TransportError" ? String(e.cause) : e.message;
-              if (st.scanCheckpoint && reachedCheckpoint) {
-                // We already read every PR updated since the previous checkpoint before the deeper full-scan page
-                // failed: advance the incremental checkpoint, back off the full scan, and keep batching (2026-12-20).
-                if (newest) st.scanCheckpoint = newest;
-                st.lastScanAt = scanNowMs;
-                st.fullScanRetryAt = scanNowMs + FULL_SCAN_RETRY_BACKOFF_MS;
-                yield* Effect.logWarning("train.full-scan-failed").pipe(
-                  Effect.annotateLogs({ error: e._tag, detail: detail.slice(0, 200), seen, fallback: "incremental-covered" }),
-                );
-                return "incremental-covered" as const;
-              }
-              if (st.scanCheckpoint && seen > 0) {
-                // Keep the previous checkpoint intact and fall back to an incremental scan on later cycles so a flaky
-                // full scan never stalls batching (incident 2026-12-20).
-                st.fullScanRetryAt = scanNowMs + FULL_SCAN_RETRY_BACKOFF_MS;
-                yield* Effect.logWarning("train.full-scan-failed").pipe(
-                  Effect.annotateLogs({ error: e._tag, detail: detail.slice(0, 200), seen, fallback: "incremental" }),
-                );
-                return "fallback-incremental" as const;
-              }
-              const ready = pick(st, scanNowMs).length;
-              if (!st.scanCheckpoint && newest && ready > 0) {
-                // Cold-start partial scan already populated ready PRs: keep the top checkpoint so incremental scans
-                // can drain the backlog while retrying the full sweep after cooldown, without advancing lastScanAt.
-                st.scanCheckpoint = newest;
-                st.fullScanRetryAt = scanNowMs + FULL_SCAN_RETRY_BACKOFF_MS;
-                yield* Effect.logWarning("train.full-scan-partial").pipe(
-                  Effect.annotateLogs({ error: e._tag, detail: detail.slice(0, 200), seen, ready }),
-                );
-                return "partial-cold-start" as const;
-              }
-              return yield* Effect.fail(e);
+              st.fullScanRetryAt = scanNowMs + FULL_SCAN_RETRY_BACKOFF_MS;
+              yield* Effect.logWarning("train.full-scan-failed").pipe(
+                Effect.annotateLogs({ error: e._tag, detail: detail.slice(0, 200), seen, pages }),
+              );
+              return "failed" as const;
             }),
         ),
       );
-      if (outcome !== "completed") return { seen, fallbackIncremental: outcome === "fallback-incremental" };
+      // The first page of a cold start is the top of the list: incremental scans continue from it.
+      if (starting && newest && !st.scanCheckpoint) st.scanCheckpoint = newest;
+      yield* Effect.logInfo("train.full-scan-slice").pipe(Effect.annotateLogs({ outcome, pages, seen, pass_seen: pass.seen.size }));
+      if (outcome !== "completed") return outcome;
 
-      if (newest) st.scanCheckpoint = newest;
-      st.lastScanAt = scanNowMs;
-      if (fullScan) {
-        st.lastFullScan = scanNowMs;
-        st.fullScanRetryAt = 0;
-      }
+      const seenNumbers = pass.seen;
+      st.fullPass = undefined;
+      if (starting) st.lastScanAt = scanNowMs;
+      // When it ended, not when it began: a 32-minute scan was otherwise already due again when it finished (2026-12-24).
+      st.lastFullScan = yield* Clock.currentTimeMillis;
+      st.fullScanRetryAt = 0;
       // Completed full open-PR scan: sweep entries for PRs that closed externally and no longer appear in OPEN_PRS_QUERY.
-      if (seenNumbers) {
-        for (const [num, el] of st.eligible) {
-          if (!seenNumbers.has(num)) {
-            st.eligible.delete(num);
-            if (st.heads.get(el.headOid) === num) st.heads.delete(el.headOid);
-          }
-        }
-        for (const num of st.skips.keys()) {
-          if (!seenNumbers.has(num)) st.skips.delete(num);
-        }
-        for (const num of st.checkedAtMs.keys()) {
-          if (!seenNumbers.has(num)) st.checkedAtMs.delete(num);
-        }
-        for (const num of st.refused.keys()) {
-          if (!seenNumbers.has(num)) st.refused.delete(num);
-        }
-        for (const num of pendingCloses.keys()) {
-          if (!seenNumbers.has(num)) pendingCloses.delete(num);
-        }
-        let parkedChanged = false;
-        for (const num of st.parked.keys()) {
-          if (!seenNumbers.has(num) && !st.pushed.has(num)) {
-            st.parked.delete(num);
-            parkedChanged = true;
-          }
-        }
-        for (const num of st.staleHeadMoves.keys()) {
-          if (!seenNumbers.has(num)) st.staleHeadMoves.delete(num);
-        }
-        if (parkedChanged) saveParkedMap(cfg.parkFile, st.parked);
-        for (const [sha, num] of st.heads) {
-          if (!seenNumbers.has(num) && !st.pushed.has(num)) st.heads.delete(sha);
-        }
-        const activeGateKeys = new Set<string>();
-        for (const v of st.eligible.values()) activeGateKeys.add(gateKey(v));
-        for (const key of st.confirmedGates) {
-          if (!activeGateKeys.has(key)) st.confirmedGates.delete(key);
+      for (const [num, el] of st.eligible) {
+        if (!seenNumbers.has(num)) {
+          st.eligible.delete(num);
+          if (st.heads.get(el.headOid) === num) st.heads.delete(el.headOid);
         }
       }
-      return { seen, fallbackIncremental: false };
+      for (const num of st.skips.keys()) {
+        if (!seenNumbers.has(num)) st.skips.delete(num);
+      }
+      for (const num of st.checkedAtMs.keys()) {
+        if (!seenNumbers.has(num)) st.checkedAtMs.delete(num);
+      }
+      for (const num of st.refused.keys()) {
+        if (!seenNumbers.has(num)) st.refused.delete(num);
+      }
+      for (const num of pendingCloses.keys()) {
+        if (!seenNumbers.has(num)) pendingCloses.delete(num);
+      }
+      let parkedChanged = false;
+      for (const num of st.parked.keys()) {
+        if (!seenNumbers.has(num) && !st.pushed.has(num)) {
+          st.parked.delete(num);
+          parkedChanged = true;
+        }
+      }
+      for (const num of st.staleHeadMoves.keys()) {
+        if (!seenNumbers.has(num)) st.staleHeadMoves.delete(num);
+      }
+      if (parkedChanged) saveParkedMap(cfg.parkFile, st.parked);
+      for (const [sha, num] of st.heads) {
+        if (!seenNumbers.has(num) && !st.pushed.has(num)) st.heads.delete(sha);
+      }
+      const activeGateKeys = new Set<string>();
+      for (const v of st.eligible.values()) activeGateKeys.add(gateKey(v));
+      for (const key of st.confirmedGates) {
+        if (!activeGateKeys.has(key)) st.confirmedGates.delete(key);
+      }
+      return outcome;
     });
 
     const refresh = Effect.fn("Train.refresh")(function* (numbers: readonly number[]) {
@@ -696,9 +886,18 @@ export const layer = Layer.effect(
       const nowMs = yield* Clock.currentTimeMillis;
       const waited = nowMs - since;
       const limit = cfg.queueStarveMs ?? 20 * 60_000;
-      return Number.isFinite(waited) && waited > limit
-        ? `github-queue-entry-waiting-${Math.floor(waited / 60_000)}-min`
-        : undefined;
+      if (!Number.isFinite(waited) || waited <= limit) return undefined;
+      // Yield for one window only. An entry that has not merged while the train stood still is stuck, not starved:
+      // on 2026-12-26 merge groups never received `shrincs-gate`, sat in AWAITING_CHECKS until GitHub timed them out
+      // (about 2 h) and were enqueued again, and the train held for every one of them while 1,052 PRs were eligible.
+      const yieldMs = cfg.queueYieldMs ?? 15 * 60_000;
+      if (waited > limit + yieldMs) {
+        yield* Effect.logWarning("train.queue-hold-expired").pipe(
+          Effect.annotateLogs({ waited_min: Math.floor(waited / 60_000), entries: n }),
+        );
+        return undefined;
+      }
+      return `github-queue-entry-waiting-${Math.floor(waited / 60_000)}-min`;
     });
 
     const pick = (st: TrainInternalState, nowMs: number): Candidate[] => {
@@ -724,12 +923,12 @@ export const layer = Layer.effect(
       const fullScanDue =
         !st.scanCheckpoint ||
         (nowMs >= st.fullScanRetryAt &&
-          (nowMs - st.lastFullScan >= 120 * 60_000 ||
+          (st.fullPass !== undefined ||
+            nowMs - st.lastFullScan >= 120 * 60_000 ||
             (nowMs - st.lastFullScan >= 30 * 60_000 && readyCount < cfg.maxBatch)));
-      const scanRes = yield* scan(fullScanDue);
-      if (scanRes.fallbackIncremental) {
-        yield* scan(false);
-      }
+      // Incremental first: what changed since the last cycle is batched even while a full pass is under way.
+      if (st.scanCheckpoint) yield* scanIncremental();
+      if (fullScanDue) yield* scanFullSlice();
       const waitingDue =
         nowMs - st.lastWaitingRefresh >= 30 * 60_000 ||
         (nowMs - st.lastWaitingRefresh >= 5 * 60_000 && pick(st, nowMs).length < cfg.maxBatch);
@@ -806,10 +1005,10 @@ export const layer = Layer.effect(
     const confirmPushed = Effect.fn("Train.confirmPushed")(function* (report: CycleReport) {
       const nowMs = yield* Clock.currentTimeMillis;
       const st = yield* Ref.get(stRef);
-      const due = [...st.pushed].filter(([, p]) => nowMs - p.at >= 10_000).map(([n]) => n);
+      const due = [...st.pushed].filter(([, p]) => nowMs - p.at >= CONFIRM_PUSHED_AFTER_MS).map(([n]) => n);
       if (!due.length) return;
       yield* refresh(due);
-      const late = [...st.pushed].filter(([, p]) => nowMs - p.at >= 10 * 60_000).map(([n]) => n);
+      const late = [...st.pushed].filter(([, p]) => nowMs - p.at >= CONFIRM_PUSHED_AFTER_MS).map(([n]) => n);
       if (late.length) report.unconfirmed = late;
     });
 
@@ -938,38 +1137,98 @@ export const layer = Layer.effect(
       );
     });
 
-    const fetchMirror = Effect.fn("Train.fetchMirror")(function* (prs: readonly number[]) {
+    /** Drops the commit-graph and multi-pack-index (with its bitmap and reverse index): both are rebuilt by GC. */
+    const dropDerivedIndexes = () =>
+      Effect.sync(() => {
+        const info = join(cfg.mirrorDir, "objects", "info");
+        const pack = join(cfg.mirrorDir, "objects", "pack");
+        rmSync(join(info, "commit-graph"), { force: true });
+        rmSync(join(info, "commit-graphs"), { recursive: true, force: true });
+        let names: string[] = [];
+        try {
+          names = readdirSync(pack);
+        } catch {
+          // No pack directory: nothing to drop.
+        }
+        for (const n of names) if (n.startsWith("multi-pack-index")) rmSync(join(pack, n), { force: true });
+      });
+
+    /**
+     * A fetch that fails because the mirror is damaged repairs it and tries again, at most twice: first by dropping
+     * the derived indexes (enough when only the commit-graph names lost commits), then by starting the mirror over.
+     * The mirror is a cache of GitHub: the next fetch downloads what it needs. Any other failure is returned as is.
+     */
+    const fetchMirror = (prs: readonly number[]) =>
+      fetchMirrorOnce(prs).pipe(
+        Effect.catchTag("TrainGit.CommandError", (e) => {
+          if (!isMirrorDamage(e)) return Effect.fail(e);
+          return Effect.gen(function* () {
+            yield* Effect.logWarning("train.mirror-repair").pipe(
+              Effect.annotateLogs({ step: "drop-indexes", error: e.stderr.slice(0, 200) }),
+            );
+            yield* dropDerivedIndexes();
+            return yield* fetchMirrorOnce(prs);
+          });
+        }),
+        Effect.catchTag("TrainGit.CommandError", (e) => {
+          if (!isMirrorDamage(e)) return Effect.fail(e);
+          return Effect.gen(function* () {
+            yield* Effect.logWarning("train.mirror-repair").pipe(
+              Effect.annotateLogs({ step: "recreate", error: e.stderr.slice(0, 200) }),
+            );
+            yield* Effect.try({
+              try: () => rmSync(cfg.mirrorDir, { recursive: true, force: true }),
+              catch: (cause) => new TrainStateError({ operation: "mirror-repair.remove", cause }),
+            });
+            yield* ensureMirror();
+            const base = yield* fetchMirrorOnce(prs);
+            yield* ensureCommitGraph("mirror-repair");
+            return base;
+          });
+        }),
+      );
+
+    const fetchMirrorOnce = Effect.fn("Train.fetchMirror")(function* (prs: readonly number[]) {
       const gitEnv = yield* gh.gitEnv();
+      // Read the ref files rather than run git: the fetch runs alongside the verdict, and a git call here shifts timing.
+      const initialFetch = !mirrorHasBase();
+      const fetchOpts = initialFetch ? { env: gitEnv, timeoutMs: INITIAL_FETCH_TIMEOUT_MS } : { env: gitEnv };
       // GitHub can list a PR as open and green and still not serve its ref, and git then fails the whole fetch: on
       // 2026-12-15 one such PR (34115) stopped the train for over an hour. Fetch the others; the batch build drops a
       // PR whose head the mirror does not have. git names one missing ref per run, hence the loop.
-      let wanted = prs;
       const missingHeads: number[] = [];
-      for (;;) {
-        const refspecs = [
-          `+refs/heads/${cfg.base}:refs/heads/${cfg.base}`,
-          ...wanted.map((n) => `+refs/pull/${n}/head:refs/pull/${n}/head`),
-        ];
-        const missing = yield* git.run(["fetch", "--quiet", "--no-tags", "--prune", "origin", ...refspecs], { env: gitEnv }).pipe(
-          Effect.as(undefined),
-          Effect.catchTag("TrainGit.CommandError", (e) => {
-            const n = Number(/couldn't find remote ref refs\/pull\/(\d+)\/head/.exec(e.stderr)?.[1]);
-            return wanted.includes(n) ? Effect.succeed(n) : Effect.fail(e);
-          }),
-        );
-        if (missing === undefined) break;
-        missingHeads.push(missing);
-        wanted = wanted.filter((n) => n !== missing);
-        // `--prune` on the remaining refspecs does not remove a ref dropped from the fetch list. Clear it, or a later
-        // cycle would read this stale head before a newly fetched merge ref.
-        yield* git.run(["update-ref", "-d", `refs/pull/${missing}/head`]);
+      const groupSize = Math.max(1, cfg.fetchGroupSize ?? FETCH_GROUP_SIZE);
+      // The base goes with the first group, so it is fetched even when there are no PRs.
+      for (let from = 0; from === 0 || from < prs.length; from += groupSize) {
+        let wanted = prs.slice(from, from + groupSize);
+        for (;;) {
+          const refspecs = [
+            ...(from === 0 ? [`+refs/heads/${cfg.base}:refs/heads/${cfg.base}`] : []),
+            ...wanted.map((n) => `+refs/pull/${n}/head:refs/pull/${n}/head`),
+          ];
+          // Without a refspec git would fetch the remote's configured one: every branch.
+          if (refspecs.length === 0) break;
+          const missing = yield* git.run(["fetch", "--quiet", "--no-tags", "--prune", "--write-commit-graph", "origin", ...refspecs], fetchOpts).pipe(
+            Effect.as(undefined),
+            Effect.catchTag("TrainGit.CommandError", (e) => {
+              const n = Number(/couldn't find remote ref refs\/pull\/(\d+)\/head/.exec(e.stderr)?.[1]);
+              return wanted.includes(n) ? Effect.succeed(n) : Effect.fail(e);
+            }),
+          );
+          if (missing === undefined) break;
+          missingHeads.push(missing);
+          wanted = wanted.filter((n) => n !== missing);
+          // `--prune` on the remaining refspecs does not remove a ref dropped from the fetch list. Clear it, or a later
+          // cycle would read this stale head before a newly fetched merge ref.
+          yield* git.run(["update-ref", "-d", `refs/pull/${missing}/head`]);
+        }
       }
       // When GitHub omits refs/pull/<n>/head, also fetch its test merge ref from origin; the batch build uses it only
       // if its second parent is the exact gated head. A missing merge ref must not fail the fetch for the rest either.
       let mergeWanted = missingHeads;
       while (mergeWanted.length > 0) {
         const refspecs = mergeWanted.map((n) => `+refs/pull/${n}/merge:refs/pull/${n}/merge`);
-        const missing = yield* git.run(["fetch", "--quiet", "--no-tags", "--prune", "origin", ...refspecs], { env: gitEnv }).pipe(
+        const missing = yield* git.run(["fetch", "--quiet", "--no-tags", "--prune", "--write-commit-graph", "origin", ...refspecs], fetchOpts).pipe(
           Effect.as(undefined),
           Effect.catchTag("TrainGit.CommandError", (e) => {
             const n = Number(/couldn't find remote ref refs\/pull\/(\d+)\/merge/.exec(e.stderr)?.[1]);
@@ -981,6 +1240,7 @@ export const layer = Layer.effect(
         // Same for a merge ref that has disappeared remotely: never leave an earlier fetch behind for the fallback.
         yield* git.run(["update-ref", "-d", `refs/pull/${missing}/merge`]);
       }
+      if (initialFetch) yield* ensureCommitGraph("initial-fetch");
       return yield* TrainGit.revParse(`refs/heads/${cfg.base}`).pipe(
         Effect.provideService(TrainGit.Service, git),
       );
@@ -1243,17 +1503,30 @@ export const layer = Layer.effect(
       const pruneExpire = cfg.gcPruneExpire ?? DEFAULT_GC_PRUNE_EXPIRE;
 
       const gcStart = yield* Clock.currentTimeMillis;
-      const repacked = yield* git
-        .run(["repack", "-q", "-d", "-l", "--geometric=2", "--write-midx", "--write-bitmap-index"], { timeoutMs })
-        .pipe(
-          Effect.as(true),
-          Effect.catchTag("TrainGit.CommandError", (e) =>
-            Effect.logWarning("train.gc-failed").pipe(
-              Effect.annotateLogs({ step: "repack", error: e.message.slice(0, 200) }),
-              Effect.as(false),
+      // Free the space first: a repack writes a new pack before it deletes the old ones.
+      yield* sweepTempPacks(true);
+      const packDir = join(cfg.mirrorDir, "objects", "pack");
+      const packs = yield* Effect.sync(() => {
+        try {
+          return readdirSync(packDir).filter((n) => n.endsWith(".pack")).length;
+        } catch {
+          return 0;
+        }
+      });
+      const maxPacks = cfg.geometricRepackMaxPacks ?? GEOMETRIC_REPACK_MAX_PACKS;
+      const repacked = packs > maxPacks
+        ? yield* Effect.logInfo("train.gc-repack-skipped").pipe(Effect.annotateLogs({ packs, max: maxPacks }), Effect.as(false))
+        : yield* git
+          .run(["repack", "-q", "-d", "-l", "--geometric=2", "--write-midx", "--write-bitmap-index"], { timeoutMs })
+          .pipe(
+            Effect.as(true),
+            Effect.catchTag("TrainGit.CommandError", (e) =>
+              Effect.logWarning("train.gc-failed").pipe(
+                Effect.annotateLogs({ step: "repack", error: e.message.slice(0, 200) }),
+                Effect.as(false),
+              ),
             ),
-          ),
-        );
+          );
       // A failed repack must not also stop the indexes below: without them every ancestry check and merge on a mirror of
       // many packs takes most of a second, and the mirror only gets worse (2026-12-21: 1,549 packs, 41 GiB, no
       // commit-graph, ~0.9 s per `merge-base --is-ancestor`, about six minutes of each batch build).
@@ -1277,14 +1550,39 @@ export const layer = Layer.effect(
           ),
         );
       } else {
-        yield* git.run(["multi-pack-index", "write"], { timeoutMs }).pipe(
+        // A repack killed by its timeout leaves its multi-pack-index.lock behind, and every later multi-pack-index step
+        // then fails with "File exists" (each GC from 2026-12-26 08:35Z). Git commands on the mirror run one at a time
+        // in this process, so a lock here belongs to a dead process.
+        yield* Effect.sync(() => rmSync(join(packDir, "multi-pack-index.lock"), { force: true }));
+        const indexed = yield* git.run(["multi-pack-index", "write"], { timeoutMs }).pipe(
+          Effect.as(true),
           Effect.catchTag("TrainGit.CommandError", (e) =>
             Effect.logWarning("train.gc-failed").pipe(
               Effect.annotateLogs({ step: "multi-pack-index", error: e.message.slice(0, 200) }),
-              Effect.asVoid,
+              Effect.as(false),
             ),
           ),
         );
+        // A geometric repack of thousands of packs can outrun its timeout on every run (2026-12-22 to 12-25: 3,015
+        // packs, each repack killed after ten minutes), so the pack count only grows. Consolidate in bounded steps
+        // instead, like `git maintenance`'s incremental repack: rewrite the smallest packs up to one batch, then drop
+        // the packs the multi-pack-index no longer uses. Only this process reads the mirror, so the old packs can go
+        // in the same run. Repeated runs converge.
+        if (indexed) {
+          for (const [step, args] of [
+            ["midx-repack", ["multi-pack-index", "repack", `--batch-size=${cfg.midxRepackBatchSize ?? MIDX_REPACK_BATCH_SIZE}`]],
+            ["midx-expire", ["multi-pack-index", "expire"]],
+          ] as const) {
+            yield* git.run([...args], { timeoutMs }).pipe(
+              Effect.catchTag("TrainGit.CommandError", (e) =>
+                Effect.logWarning("train.gc-failed").pipe(
+                  Effect.annotateLogs({ step, error: e.message.slice(0, 200) }),
+                  Effect.asVoid,
+                ),
+              ),
+            );
+          }
+        }
       }
 
       const graphed = yield* git
@@ -1313,15 +1611,18 @@ export const layer = Layer.effect(
       const ms = { fetch: 0, build: 0, checks: 0, verify: 0, verdict: 0, push: 0, total: 0 };
       const report: CycleReport = { at: DateTime.formatIso(DateTime.makeUnsafe(t0)), candidates: 0, ms, graphqlPoints: 0 };
       const cycleVerdict = Option.map(verdictOpt, createCycleVerdictMemo);
-      // Verdicts asked for ahead of the verdict step, while the batch is built and checked (see below).
-      let verdictPrefetch: Fiber.Fiber<void> | undefined;
+      // Verdicts asked for ahead of the build, alongside `fetchMirror` (see below).
+      let verdictPrefetch: Fiber.Fiber<Option.Option<ReadonlyMap<number, VerdictDecision>>> | undefined;
 
       const finish = Effect.fnUntraced(function* (idle = false) {
         // A cycle that ends before its verdict step never leaves verdict calls running into the next cycle.
         if (verdictPrefetch !== undefined) yield* Fiber.interrupt(verdictPrefetch);
         yield* pruneStalePullRefs();
         const gcRan = yield* runMirrorGc({ idle });
-        if (!gcRan) yield* prunePackedObjects();
+        if (!gcRan) {
+          yield* prunePackedObjects();
+          yield* sweepTempPacks();
+        }
         const nowEnd = yield* Clock.currentTimeMillis;
         const statsEnd = yield* gh.stats();
         ms.total = nowEnd - t0;
@@ -1357,18 +1658,22 @@ export const layer = Layer.effect(
       let t = yield* Clock.currentTimeMillis;
       const confirmed = yield* confirmGates(cands, report);
       if (confirmed.length === 0) return yield* finish();
-      // Ask for the merge-group verdicts of every confirmed candidate now, alongside the fetch, build and checks rather
-      // than after them: a verdict depends only on (pr, head_sha), never on the batch tree, and the cycle's memo serves
-      // these to the verdict step below. This only moves the calls earlier. The verdict step still requires a passing
-      // verdict for the exact head of every PR in the batch, a head that moved is asked again, and `unavailable` or
-      // wait-only answers are never memoized, so they are asked again there too.
+      // Ask for the merge-group verdicts of every confirmed candidate now, alongside `fetchMirror`, then join them
+      // before `buildChecked` so known gate failures (`no-lease`, `lease-invalid`, `head-moved`) never waste a full
+      // batch build and check run (2026-12-25 17:21Z: PR 195895 failed `no-lease` at 17:27Z, yet ~1,000 PRs were built
+      // and checked first). `unavailable` / wait-only answers are not memoized and stay for the post-build verdict step
+      // so transient blips still get a second chance. The post-build verdict step still requires a passing verdict for
+      // the exact head of every PR pushed.
       if (Option.isSome(cycleVerdict) && cfg.verdictPrefetch !== false) {
         verdictPrefetch = yield* cycleVerdict.value
           .evaluate(confirmed.map((c) => ({ number: c.number, head_sha: c.headOid })), `train-pre-${t0}`)
-          .pipe(Effect.asVoid, Effect.ignore, Effect.forkChild);
+          .pipe(Effect.option, Effect.forkChild);
       }
       const base = yield* fetchMirror(confirmed.map((c) => c.number));
       ms.fetch = (yield* Clock.currentTimeMillis) - t;
+
+      const isHeadMovedVerdict = (verdict: VerdictDecision | undefined): boolean =>
+        verdict?.conclusion === "failure" && verdict.reasons.length > 0 && verdict.reasons.every((r) => r === "head-moved");
 
       const processDrops = Effect.fnUntraced(function* (drops: readonly DroppedEntry[]) {
         const escalated = new Set<number>();
@@ -1404,8 +1709,52 @@ export const layer = Layer.effect(
       const when = Math.floor((yield* Clock.currentTimeMillis) / 1000);
       const b: NonNullable<CycleReport["batch"]> = { base, tip: base, prs: [], dropped: [], checks: [], rebuilds: 0 };
       report.batch = b;
-      const builtOpt = yield* buildChecked(base, confirmed, when, b, ms);
-      yield* processDrops(b.dropped);
+
+      let buildCands = confirmed;
+      if (verdictPrefetch !== undefined) {
+        t = yield* Clock.currentTimeMillis;
+        const prefetched = yield* Fiber.join(verdictPrefetch).pipe(
+          Effect.timeoutOption(Duration.millis(VERDICT_PREFETCH_WAIT_MS)),
+        );
+        ms.verdict += (yield* Clock.currentTimeMillis) - t;
+        if (Option.isSome(prefetched)) {
+          verdictPrefetch = undefined;
+          if (Option.isSome(prefetched.value)) {
+            const pv = prefetched.value.value;
+            const preHeadMoved = confirmed.filter((c) => isHeadMovedVerdict(pv.get(c.number))).map((c) => c.number);
+            const preFailed = confirmed.filter((c) => {
+              const verdict = pv.get(c.number);
+              return verdict?.conclusion === "failure" && !isWaitOnlyDecision(verdict) && !isHeadMovedVerdict(verdict);
+            }).map((c) => c.number);
+            if (preFailed.length > 0 || preHeadMoved.length > 0) {
+              b.verdict = { failed: preFailed, unavailable: preHeadMoved };
+              for (const n of preHeadMoved) {
+                b.dropped.push({ number: n, reason: "head-moved", detail: "changed before verdict" });
+                yield* park(n, "head-moved", true);
+              }
+              for (const n of preFailed) {
+                yield* park(n, "gate-failed");
+                const reasons = [...(pv.get(n)?.reasons ?? [])];
+                const droppedEntry: DroppedEntry = {
+                  number: n,
+                  reason: "gate-failed",
+                  detail: `merge-group gate: ${reasons.join(",")}`,
+                };
+                b.dropped.push(droppedEntry);
+                yield* stateSink.prState(n, "dropped", { reason: "gate", reasons });
+                yield* notifyAndCloseDropped(droppedEntry);
+              }
+              const preOut = new Set([...preFailed, ...preHeadMoved]);
+              buildCands = confirmed.filter((c) => !preOut.has(c.number));
+              if (buildCands.length === 0) return yield* finish();
+            }
+          }
+        }
+      }
+
+      const dropsBeforeBuild = b.dropped.length;
+      const builtOpt = yield* buildChecked(base, buildCands, when, b, ms);
+      yield* processDrops(b.dropped.slice(dropsBeforeBuild));
       if (Option.isNone(builtOpt)) return yield* finish();
       let batch = builtOpt.value;
       b.tip = batch.tip;
@@ -1464,8 +1813,6 @@ export const layer = Layer.effect(
             `train-${batch.tip.slice(0, 12)}`,
           );
           ms.verdict += (yield* Clock.currentTimeMillis) - t;
-          const isHeadMovedVerdict = (verdict: VerdictDecision | undefined): boolean =>
-            verdict?.conclusion === "failure" && verdict.reasons.length > 0 && verdict.reasons.every((r) => r === "head-moved");
           const headMoved = batch.entries.filter((e) => isHeadMovedVerdict(v.get(e.number))).map((e) => e.number);
           const failed = batch.entries.filter((e) => {
             const verdict = v.get(e.number);
@@ -1479,7 +1826,11 @@ export const layer = Layer.effect(
             if (b.verdict === undefined) b.verdict = "passed";
             break;
           }
-          b.verdict = { failed, unavailable: [...unavailable, ...headMoved] };
+          const prevVerdict = typeof b.verdict === "object" ? b.verdict : undefined;
+          b.verdict = {
+            failed: [...(prevVerdict?.failed ?? []), ...failed],
+            unavailable: [...(prevVerdict?.unavailable ?? []), ...unavailable, ...headMoved],
+          };
           for (const n of headMoved) {
             b.dropped.push({ number: n, reason: "head-moved", detail: "changed before verdict" });
             yield* park(n, "head-moved", true);
@@ -1552,7 +1903,9 @@ export const layer = Layer.effect(
       if (cfg.mode === "live") {
         let currentBase = base;
         let pushedAt = 0;
-        for (let pushAttempt = 0; pushAttempt < 3; pushAttempt++) {
+        let nffReplays = 0;
+        let sameBaseRetries = 0;
+        for (;;) {
           // Verify fast-forward ancestry before pushing: Ruleset M refuses anything else, and a moved main makes push fail safely.
           const okAnc = yield* TrainGit.isAncestor(currentBase, batch.tip).pipe(Effect.provideService(TrainGit.Service, git));
           if (!okAnc) {
@@ -1567,20 +1920,27 @@ export const layer = Layer.effect(
             Effect.gen(function* () {
               const r = yield* git.run(
                 ["push", "--quiet", "--porcelain", "origin", `${batch.tip}:refs/heads/${cfg.base}`],
-                { env: gitEnv, allowFail: true },
+                { env: gitEnv, allowFail: true, timeoutMs: PUSH_TIMEOUT_MS },
               );
               if (r.code !== 0) {
                 // What main is now decides, not git's wording: GitHub also answers a lost race with `[remote rejected]
-                // (cannot lock ref ...)`. Unchanged: the push failed for another reason. A push can also land although
-                // git reports a failure (a lost connection): then it is done.
-                yield* git.run(["fetch", "--quiet", "--no-tags", "origin", `+refs/heads/${cfg.base}:refs/heads/${cfg.base}`], { env: gitEnv });
-                const newBase = yield* TrainGit.revParse(`refs/heads/${cfg.base}`).pipe(Effect.provideService(TrainGit.Service, git));
-                const landed = yield* TrainGit.isAncestor(batch.tip, newBase).pipe(Effect.provideService(TrainGit.Service, git));
-                if (!landed) {
-                  if (newBase === currentBase || pushAttempt >= 2) {
-                    return yield* new GitCommandError({ command: "push", code: r.code, stderr: `${r.stdout}\n${r.stderr}`.trim().slice(0, 500) });
-                  }
-                  return { ok: false as const, newBase };
+                // (cannot lock ref ...)`. A push can also land although git reports a failure (timeout or dropped
+                // connection); if the first fetch still sees `currentBase`, wait briefly and re-fetch once before
+                // deciding it did not land (2026-12-25 17:18Z: 834-PR push landed seconds after our immediate check).
+                const fetchMainAndCheck = Effect.gen(function* () {
+                  yield* git.run(["fetch", "--quiet", "--no-tags", "origin", `+refs/heads/${cfg.base}:refs/heads/${cfg.base}`], { env: gitEnv });
+                  const newBase = yield* TrainGit.revParse(`refs/heads/${cfg.base}`).pipe(Effect.provideService(TrainGit.Service, git));
+                  const landed = yield* TrainGit.isAncestor(batch.tip, newBase).pipe(Effect.provideService(TrainGit.Service, git));
+                  return { newBase, landed };
+                });
+                let check = yield* fetchMainAndCheck;
+                if (!check.landed && check.newBase === currentBase) {
+                  yield* Effect.sleep(Duration.millis(cfg.pushSettleDelayMs ?? PUSH_SETTLE_DELAY_MS));
+                  check = yield* fetchMainAndCheck;
+                }
+                if (!check.landed) {
+                  const error = new GitCommandError({ command: "push", code: r.code, stderr: `${r.stdout}\n${r.stderr}`.trim().slice(0, 500) });
+                  return { ok: false as const, newBase: check.newBase, error };
                 }
               }
               const nowMs = yield* Clock.currentTimeMillis;
@@ -1598,6 +1958,21 @@ export const layer = Layer.effect(
             pushedAt = pushResult.nowMs;
             break;
           }
+          if (pushResult.newBase === currentBase) {
+            if (sameBaseRetries >= PUSH_SAME_BASE_RETRIES) {
+              return yield* pushResult.error;
+            }
+            sameBaseRetries++;
+            yield* Effect.logWarning("train.push-retry").pipe(
+              Effect.annotateLogs({ attempt: sameBaseRetries, error: pushResult.error.stderr.slice(0, 200) }),
+            );
+            continue;
+          }
+          if (nffReplays >= 2) {
+            return yield* pushResult.error;
+          }
+          nffReplays++;
+          sameBaseRetries = 0;
           // `main` moved while this batch was building/checking: rebuild & check onto the new tip, and re-verify live PR
           // freshness (`refresh`) and `train.verdict` before pushing (SEC-05).
           const { newBase } = pushResult;

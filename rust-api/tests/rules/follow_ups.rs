@@ -8,10 +8,10 @@ pub fn compare(lines: &[Value]) -> Vec<String> {
     let root = lines[0]["root"].as_str().unwrap();
     let leads: Value = f::derive_follow_ups(&loader::load_repo(Path::new(root)).unwrap()).iter().map(|d| json!({
         "id": d.id, "derived": true, "source": d.source, "source_path": d.source_path, "index": d.index, "title": d.title, "question": d.question, "why": d.why, "targets": d.targets, "severity_guess": d.severity_guess,
-        "suggested_kind": d.suggested_kind, "credited": d.credited, "agent": d.agent, "created": d.created, "state": d.state, "promoted_to": d.promoted_to,
+        "suggested_kind": d.suggested_kind, "credited": d.credited, "agent": d.agent(), "created": d.created, "state": d.state, "promoted_to": d.promoted_to,
     })).collect();
     let mut out: Vec<String> = super::different("leads", &js::stringify(&lines[0]["leads"]), &js::stringify(&leads)).into_iter().collect();
-    let task_files = [Arc::new(RecordFile { path: "tasks/TASK-046016.md".into(), body: String::new(), data: json!({ "id": "TASK-046016", "follow_up_min": 2, "follow_up_max": 2 }) })];
+    let task_files = [Arc::new(RecordFile { path: "tasks/TASK-046016.md".into(), body: "".into(), data: json!({ "id": "TASK-046016", "follow_up_min": 2, "follow_up_max": 2 }).into() })];
     let bounds = f::follow_up_task_bounds(&task_files);
     let bounds_got: Value = lines[0]["boundsCases"].as_array().unwrap().iter().map(|c| {
         let reason = c[0].as_str();

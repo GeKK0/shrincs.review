@@ -18,8 +18,13 @@ interface RecordBatch {
   path?: string;
 }
 
-const { pins, policy, cache } = workerData as { pins: PinFrontMatter[]; policy: Policy; cache?: string };
-const streamed = streamChecksWhileLoading(pins, policy);
+const { pins, policy, cache, neededShaIds } = workerData as {
+  pins: PinFrontMatter[];
+  policy: Policy;
+  cache?: string;
+  neededShaIds?: string[];
+};
+const streamed = streamChecksWhileLoading(pins, policy, neededShaIds ? { neededShaIds: new Set(neededShaIds) } : undefined);
 function validCachedRows(rows: CheckedRecord[], items: RecordBatch["items"]): boolean {
   return (
     rows.length === items.length &&

@@ -60,6 +60,40 @@ function hold(root: string, env = localEnv()): Promise<ChildProcess> {
 
 const exited = (c: ChildProcess) => new Promise<number | null>((done) => (c.exitCode !== null || c.signalCode !== null ? done(c.exitCode) : c.on("exit", (code) => done(code))));
 
+/** Collect a child's stderr and resolve `until(text)` once it contains `text`, with a timeout guard. */
+function captureStderr(child: ChildProcess) {
+  let stderr = "";
+  const waiters: { text: string; resolve: () => void }[] = [];
+  const settle = () => {
+    for (let i = waiters.length - 1; i >= 0; i--) {
+      const w = waiters[i]!;
+      if (!stderr.includes(w.text)) continue;
+      waiters.splice(i, 1);
+      w.resolve();
+    }
+  };
+  child.stderr!.on("data", (d: Buffer) => {
+    stderr += d.toString();
+    settle();
+  });
+  return {
+    text: () => stderr,
+    until: (text: string, timeoutMs = 30_000) =>
+      new Promise<void>((resolve, reject) => {
+        if (stderr.includes(text)) return resolve();
+        // An already-exited child will never print `text`: fail now instead of waiting out the timeout.
+        if (child.exitCode !== null || child.signalCode !== null) {
+          return reject(new Error(`child exited (${child.exitCode ?? child.signalCode}) before ${JSON.stringify(text)}; stderr: ${stderr}`));
+        }
+        const timer = setTimeout(() => reject(new Error(`timed out waiting for ${JSON.stringify(text)}; stderr: ${stderr}`)), timeoutMs);
+        waiters.push({ text, resolve: () => { clearTimeout(timer); resolve(); } });
+        child.once("exit", (code) => {
+          if (waiters.some((w) => w.text === text)) reject(new Error(`child exited (${code}) before ${JSON.stringify(text)}; stderr: ${stderr}`));
+        });
+      }),
+  };
+}
+
 function validate(root: string, env: NodeJS.ProcessEnv, cmd = "validate") {
   return spawnSync("bun", [CLI, cmd, root], { encoding: "utf8", env });
 }
@@ -121,23 +155,23 @@ describe("one full load at a time across worktrees", () => {
     const holder = await hold(main);
     const waiting = spawn("bun", [CLI, "validate", wt], { env: localEnv(), stdio: ["ignore", "pipe", "pipe"] });
     children.push(waiting);
-    let stderr = "";
-    waiting.stderr!.on("data", (d: Buffer) => (stderr += d.toString()));
-    await new Promise((r) => setTimeout(r, 1000));
+    const err = captureStderr(waiting);
+    await err.until("validation slot: waiting");
     expect(waiting.exitCode).toBeNull();
-    expect(stderr).toContain("validation slot: waiting");
+    expect(err.text()).toContain("validation slot: waiting");
     holder.kill("SIGKILL"); // a crash: no cleanup code runs
     expect(await exited(waiting)).toBe(0);
-    expect(stderr).toContain("validation slot: got slot 0");
+    expect(err.text()).toContain("validation slot: got slot 0");
     // and later runs are not blocked by anything the dead holder left behind
     expect(validate(wt, localEnv({ SHRINCS_VALIDATE_WAIT: "0" })).status).toBe(0);
   });
   it("a cancelled waiter holds nothing", async () => {
     const { main, wt } = cloneWithWorktree();
     const holder = await hold(main);
-    const waiting = spawn("bun", [CLI, "validate", wt], { env: localEnv(), stdio: "ignore" });
+    const waiting = spawn("bun", [CLI, "validate", wt], { env: localEnv(), stdio: ["ignore", "pipe", "pipe"] });
     children.push(waiting);
-    await new Promise((r) => setTimeout(r, 500));
+    const err = captureStderr(waiting);
+    await err.until("validation slot: waiting");
     waiting.kill("SIGINT");
     await exited(waiting);
     holder.kill("SIGTERM");
@@ -197,6 +231,7 @@ describe("one full load at a time across worktrees", () => {
   });
   it("cli.ts takes the slot before loading the Effect runtime, the schemas or any record", () => {
   const imports = (file: string) => [...readFileSync(join(ROOT, "checker/src", file), "utf8").matchAll(/^import .* from "([^"]+)";$/gm)].map((m) => m[1]);
-  expect(imports("cli.ts")).toEqual(["node:path", "./validation-slot.ts"]);
+  expect(imports("cli.ts")).toEqual(["node:path", "./cli-usage.ts", "./validation-slot.ts"]);
+  expect(imports("cli-usage.ts")).toEqual([]);
   expect(imports("validation-slot.ts").every((m) => m!.startsWith("node:"))).toBe(true);
 });

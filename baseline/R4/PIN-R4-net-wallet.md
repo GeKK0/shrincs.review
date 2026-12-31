@@ -42,6 +42,7 @@ paths:
   "tests/shrincs_regtest.rs": "95bd759ba296ec5d919f0ebccec40686bc997ea0"
   "src/wallet/tx_builder.rs": "6a1ab40796e481416528f9042deca892b236aa26"
   "src/wallet/mod.rs": "4c8fa002cf9702d5083f42ec304a3e9823705ce6"
+  ".github/workflows/cont_integration.yml": "c071aa84bc46edc2a513509a6f1cb3e810b1692e"
 license: "NOASSERTION"
 family: "A"
 tier: "Tier-1"
@@ -103,6 +104,7 @@ Branch `feat/p2mr` of `shrincsnet/bdk-dev`, 10 commits and 34 files ahead of `ma
 | `tests/shrincs_regtest.rs` | `95bd759ba296ec5d919f0ebccec40686bc997ea0` |
 | `src/wallet/tx_builder.rs` | `6a1ab40796e481416528f9042deca892b236aa26` |
 | `src/wallet/mod.rs` | `4c8fa002cf9702d5083f42ec304a3e9823705ce6` |
+| `.github/workflows/cont_integration.yml` | `c071aa84bc46edc2a513509a6f1cb3e810b1692e` |
 
 ## Permalinks
 
@@ -137,6 +139,7 @@ Branch `feat/p2mr` of `shrincsnet/bdk-dev`, 10 commits and 34 files ahead of `ma
 - `tests/shrincs_regtest.rs`: https://github.com/shrincsnet/bdk-dev/blob/88a2202a87c4cce92db474c5c0c4997ada2d4cab/tests/shrincs_regtest.rs
 - `src/wallet/tx_builder.rs`: https://github.com/shrincsnet/bdk-dev/blob/88a2202a87c4cce92db474c5c0c4997ada2d4cab/src/wallet/tx_builder.rs
 - `src/wallet/mod.rs`: https://github.com/shrincsnet/bdk-dev/blob/88a2202a87c4cce92db474c5c0c4997ada2d4cab/src/wallet/mod.rs
+- `.github/workflows/cont_integration.yml`: https://github.com/shrincsnet/bdk-dev/blob/88a2202a87c4cce92db474c5c0c4997ada2d4cab/.github/workflows/cont_integration.yml
 
 ## License
 

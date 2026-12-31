@@ -23,8 +23,8 @@ use std::{
 use tokio::{io::AsyncReadExt, sync::mpsc, task::{AbortHandle, spawn_blocking}, time::Instant};
 
 const KEEP: usize = 3;
-/// Maximum compressed tarball download size (512 MiB).
-pub const DEFAULT_MAX_TARBALL_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum compressed tarball download size (2 GiB).
+pub const DEFAULT_MAX_TARBALL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum number of file/directory entries permitted in a synced content tarball.
 pub const DEFAULT_MAX_TARBALL_ENTRIES: usize = 2_000_000;
 /// Bounds for `SHRINCS_CONTENT_SYNC_MAX_ENTRIES`.
@@ -464,8 +464,9 @@ pub struct ContentSync {
     opts: ContentSyncOptions,
     stop: Stop,
     state: Mutex<State>,
-    /// Called when new content has come into force and the writer is free again.
-    pub imported: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Called when new content has come into force and the writer is free again. The import waits for what it returns (the server's
+    /// `prepare`, which builds the knowledge atlas), so that it does not run beside the import's next phase.
+    pub imported: OnceLock<Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>>,
     /// For tests: called between the end of a run and the start of the one that waits.
     pub handing_over: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
@@ -581,7 +582,10 @@ impl ContentSync {
         // In a task of its own: it goes on when nobody waits for it.
         let task = tokio::spawn(async move {
             let failed = |sha: &Option<String>| SyncOutcome::Failed { sha: sha.clone(), error: CANCELLED.into() };
+            let job = this.app.heavy_turn("content-sync").await;
             let out = if this.stop.stopped() { failed(&sha) } else { this.attempt(&sha).await.unwrap_or_else(|Cancelled| failed(&sha)) };
+            this.refresh_corpus().await;
+            drop(job);
             this.opts.fetcher.settle(out.status() != "failed");
             // What waits is scheduled before anybody else can look: a push that came later would run first, and the older commit would
             // then replace it, unless the newer one contains it. After a force-push it need not.
@@ -606,6 +610,23 @@ impl ContentSync {
         self.check()?;
         Ok(out)
     }
+    /// Still with the import's turn: the MCP corpus for the content in force, made on the import's reader if requests used one of the
+    /// content before (`corpus::refresh_after_import`). Without a reader, or when that fails, the old one is only dropped.
+    async fn refresh_corpus(self: &Arc<Self>) {
+        let this = self.clone();
+        let _ = blocking(move || {
+            let made = this.opts.reader.as_ref().filter(|_| !this.stop.stopped()).map(|reader| crate::mcp::corpus::refresh_after_import(&this.app.ctx(Db::hold_reader(reader))));
+            match made {
+                Some(Ok(Some(r))) => this.log(&js::stringify(&json!({
+                    "msg": "content-sync.corpus_refreshed", "waited_ms": r.waited_ms, "before_freed": r.before_freed, "rss_mib": resident_mib(),
+                }))),
+                Some(Ok(None)) => {}
+                _ => crate::mcp::corpus::drop_stale_corpus(&this.app),
+            }
+            Ok(())
+        }).await;
+    }
+
     fn check(&self) -> Result<(), Cancelled> {
         if self.stop.stopped() { Err(Cancelled) } else { Ok(()) }
     }
@@ -680,7 +701,7 @@ impl ContentSync {
                 let done = ok!(blocking(move || Ok(this.run_steps())).await);
                 self.log(&js::stringify(&json!({ "msg": "content-sync.steps_retried", "sha": target.sha, "failed": done.failed, "held_ms": held_json(&done.held_ms) })));
                 if let Some(tell) = self.imported.get() {
-                    tell();
+                    tell().await;
                 }
             }
             return Ok(Ok(SyncOutcome::Unchanged { sha: current }));
@@ -700,25 +721,33 @@ impl ContentSync {
             self.log(&js::stringify(&json!({ "msg": "content-sync.older", "sha": target.sha, "current": current })));
             return Ok(Ok(SyncOutcome::Older { sha: target.sha, current: current.unwrap_or_default() }));
         }
+        // Each phase is recorded in the memory watch (`service.memory_detail`), to tell which one a peak of the import belongs to.
         at.stage = "verify";
         let before = resident_mib();
+        let phase = self.app.heavy_job("content-sync:verify");
         let verified = ok!(self.fetch_verified(&target.sha).await?);
+        drop(phase);
         let loaded = resident_mib();
         at.stage = "publish";
         let this = self.clone();
         let commit = target.clone();
+        let phase = self.app.heavy_job("content-sync:publish");
         let Some((mut result, publish_ms)) = ok!(blocking(move || this.import_and_swap(verified, &commit)).await) else { return Err(Cancelled) };
+        drop(phase);
         // The content and its task rows are in force, and requests see it from now on: the atlas is built for it now, once, not by
-        // each request that needs it while the steps run (each build is a GB or more of memory). The rest of the import follows in
-        // holds of its own, and then the atlas is brought up to date with what the steps changed.
+        // each request that needs it while the steps run (each build is a GB or more of memory). The import waits for it: built beside
+        // the steps, the two together added GB to the import's peak (2026-12-23). The rest of the import follows in holds of its own,
+        // and then the atlas is brought up to date with what the steps changed.
         if let Some(tell) = self.imported.get() {
-            tell();
+            tell().await;
         }
         let this = self.clone();
+        let phase = self.app.heavy_job("content-sync:steps");
         let done = ok!(blocking(move || Ok(this.run_steps())).await);
+        drop(phase);
         (result.synthesized, result.ledger_posted) = (done.synthesized, done.ledger_posted);
         if let Some(tell) = self.imported.get() {
-            tell();
+            tell().await;
         }
         let writer_ms = done.held_ms.iter().map(|(_, ms)| *ms).chain([publish_ms]).max().unwrap_or(publish_ms);
         let mut held = vec![("publish", publish_ms)];
@@ -908,6 +937,14 @@ impl ContentSync {
                 ctx.db.end_snapshot();
                 plan.ok().map(|p| (repo, p))
             });
+            // What follow-ups become tasks is worked out on a reader too. When that fails, the step does it all, and reports why.
+            if step == ImportStep::Synthesize && let Some(reader) = &self.opts.reader {
+                let ctx = self.app.ctx(Db::hold_reader(reader));
+                if let Some(repo) = ctx.repo.clone() {
+                    let _ = crate::tasks::plan_follow_ups(&ctx, &repo);
+                }
+                ctx.db.end_snapshot();
+            }
             // Settlement is worked out on a snapshot before the writer is taken (#132717); only its posting holds the writer.
             let plan = (step == ImportStep::Ledger).then_some(self.opts.reader.as_ref()).flatten().and_then(|reader| {
                 let ctx = self.app.ctx(Db::hold_reader(reader));
@@ -989,6 +1026,10 @@ impl ContentSync {
             }
         }
         self.state.lock().steps_pending = false;
+        let repo = self.app.content.read().repo.clone();
+        if let Some(repo) = repo.as_deref() {
+            crate::tasks::forget_import_preparations(repo);
+        }
         done
     }
 
@@ -1070,7 +1111,8 @@ impl ContentSync {
         let writer_ms = held.elapsed().as_millis() as u64;
         self.app.note_writer_hold("content-sync:rows", writer_ms);
         if result.is_ok() {
-            crate::mcp::corpus::drop_stale_corpus(&self.app);
+            // The MCP corpus of the content before is kept: requests use it until the import makes the new one at its end
+            // (`refresh_corpus`).
             crate::atlas_cache::drop_stale_atlas(&self.app);
         } else {
             forget_writer_answered_duplicates(&self.app);
@@ -1121,7 +1163,7 @@ struct Progress {
 }
 
 /// Ledger entries posted in one writer hold when a settlement plan is posted: about half a second's worth.
-const SETTLEMENT_PART: usize = 250;
+pub(crate) const SETTLEMENT_PART: usize = 250;
 
 fn held_json(held: &[(&str, u64)]) -> Value {
     Value::Object(held.iter().map(|(step, ms)| ((*step).to_owned(), (*ms).into())).collect())

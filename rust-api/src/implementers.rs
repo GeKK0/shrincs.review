@@ -3,6 +3,7 @@
 //! a quorum, a ledger entry or anyone else's record. There is no edit or delete operation: a new version supersedes
 //! an older one and both stay public. Everything they write is public at once (same time, same data) and is served
 //! inside the untrusted envelope (protocol Part 8), labelled "Implementer".
+use crate::checker::packed_json::Json;
 use crate::{
     audit::{AuditInput, append_audit}, autoreview::finding_content_hash,
     checker::{
@@ -11,7 +12,7 @@ use crate::{
         model::{RecordFile, SEVERITIES}, text::{locale_cmp, neutralize},
     },
     context::Ctx, js, lint::lint_text, people::{is_maintainer, person_row, public_implementer, require_person},
-    tasks::{Restore, SynthSpec, TaskRow, derive_ctx, ensure_synthetic, live_state, memoized_reads, next_id, unique_pin_ids},
+    tasks::{Restore, SynthSpec, TaskRow, derive_ctx, ensure_synthetic, live_state, memoized_reads, next_id, normalize_pins_for_baseline, unique_pin_ids},
     util::{Category, Error, Object, Res, base64url, fail, invalid, not_found, parse_json_or, sev_rank, string_array, strings},
 };
 use indexmap::{IndexMap, IndexSet};
@@ -546,7 +547,7 @@ pub fn ask_policy(ctx: &Ctx, k: AskKind) -> AskPolicy {
 
 /// Pin IDs cited by a record's own `pins` front matter.
 fn pin_ids_of_record(r: &RecordFile) -> Vec<String> {
-    r.get("pins").and_then(Value::as_array).into_iter().flatten().filter_map(|p| p.get("pin")?.as_str().map(str::to_owned)).collect()
+    r.get("pins").and_then(Json::as_array).into_iter().flatten().filter_map(|p| p.get("pin")?.as_str().map(str::to_owned)).collect()
 }
 
 fn collect_target_pins(by_id: &mut HashMap<String, Vec<String>>, wanted: &HashSet<&str>, r: &RecordFile) {
@@ -555,8 +556,14 @@ fn collect_target_pins(by_id: &mut HashMap<String, Vec<String>>, wanted: &HashSe
     }
 }
 
-/// Pin IDs cited by the targets' own records (graph nodes, findings, baseline pins, ...), deduplicated in target order.
+/// Pin IDs cited by the targets' own records (graph nodes, findings, baseline pins, ...), normalized to
+/// `repo.baseline_current` and deduplicated in target order (#183271, #164867, #186045, #173005).
 pub fn ask_target_pins(ctx: &Ctx, targets: &[String]) -> Vec<String> {
+    ask_target_pins_for_baseline(ctx, targets, None)
+}
+
+/// Same as [`ask_target_pins`], normalizing derived pins against `baseline` (or `repo.baseline_current` when `None`).
+pub fn ask_target_pins_for_baseline(ctx: &Ctx, targets: &[String], baseline: Option<&str>) -> Vec<String> {
     let Some(repo) = ctx.repo.as_ref().filter(|_| !targets.is_empty()) else { return vec![] };
     let wanted: HashSet<&str> = targets.iter().map(String::as_str).collect();
     let mut by_id: HashMap<String, Vec<String>> = HashMap::new();
@@ -580,7 +587,8 @@ pub fn ask_target_pins(ctx: &Ctx, targets: &[String]) -> Vec<String> {
             pins.extend(found.iter().cloned());
         }
     }
-    unique_pin_ids(&pins)
+    let target_baseline = baseline.filter(|b| !b.is_empty()).unwrap_or(&repo.baseline_current);
+    normalize_pins_for_baseline(repo, target_baseline, &pins)
 }
 
 fn ask_spec(ctx: &Ctx, k: AskKind, e: &EntryRow, restore: Option<Restore>, recorded: Option<&Object>) -> SynthSpec {
@@ -590,7 +598,7 @@ fn ask_spec(ctx: &Ctx, k: AskKind, e: &EntryRow, restore: Option<Restore>, recor
     let baseline = recorded.and_then(|d| d.get("baseline")).and_then(Value::as_str)
         .map_or_else(|| ctx.repo.as_ref().map_or("R1", |r| r.baseline_current.as_str()).to_owned(), str::to_owned);
     let pins = recorded.and_then(|d| d.get("pins")).filter(|v| v.is_array())
-        .map_or_else(|| ask_target_pins(ctx, &targets), |v| unique_pin_ids(&strings(Some(v))));
+        .map_or_else(|| ask_target_pins_for_baseline(ctx, &targets, Some(&baseline)), |v| unique_pin_ids(&strings(Some(v))));
     let audit = match json!({ "pins": pins, "baseline": baseline }) {
         Value::Object(o) => o,
         _ => Object::new(),
@@ -1107,8 +1115,8 @@ pub fn watch_items(ctx: &Ctx, scope: &[String], filter: &WatchFilter) -> Res<Vec
 
     for b in ctx.repo.iter().flat_map(|r| &r.findings) {
         let f = &b.finding;
-        let pins: Vec<String> = f.get("pins").and_then(Value::as_array).into_iter().flatten()
-            .filter_map(|p| p.get("pin").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
+        let pins: Vec<String> = f.get("pins").and_then(Json::as_array).into_iter().flatten()
+            .filter_map(|p| p.get("pin").and_then(Json::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
             .collect::<IndexSet<_>>().into_iter().collect();
         if !pins.iter().any(|p| pin_in_scope(p, scope)) {
             continue;
@@ -1189,8 +1197,8 @@ pub fn watch_items(ctx: &Ctx, scope: &[String], filter: &WatchFilter) -> Res<Vec
             if n.str("type") != Some("implementer-dossier") {
                 continue;
             }
-            let pins: Vec<String> = n.get("pins").and_then(Value::as_array).into_iter().flatten()
-                .filter_map(|p| p.get("pin").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
+            let pins: Vec<String> = n.get("pins").and_then(Json::as_array).into_iter().flatten()
+                .filter_map(|p| p.get("pin").and_then(Json::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
                 .collect::<IndexSet<_>>().into_iter().collect();
             let focus_entry = n.str("focus_entry").unwrap_or("");
             let in_scope = pins.iter().any(|p| pin_in_scope(p, scope)) || (!focus_entry.is_empty() && focus_ids_in_scope.contains(focus_entry));

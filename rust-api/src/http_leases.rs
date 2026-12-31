@@ -1,8 +1,10 @@
-//! Public lease reads. The detail never includes notes.
+//! Public lease reads. The unauthenticated detail never includes notes; an authenticated holder may pass `?include_notes=1` for uncached note read-back.
 use crate::{
-    app::{Lane, Route, cached, unauth_call}, auth, context::Ctx, http_boundary::{Reply, TaskRequest}, http_internal::verify_request, js,
+    app::{Lane, Route, cached, unauth_call}, auth,
+    checker::{envelope::{envelope, new_boundary}, text::neutralize},
+    context::Ctx, http_boundary::{Reply, TaskRequest}, http_internal::verify_request, js,
     leases::{active_holder_lease_ids, lease_row, work_packet}, snapshot::{LeaseSelection, read_leases},
-    util::{Error, MIN, Res, iso},
+    util::{Error, MIN, Res, iso, parse_json_or},
 };
 use serde_json::{Value, json};
 
@@ -58,11 +60,46 @@ fn detail(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     if c.query("include_packet") == Some("1") {
         return holder_packet(ctx, c);
     }
+    // Opt-in uncached holder-only note read-back (while public/non-holder detail responses stay note-free and
+    // GET /api/v1/leases preserves its 15s public snapshot cache per REQ-604).
+    if c.query("include_notes") == Some("1") {
+        return holder_notes(ctx, c);
+    }
     let Some(Value::Object(mut lease)) = read_leases(ctx, LeaseSelection::Id(c.param("id")))?.pop() else {
         return Ok(Reply::json(404, &json!({ "error": "invalid-input", "reason": "not-found: lease" })));
     };
     lease.shift_remove("notes");
     Ok(Reply::json(200, &lease.into()))
+}
+
+/// Uncached authenticated holder-only read of a lease detail with its own notes (canonical neutralized + enveloped text).
+/// Unauthenticated requests return 401; missing or non-holder leases share the public 404.
+fn holder_notes(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
+    let Some(a) = auth::authenticate(ctx, c.header("authorization").as_deref(), c.header("cookie").as_deref())? else {
+        return Ok(Reply::json(401, &json!({ "error": "unauthenticated" })));
+    };
+    let id = c.param("id");
+    let Some(row) = lease_row(ctx, id)?.filter(|l| l.holder == a.person) else {
+        return Ok(Reply::json(404, &json!({ "error": "invalid-input", "reason": "not-found: lease" })));
+    };
+    let Some(Value::Object(mut lease)) = read_leases(ctx, LeaseSelection::Id(&row.id))?.pop() else {
+        return Ok(Reply::json(404, &json!({ "error": "invalid-input", "reason": "not-found: lease" })));
+    };
+    let boundary = new_boundary(ctx);
+    let rows = ctx.db.all::<(i64, String, String, String, String, i64)>(
+        "SELECT seq, type, at, content, flags, author FROM notes WHERE lease = ? ORDER BY seq LIMIT 250",
+        [&row.id],
+    )?;
+    let notes: Vec<Value> = rows.into_iter().map(|(seq, kind, at, content, flags, author)| {
+        let clean = neutralize(&content);
+        let enveloped = envelope(ctx, &clean, &format!("{}#note-{seq}", row.id), Some(author), Some(&boundary));
+        json!({
+            "seq": seq, "type": kind, "at": at, "flags": parse_json_or(&flags, json!([])), "content": enveloped,
+        })
+    }).collect();
+    lease.insert("boundary".into(), boundary.into());
+    lease.insert("notes".into(), notes.into());
+    Ok(Reply::json_reply(&lease.into()))
 }
 
 /// The authenticated holder's recovery read of an active, unexpired lease's work packet. Read only: no settlement or sweep.

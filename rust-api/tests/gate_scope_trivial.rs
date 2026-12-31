@@ -67,8 +67,8 @@ fn finding_record(id: &str, claimed_severity: &str, author: i64) -> Arc<RecordFi
             "targets": ["SPC-example"],
             "pins": [{ "pin": "PIN-R0-bip", "path": "SHRINCS.md" }],
             "links": [{ "type": "about", "target": "SPC-example" }],
-        }),
-        body: String::new(),
+        }).into(),
+        body: "".into(),
     })
 }
 
@@ -85,8 +85,8 @@ fn review_record(id: &str, subject: &str, reviewer: i64, verdict: &str, created:
             "severity_assessment": { "level": "informational", "definition": "informational" },
             "created": created,
             "updated": created,
-        }),
-        body: String::new(),
+        }).into(),
+        body: "".into(),
     })
 }
 
@@ -761,7 +761,9 @@ fn review_history_aligns_trivial_is_free_and_refreshes_on_overturn() {
     let make_repo = |decisions: Vec<Arc<RecordFile>>| {
         let mut r = shrincs_api::checker::loader::load_repo(&common::fixture()).unwrap();
         let mut dup_rev = (*review_record("REV-910004", "FND-910001", 24, "duplicate-of", "2026-12-19")).clone();
-        dup_rev.data["duplicate_of"] = json!("FND-000001");
+        let mut data = dup_rev.data.to_value();
+        data["duplicate_of"] = json!("FND-000001");
+        dup_rev.data = data.into();
         r.findings.push(FindingBundle {
             dir: "findings/FND-910001".into(),
             finding: finding_record("FND-910001", "informational", 10),
@@ -820,8 +822,8 @@ fn review_history_aligns_trivial_is_free_and_refreshes_on_overturn() {
             "reason": "Actionable upstream spec ambiguity.",
             "authors": [1],
             "created": "2026-12-20",
-        }),
-        body: String::new(),
+        }).into(),
+        body: "".into(),
     });
     import_repo(&ctx, "req-2", "system:import", Some(make_repo(vec![dec_accept.clone()])), false).unwrap();
 
@@ -843,8 +845,8 @@ fn review_history_aligns_trivial_is_free_and_refreshes_on_overturn() {
             "reason": "Reopen for round 2.",
             "authors": [1],
             "created": "2026-12-21",
-        }),
-        body: String::new(),
+        }).into(),
+        body: "".into(),
     });
     import_repo(&ctx, "req-3", "system:import", Some(make_repo(vec![dec_accept, dec_reopen])), false).unwrap();
     assert_eq!(matched_of(23, "FND-910001"), None);
@@ -872,9 +874,11 @@ fn settle_ledger_caps_informational_findings_per_day_from_dec_19_as_reconcile_ad
     for i in 1..=25 {
         let id = format!("FND-9200{i:02}");
         let mut f = (*finding_record(&id, "informational", 77)).clone();
-        f.data["created"] = json!("2026-12-19");
-        f.data["targets"] = json!([format!("SPC-bip-{i}")]);
-        f.data["links"] = json!([]);
+        let mut data = f.data.to_value();
+        data["created"] = json!("2026-12-19");
+        data["targets"] = json!([format!("SPC-bip-{i}")]);
+        data["links"] = json!([]);
+        f.data = data.into();
         repo.findings.push(FindingBundle {
             dir: format!("findings/{id}"),
             finding: Arc::new(f),

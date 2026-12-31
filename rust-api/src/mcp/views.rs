@@ -3,6 +3,7 @@
 //! Every contributor-written string is wrapped in the protocol Part 8 untrusted envelope with one boundary per response
 //! (REQ-572); maintainer-gated text (pins, maintainer-scoped task scopes) is returned as is. A pin reference's `symbol` is
 //! free text its record's author wrote, so it is wrapped.
+use crate::checker::packed_json::Json;
 use super::corpus::{Corpus, Entry, Live};
 use crate::{checker::{envelope::envelope, text::neutralize}, context::Ctx, js, util::{Object, Res}};
 use serde_json::{Value, json};
@@ -15,7 +16,7 @@ fn wrap(ctx: &Ctx, e: &Entry, text: &str, boundary: &str, field: &str) -> Value 
     if e.trusted {
         return text.into();
     }
-    let id = if matches!(field, "title" | "summary") { e.id.clone() } else { format!("{}#{field}", e.id) };
+    let id = if matches!(field, "title" | "summary") { e.id.to_string() } else { format!("{}#{field}", e.id) };
     envelope(ctx, text, &id, e.authors.first().copied(), Some(boundary))
 }
 
@@ -24,7 +25,7 @@ fn neutral<'a>(e: &Entry, text: &'a str) -> Cow<'a, str> {
 }
 
 pub fn source_url(ctx: &Ctx, e: &Entry) -> Option<String> {
-    e.path.as_ref().filter(|p| !p.is_empty()).map(|p| format!("https://github.com/{}/blob/main/{p}", ctx.config.content_repo))
+    e.path().map(|p| format!("https://github.com/{}/blob/main/{p}", ctx.config.content_repo))
 }
 
 /// Short view: identity, state and enveloped, guardrail-sanitized title/summary. Used by lists, search and the context pack.
@@ -68,9 +69,9 @@ pub fn full_of(ctx: &Ctx, e: &Entry, (state, severity): (Option<&str>, Option<&s
     let mut out = brief_of(ctx, e, state, severity, boundary);
     let mut put = |k: &str, v: Value| drop(out.insert(k.to_owned(), v));
     // `undefined` writes no key.
-    let copy = |from: &Value, keys: &[&str]| keys.iter().filter_map(|k| Some(((*k).to_owned(), from.get(*k)?.clone()))).collect::<Object>();
-    let text_in = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_owned);
-    put("path", json!(e.path));
+    let copy = |from: &Json, keys: &[&str]| keys.iter().filter_map(|k| Some(((*k).to_owned(), from.get(*k)?.to_value()))).collect::<Object>();
+    let text_in = |v: &Json, k: &str| v.get(k).and_then(Json::as_str).filter(|t| !t.is_empty()).map(str::to_owned);
+    put("path", json!(e.path()));
     put("updated", e.updated.as_str().into());
     put("authors", json!(e.authors));
     put("targets", json!(e.targets));
@@ -84,12 +85,12 @@ pub fn full_of(ctx: &Ctx, e: &Entry, (state, severity): (Option<&str>, Option<&s
     put("pins", e.pins().map(|p| {
         let mut v = copy(p, &["pin", "path"]);
         for k in ["lines", "blob"] {
-            v.extend(p.get(k).filter(|x| js::truthy(Some(x))).map(|x| (k.to_owned(), x.clone())));
+            v.extend(p.get(k).filter(|x| js::truthy(Some(x))).map(|x| (k.to_owned(), x.to_value())));
         }
         if let Some(symbol) = text_in(p, "symbol") {
             v.insert("symbol".into(), wrap(ctx, e, &neutral(e, &symbol), boundary, "pin-symbol"));
         }
-        v.extend(p.get("permalink").filter(|x| js::truthy(Some(x))).map(|x| ("permalink".to_owned(), x.clone())));
+        v.extend(p.get("permalink").filter(|x| js::truthy(Some(x))).map(|x| ("permalink".to_owned(), x.to_value())));
         Value::Object(v)
     }).collect());
     put("facts", facts.into());

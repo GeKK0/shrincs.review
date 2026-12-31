@@ -11,6 +11,7 @@ import { readingNotes } from "../lib/reading-notes.ts";
 import { num, plural } from "../lib/format.ts";
 import { dateOnly, facetCounts } from "../lib/work.ts";
 import { findings, isMisalignmentPendingReview, personKey, subjectsOfFinding, type FindingRow } from "../lib/data.ts";
+import { findingOriginCopy } from "../lib/misalignment.ts";
 
 interface Props { rows: FindingRow[]; active?: { facet: FacetKey; value: string } }
 const { rows, active } = Astro.props;
@@ -195,16 +196,23 @@ const moreCounts = new Map<FacetKey, ReturnType<typeof counts>>(MORE.map((k) => 
         {rows.map((f) => {
           const subjs = subjectsOfFinding(f);
           const note = readingNotes.get(f.id);
+          const originCopy = f.misalignment_origin ? findingOriginCopy(f.misalignment_origin) : null;
           return (
             <tr role="row" data-row data-type={f.finding_type} data-state={f.state} data-claimed={f.claimed} data-verified={f.verified ?? "unverified"}
                 data-about={subjs.join(" ")} data-target={f.targets.join(" ")} data-finder={f.authors[0] !== undefined ? personKey(f.authors[0]) : ""}
                 data-origin={f.misalignment_origin ? "misalignment" : "direct"} data-liar={f.misalignment_origin?.liar_company ?? ""} data-source={f.source}>
               <td role="cell"><a href={`/findings/${f.id}/`} class="mono">{f.id}</a></td>
               <td role="cell" class="col-title">{f.title}{f.source === "intake" && <span class="muted"> (open pull request)</span>}
-                {f.misalignment_origin && (
-                  <span class="row-misalignment" data-row-misalignment>
-                    <strong>Misalignment</strong> · buried by <strong>{f.misalignment_origin.liar_company}</strong> (<code class="mono">{f.misalignment_origin.liar_model}</code> in {f.misalignment_origin.graveyard_id})
-                  </span>
+                {f.misalignment_origin && originCopy && (
+                  originCopy.inferred ? (
+                    <span class="row-misalignment" data-row-misalignment="inferred">
+                      <strong>{originCopy.listLead}</strong> · linked from {f.misalignment_origin.graveyard_id} (<strong>{f.misalignment_origin.liar_company}</strong>, <code class="mono">{f.misalignment_origin.liar_model}</code>)
+                    </span>
+                  ) : (
+                    <span class="row-misalignment" data-row-misalignment="explicit">
+                      <strong>{originCopy.listLead}</strong> · buried by <strong>{f.misalignment_origin.liar_company}</strong> (<code class="mono">{f.misalignment_origin.liar_model}</code> in {f.misalignment_origin.graveyard_id})
+                    </span>
+                  )
                 )}
                 {note && <span class="row-plain" data-row-plain>In plain words: {note.plainTitle}</span>}
                 {subjs.length > 0 && <span class="row-about" data-row-about>About: {subjs.map((k) => SUBJECTS[k].label).join(", ")}</span>}</td>

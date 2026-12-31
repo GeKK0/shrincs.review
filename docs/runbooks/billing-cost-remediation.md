@@ -57,17 +57,41 @@ bun run package:rust-api             # ARM64 Task API binary; record $BINARY and
 
 Verify the ARM64 binary SHA-256 against the builder output. Stage the pinned Litestream writer in
 `dist/cache/` ([host README](../../infra/host/README.md)). `release:prepare` rebuilds the host
-archive for a new API release. Before the API restart, set the explicit review caps on the API host
-in `/etc/shrincs/api.env` (added by hand, **not** by cloud-init — changing user data replaces the
-instance):
+archive for a new API release.
 
-```sh
-AUTO_REVIEW_DAILY_CAP_USD=30
-AUTO_REVIEW_MONTHLY_CAP_USD=800
-```
+**Auto-review spend caps: this runbook sets none.** An earlier version of this step pinned `$30` a
+day and `$800` a month in `/etc/shrincs/api.env`. Do not add those lines. A month cap below the
+spend already booked for the month refuses every dispatch: the `$800` cap of #129729 did that from
+2026-12-21 until the `$10,000` cap of #209099 replaced it (`$3,252.54` was booked when #209099 was
+opened).
 
-The merged defaults are already `$30/day` and `$800/month` (under the `$1,000/month` Bedrock
-budget); the env lines pin them explicitly. Do not downgrade or omit them.
+- **Code defaults** (`PER_ITEM_USD`, `PER_DAY_USD`, `PER_MONTH_USD` in
+  `rust-api/src/autoreview.rs`; owner decision 2026-12-26, #209099): `$2` per item, `$1,000` per UTC
+  day, `$10,000` per month.
+- **An env line wins over the default.** `AUTO_REVIEW_ITEM_CAP_USD`, `AUTO_REVIEW_DAILY_CAP_USD`
+  and `AUTO_REVIEW_MONTHLY_CAP_USD` in `/etc/shrincs/api.env` each replace one default when the
+  value is a positive number up to 1,000,000. An empty, zero, negative or non-numeric value keeps
+  the default. The API reads them once at start, so an edit takes effect at the next restart of
+  `shrincs-api`. Cap lines are added by hand on the host: cloud-init writes `api.env` only when the
+  instance is created, and it writes no cap line.
+- **A line left in `api.env` outlives releases.** It overrides the default of every later release,
+  so a release that changes a default changes nothing while the line is there. It does not
+  survive a replacement of the instance. Check before you rely on a default (read-only, on the API
+  host; no output means the code defaults apply):
+  ```sh
+  sudo grep -n '^AUTO_REVIEW_.*_CAP_USD=' /etc/shrincs/api.env
+  ```
+- **Caps in effect.** `GET /api/v1/status/live` shows what the running API uses, under
+  `throughput.budgets.auto_review`: `day_cap_usd` and `month_cap_usd` next to the booked `day_usd`
+  and `month_usd`. `capped` (`month-cap` or `day-cap`) is present only while a cap refuses dispatch.
+  The `grep` above shows the lines the next API start will read.
+- **Never set a cap below the spend already booked for that UTC day or month.** Dispatch is
+  refused while booked spend plus the per-item cap is above the day or month cap. Jobs then wait as
+  `queued` and no designation is made until the cap is raised or the period ends.
+- **The Bedrock AWS Budget is not this cap.** It takes its limit from `llm_monthly_cap_usd`
+  (default `$1,000` in `infra/envs/prod/variables.tf`) and only sends notifications (ADR 5080).
+  The same variable is the orchestrator's own monthly guard (`ORCHESTRATOR_MONTHLY_CAP_USD`,
+  ADR 5040), so a change to it moves both. Neither stops the auto-review panel.
 
 ### 1.3 Prepare the release bundle
 
@@ -298,8 +322,10 @@ details into tickets or logs.
 
 ### 4.3 Verification checklist
 
-- **Bedrock / auto-reviewer:** daily spend held under `$30/day` and monthly under `$800/month`
-  (under the `$1,000/month` Bedrock budget); 50%/100% ACTUAL budget notifications and daily Cost
+- **Bedrock / auto-reviewer:** the caps in effect (`day_cap_usd` and `month_cap_usd` at
+  `GET /api/v1/status/live`) are the values the owner chose: the code defaults unless an `api.env`
+  line is present (see 1.2); no `capped` field is shown there and queued jobs are being
+  dispatched; 50%/100% ACTUAL budget notifications and daily Cost
   Anomaly Detection subscription active; no single-turn Ergo 30m cache-write surcharge spike; 429s
   retry without escalating to Kimi.
 - **Webhooks / S3 / CloudFront:** S3 Tier-1 PUTs drop sharply; S3 version growth and storage

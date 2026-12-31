@@ -5,6 +5,7 @@ mod common;
 
 use common::{Clock, Env, NOW, Nobody, Temp, checkout, content_tree, hash_of_all_tables};
 use shrincs_api::{
+    autoreview::{resettle, resettle_with_reader},
     checker::{loader, model::RepoContent},
     context::{ApiConfig, ApiSecrets, App, Content, DiskLoader, Flags},
     db::{Db, Shared, open_db, open_reader, params},
@@ -202,4 +203,52 @@ fn a_plan_posted_one_entry_at_a_time_posts_what_settle_ledger_posts() {
     assert_eq!((parts + 1, plan.posted() as i64), (on_writer.max(1), on_writer));
     assert_eq!(hash(&env_a), hash(&env_b), "the settlement posted in parts wrote other rows than settle_ledger");
     assert_eq!(import_step(&env_b.app.ctx(Db::hold(&env_b.db)), ImportStep::Ledger, "content-sync", "system:content-sync", true).unwrap(), 0);
+}
+
+/// After a review the ledger is settled as on the writer, and the writer is free while that is worked out.
+#[test]
+fn a_resettle_planned_on_a_reader_writes_what_one_on_the_writer_writes() {
+    let tmp = Temp::new();
+    let root = tmp.join("content");
+    let (env_a, _) = env_on_file(&tmp.join("a.db"));
+    let (env_b, reader_b) = env_on_file(&tmp.join("b.db"));
+    let before_ledger: Vec<ImportStep> = IMPORT_STEPS.iter().copied().take_while(|s| *s != ImportStep::Ledger).collect();
+    import_rows_then(&env_a, &root, Arc::new(content_v2(&root)), &before_ledger);
+    import_rows_then(&env_b, &root, Arc::new(content_v2(&root)), &before_ledger);
+    let on_writer = resettle(&env_a.app.ctx(Db::hold(&env_a.db)), "review").unwrap();
+    let plans = std::cell::Cell::new(0);
+    let make_reader = || {
+        assert!(env_b.db.try_lock().is_some(), "the writer is held while the settlement is worked out");
+        plans.set(plans.get() + 1);
+        Db::hold_reader(&reader_b)
+    };
+    let planned = || resettle_with_reader(&env_b.app.ctx(Db::hold(&env_b.db)), "review", Some(&make_reader)).unwrap();
+    assert!(on_writer >= 1, "the accepted finding settles");
+    assert_eq!((planned(), plans.get()), (on_writer, 1));
+    assert_eq!(hash(&env_a), hash(&env_b), "the planned resettle wrote other rows");
+    assert_eq!(planned(), 0, "settled already");
+    assert_eq!(hash(&env_a), hash(&env_b));
+}
+
+/// When the ledger moves during every plan, the writer settles in the end, from what is posted by then.
+#[test]
+fn a_resettle_whose_plans_go_stale_settles_on_the_writer() {
+    let tmp = Temp::new();
+    let root = tmp.join("content");
+    let (env, _) = env_on_file(&tmp.join("a.db"));
+    let before_ledger: Vec<ImportStep> = IMPORT_STEPS.iter().copied().take_while(|s| *s != ImportStep::Ledger).collect();
+    import_rows_then(&env, &root, Arc::new(content_v2(&root)), &before_ledger);
+    let plans = std::cell::Cell::new(0);
+    let path = tmp.join("a.db");
+    let make_reader = || {
+        plans.set(plans.get() + 1);
+        let db = Db::hold_reader(&open_reader(&path).unwrap());
+        db.begin_snapshot();
+        let entry = LedgerInput { person: FINDER, centipoints: 100.0, event: "finding-accepted".into(), subject: "FND-000001".into(), ..Default::default() };
+        post_ledger(&env.app.ctx(Db::hold(&env.db)), &entry, "system:settle", "test", None).unwrap();
+        db
+    };
+    resettle_with_reader(&env.app.ctx(Db::hold(&env.db)), "review", Some(&make_reader)).unwrap();
+    assert_eq!(plans.get(), 3);
+    assert_eq!(resettle(&env.app.ctx(Db::hold(&env.db)), "review").unwrap(), 0, "nothing is left to settle");
 }

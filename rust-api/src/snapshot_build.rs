@@ -24,7 +24,7 @@ use flate2::{Compress, Compression, Crc, Decompress, FlushCompress, FlushDecompr
 use parking_lot::{Condvar, Mutex};
 use sha2::{Digest, Sha256};
 use serde_json::{Value, json};
-use std::{collections::{HashMap, VecDeque}, fmt::Write, sync::{Arc, OnceLock, Weak}, time::{Duration, Instant}};
+use std::{collections::{HashMap, VecDeque}, fmt::Write, ops::Range, sync::{Arc, Weak}, time::{Duration, Instant}};
 
 // ---- blocks ------------------------------------------------------------------------------------------------------------------------------
 
@@ -32,21 +32,29 @@ use std::{collections::{HashMap, VecDeque}, fmt::Write, sync::{Arc, OnceLock, We
 const BLOCK_MIN: usize = 192 << 10;
 const BLOCK_MAX: usize = 512 << 10;
 
-/// Rows of one section with the commas between them.
+/// Rows of one section with the commas between them. The text itself goes when it is compressed: a snapshot has 0.9 GB of it.
 pub struct Block {
-    raw: Box<[u8]>,
-    zipped: OnceLock<Zipped>,
+    first: Box<[u8]>,
+    len: usize,
+    sha: [u8; 32],
+    text: Mutex<Text>,
 }
-/// Deflate data that ends at a byte and refers to nothing before it.
+enum Text {
+    Plain(Box<[u8]>),
+    Zipped(Zipped),
+}
+/// Deflate data that ends at a byte and refers to nothing before it: a part of `whole`, which is the last body with the block in it.
 struct Zipped {
-    data: Box<[u8]>,
+    whole: Arc<[u8]>,
+    at: Range<usize>,
     crc: Crc,
 }
 
 /// Compresses `raw` into a byte-aligned raw DEFLATE stream terminated by a sync-flush marker
-/// (`00 00 ff ff`). Uses two phases because `miniz_oxide` (flate2's default backend) can return
+/// (`00 00 ff ff`). Written for `miniz_oxide`, which can return
 /// `Status::Ok` with spare output capacity after only draining pending output from a previously
-/// filled buffer, before actually flushing the lookahead and sync-flush marker.
+/// filled buffer, before actually flushing the lookahead and sync-flush marker; the two-phase
+/// loop also holds for the `zlib-rs` backend, whose sync flush emits the same marker.
 fn compress_sync_block(raw: &[u8]) -> Vec<u8> {
     let mut z = Compress::new(Compression::new(4), false);
     let mut data = Vec::with_capacity(raw.len() / 6 + 1024);
@@ -66,8 +74,9 @@ fn compress_sync_block(raw: &[u8]) -> Vec<u8> {
             break;
         }
     }
-    // 256 KiB exceeds miniz_oxide's internal output buffer (~85 KiB) plus remaining lookahead, so
-    // the sync flush completes in one call without filling the buffer mid-flush.
+    // 256 KiB exceeds miniz_oxide's internal output buffer (~85 KiB) plus remaining lookahead
+    // (and holds for zlib-rs, whose sync flush emits the same 00 00 ff ff marker), so the sync
+    // flush completes in one call without filling the buffer mid-flush.
     loop {
         if data.capacity() - data.len() < (256 << 10) {
             data.reserve(256 << 10);
@@ -170,17 +179,50 @@ fn store_deflate_blocks(raw: &[u8]) -> Vec<u8> {
 }
 
 impl Block {
-    fn zip(&self) -> &Zipped {
-        self.zipped.get_or_init(|| {
+    fn new(raw: Vec<u8>, sha: [u8; 32]) -> Block {
+        Block { first: first(&raw), len: raw.len(), sha, text: Mutex::new(Text::Plain(raw.into())) }
+    }
+    fn is_plain(&self) -> bool {
+        matches!(*self.text.lock(), Text::Plain(_))
+    }
+    /// Compresses the text unless that is done. Whoever needs it meanwhile waits.
+    fn zip(&self) {
+        let mut text = self.text.lock();
+        if let Text::Plain(raw) = &*text {
             let mut crc = Crc::new();
-            crc.update(&self.raw);
-            let mut data = compress_sync_block(&self.raw);
-            if !verify_sync_block(&data, self.raw.len(), crc.sum()) {
-                data = store_deflate_blocks(&self.raw);
+            crc.update(raw);
+            let mut data = compress_sync_block(raw);
+            if !verify_sync_block(&data, raw.len(), crc.sum()) {
+                data = store_deflate_blocks(raw);
             }
-            Zipped { data: data.into(), crc }
+            *text = Text::Zipped(Zipped { at: 0..data.len(), whole: data.into(), crc });
+        }
+    }
+    fn zipped<T>(&self, f: impl FnOnce(&mut Zipped) -> T) -> T {
+        loop {
+            self.zip();
+            if let Text::Zipped(z) = &mut *self.text.lock() {
+                return f(z);
+            }
+        }
+    }
+    /// The text again.
+    fn plain(&self) -> Vec<u8> {
+        self.zipped(|z| {
+            let mut out = Vec::with_capacity(self.len);
+            let mut d = Decompress::new(false);
+            while out.len() < self.len {
+                let (before, from) = (out.len(), d.total_in() as usize);
+                d.decompress_vec(&z.whole[z.at.clone()][from..], &mut out, FlushDecompress::None).expect("`zip` has verified it");
+                assert!(out.len() > before, "`zip` has verified the length");
+            }
+            out
         })
     }
+}
+
+fn first(raw: &[u8]) -> Box<[u8]> {
+    raw[..raw.len().min(FIRST)].into()
 }
 
 /// The blocks of the last build, by section and first bytes.
@@ -225,10 +267,10 @@ impl<'a> Rows<'a> {
             return;
         }
         let raw = js::Utf8::into_utf8(std::mem::take(&mut self.text));
-        let first: Box<[u8]> = raw[..raw.len().min(FIRST)].into();
-        let block = match self.old.0.get(&(self.section, first)).filter(|b| *b.raw == *raw) {
+        let sha: [u8; 32] = Sha256::digest(&raw).into();
+        let block = match self.old.0.get(&(self.section, first(&raw))).filter(|b| b.len == raw.len() && b.sha == sha) {
             Some(same) => same.clone(),
-            None => Arc::new(Block { raw: raw.into(), zipped: OnceLock::new() }),
+            None => Arc::new(Block::new(raw, sha)),
         };
         self.blocks.push(block);
     }
@@ -259,8 +301,32 @@ enum Piece {
     Block(Arc<Block>),
 }
 impl Piece {
-    fn raw(&self) -> &[u8] {
-        match self { Piece::Glue(s) => s.as_bytes(), Piece::Block(b) => &b.raw }
+    fn len(&self) -> usize {
+        match self { Piece::Glue(s) => s.len(), Piece::Block(b) => b.len }
+    }
+}
+
+/// Gives the whole text to `f`, some blocks at a time. On threads of its own: a build never waits for the pool, whose threads may
+/// all wait for the build.
+fn read_through(pieces: &[Piece], mut f: impl FnMut(&[u8])) {
+    const EACH: usize = 32;
+    let plain = |some: &[Piece]| -> Vec<u8> {
+        some.iter().fold(vec![], |mut out, p| {
+            match p { Piece::Glue(s) => out.extend(s.as_bytes()), Piece::Block(b) => out.extend(b.plain()) }
+            out
+        })
+    };
+    for some in pieces.chunks(EACH * 4) {
+        std::thread::scope(|s| {
+            let mut parts = some.chunks(EACH);
+            let first = parts.next().unwrap_or_default();
+            let others: Vec<_> = parts.map(|part| (part, std::thread::Builder::new().name("snapshot-read".into()).spawn_scoped(s, move || plain(part)))).collect();
+            f(&plain(first));
+            for (part, reading) in others {
+                // Without a thread, here.
+                f(&reading.ok().and_then(|t| t.join().ok()).unwrap_or_else(|| plain(part)));
+            }
+        });
     }
 }
 
@@ -270,14 +336,14 @@ impl Body {
         Body::new(vec![Piece::Glue(text.into())])
     }
     fn new(pieces: Vec<Piece>) -> Body {
-        let len = pieces.iter().map(|p| p.raw().len()).sum();
-        let size: usize = pieces.iter().map(|p| match p { Piece::Glue(s) => s.len() + 5, Piece::Block(b) => b.zip().data.len() }).sum();
-        let mut out = Vec::with_capacity(size + 32);
+        let len = pieces.iter().map(Piece::len).sum();
+        let size: usize = pieces.iter().map(|p| match p { Piece::Glue(s) => s.len() + s.len().div_ceil(0xffff) * 5, Piece::Block(b) => b.zipped(|z| z.at.len()) }).sum();
+        let mut out = Vec::with_capacity(size + 23);
+        let mut places = vec![];
         out.extend([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]);
         let mut crc = Crc::new();
         let mut digest = Sha256::new();
         for p in &pieces {
-            digest.update(p.raw());
             match p {
                 // Stored as it is.
                 Piece::Glue(s) => for part in s.as_bytes().chunks(0xffff) {
@@ -288,14 +354,23 @@ impl Body {
                     out.extend(part);
                     crc.update(part);
                 },
-                Piece::Block(b) => { let z = b.zip(); out.extend(&z.data); crc.combine(&z.crc) }
+                Piece::Block(b) => {
+                    let from = out.len();
+                    b.zipped(|z| { out.extend(&z.whole[z.at.clone()]); crc.combine(&z.crc) });
+                    places.push((b, from..out.len()));
+                }
             }
         }
         out.extend([1, 0, 0, 0xff, 0xff]); // The last block, empty.
         out.extend(crc.sum().to_le_bytes());
         out.extend((len as u32).to_le_bytes());
+        let gzip: Arc<[u8]> = out.into();
+        for (b, at) in places {
+            b.zipped(|z| (z.whole, z.at) = (gzip.clone(), at));
+        }
+        read_through(&pieces, |text| digest.update(text));
         let etag = format!("W/\"{}\"", hex(&digest.finalize()));
-        Body { pieces, gzip: out.into(), len, etag, whole: Mutex::new(Weak::<[u8; 0]>::new()) }
+        Body { pieces, gzip, len, etag, whole: Mutex::new(Weak::<[u8; 0]>::new()) }
     }
 
     pub fn etag(&self) -> &str {
@@ -308,7 +383,7 @@ impl Body {
             return raw;
         }
         let mut raw = Vec::with_capacity(self.len);
-        self.pieces.iter().for_each(|p| raw.extend(p.raw()));
+        read_through(&self.pieces, |text| raw.extend(text));
         let raw: Arc<[u8]> = raw.into();
         *whole = Arc::downgrade(&raw);
         raw
@@ -774,7 +849,7 @@ impl Job {
                 js::write(&v, out.row(""));
                 js::write(&trim_mirrors_for_site(v), site_out.as_mut().expect("site:mirrors").row(""));
             }
-            Job::ReviewRecordedAt => js::write(&review_recorded_at(ctx)?.into(), out.row("")),
+            Job::ReviewRecordedAt => js::write::<Value>(&review_recorded_at(ctx)?.into(), out.row("")),
         }
         Ok(Made::Rows { full: out.finish(), site: site_out.map(Rows::finish) })
     }
@@ -847,14 +922,14 @@ impl Work<'_> {
                 Ok(made) => {
                     match &made {
                         Made::Rows { full, site } => {
-                            s.zip.extend(full.iter().filter(|b| b.zipped.get().is_none()).cloned());
+                            s.zip.extend(full.iter().filter(|b| b.is_plain()).cloned());
                             if let Some(site) = site {
-                                s.zip.extend(site.iter().filter(|b| b.zipped.get().is_none()).cloned());
+                                s.zip.extend(site.iter().filter(|b| b.is_plain()).cloned());
                             }
                         }
                         Made::Ledger(e) => {
-                            s.zip.extend(e.blocks.iter().filter(|b| b.zipped.get().is_none()).cloned());
-                            s.zip.extend(e.site_blocks.iter().filter(|b| b.zipped.get().is_none()).cloned());
+                            s.zip.extend(e.blocks.iter().filter(|b| b.is_plain()).cloned());
+                            s.zip.extend(e.site_blocks.iter().filter(|b| b.is_plain()).cloned());
                         }
                     }
                     s.made[i] = Some(made);
@@ -1087,7 +1162,7 @@ fn build_body(
             if let Some(key) = cache_key
                 && (name != "ledger" || i >= kept_ledger_blocks)
             {
-                old.0.insert((key, b.raw[..b.raw.len().min(FIRST)].into()), b.clone());
+                old.0.insert((key, b.first.clone()), b.clone());
             }
             pieces.push(Piece::Block(b));
         }
@@ -1166,12 +1241,17 @@ mod tests {
             if i > 0 {
                 pieces.push(Piece::Glue(",".into()));
             }
-            pieces.push(Piece::Block(Arc::new(Block { raw: raw.into_boxed_slice(), zipped: OnceLock::new() })));
+            pieces.push(Piece::Block(Arc::new(Block::new(raw, [0; 32]))));
         }
         pieces.push(Piece::Glue("]}".into()));
 
         let body = Body::new(pieces);
         assert_eq!(gunzip_all(&body.gzip), &*body.raw());
+        assert_eq!(body.etag(), format!("W/\"{}\"", crate::util::hex(&Sha256::digest(body.raw()))));
+        // A block reads from the body, and from the next one with it.
+        let next = Body::new(body.pieces);
+        assert_eq!((next.gzip.len(), Arc::strong_count(&body.gzip)), (body.gzip.len(), 1));
+        assert_eq!(*next.gzip, *body.gzip);
     }
 
     #[test]

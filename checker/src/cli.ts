@@ -19,13 +19,20 @@
 // before that: the Effect runtime, the schemas and the records load only once the slot is held.
 // Exit codes: 0 ok, 1 errors, 2 usage, 75 no slot within SHRINCS_VALIDATE_WAIT (default 60 s).
 import { resolve } from "node:path";
+import { checkCliPreflight } from "./cli-usage.ts";
 import { acquireValidationSlot, bunVersionWarning, type ValidationSlot, ValidationSlotError, writeStderrLine } from "./validation-slot.ts";
 
 const args = process.argv.slice(2);
-const positional = args.filter((a) => !a.startsWith("--"));
+const positional = args.filter((a) => !a.startsWith("-"));
 const cmd = positional[0] ?? "validate";
 
 async function main(): Promise<number> {
+  const preflight = checkCliPreflight(args);
+  if (preflight) {
+    if (preflight.stream === "stdout") console.log(preflight.text);
+    else writeStderrLine(preflight.text);
+    return preflight.code;
+  }
   const bun = (process.versions as Record<string, string | undefined>).bun;
   const versionWarning = bunVersionWarning(bun);
   if (versionWarning) writeStderrLine(versionWarning);

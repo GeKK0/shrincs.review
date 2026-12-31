@@ -1061,6 +1061,7 @@ export function checkCombinedCompatibility(
       GIT_COMMITTER_EMAIL: "ops+mirror@shrincs.review",
     };
     runHardenedGit(["clone", "--quiet", "--no-hardlinks", mirrorCloneDir, scratch], { extraEnv: authorEnv });
+    const baseSha = (runHardenedGit(["rev-parse", "HEAD"], { cwd: scratch, extraEnv: authorEnv }).stdout ?? "").trim();
     const conflicting: string[] = [];
     const checked: string[] = [];
 
@@ -1082,7 +1083,8 @@ export function checkCombinedCompatibility(
       }
     }
 
-    const filesRes = runHardenedGit(["diff", "--name-only", "origin/main..HEAD"], {
+    const diffRange = baseSha ? `${baseSha}..HEAD` : "origin/main..HEAD";
+    const filesRes = runHardenedGit(["diff", "--name-only", diffRange], {
       cwd: scratch,
       extraEnv: authorEnv,
     });

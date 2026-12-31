@@ -1,6 +1,6 @@
 # 0050 — CloudFront-cached SSR for `/node/*` detail pages in `rust-api`
 
-Status: ACCEPTED (Phase 1a, 2026-12-21)
+Status: ACCEPTED (Phase 1a, 2026-12-21; Phase 1b as amended at the end)
 Date: 2026-12-21
 Supersedes (narrowly): ADR 0003 for `/node/*` detail pages only
 Related: ADR 0003 (static site with API snapshot), ADR 2001 (no-JS reading pages), ADR 5050 / ADR 5051 / T-25 (attested static site deploy), ADR 5072 (edge 404), ADR 5097 (snapshot fallback & survivability), ADR 5100 (Rust Task API), REQ-579, REQ-1203, REQ-1306, REQ-1314
@@ -43,3 +43,47 @@ Narrowly supersede ADR 0003 for `/node/*` detail pages by serving `GET /node/:id
 - Once Phase 1b lands, static site builds no longer emit tens of thousands of `/node/*` HTML pages, sharply cutting Astro build duration, `site.tgz` size, and S3 deploy time.
 - `rust-api` takes on a small, read-only SSR surface backed by already-loaded in-memory repo content and read-only SQLite connections, shielded by CloudFront caching, edge path validation, and WAF rate limiting.
 - Retired CSS and font assets remain in S3 for 7 days after a static deploy before deletion, covering the full CloudFront `max_ttl` / `stale-if-error` window and preventing broken styling on cached SSR responses.
+
+## Amendment (2026-12-28): Phase 1b keeps a fixed sample of node pages
+
+Phase 1a is live. On 2026-12-28 `GET /node/TASK-157886/` answered with `x-shrincs-render: rust-ssr`. The `/node/*`
+behaviour in `infra/modules/web-host/main.tf` has the API as its only origin, and its viewer-request function answers
+404 for any other path under `/node/`. So nothing can read the static copies under `site/node/` in S3 any more. The
+site build still rendered all of them. In the build of 2026-12-28 20:26Z shard 0 rendered 49,655 node pages. Shard 0
+takes 14 of every 100, so the build held about 354,700 node pages among the 415,834 files of `site.tgz` (85%). The
+archive was 1,795.8 MiB of the 2,048 MiB that a GitHub release file may hold, and it grew about 100 MiB a day.
+
+Phase 1b as built differs from the Phase 1b line above in one point. **[design choice]**
+`site/src/pages/node/[id].astro` stays in the build, but it renders only `sampleNodeEntries`
+(`site/src/lib/route-partition.ts`): at most 11 pages per record type (the first 6, the last 4 and the one with the
+longest body), or every page when the corpus has 240 records or fewer. `checker/src/model.ts` lists 20 record types,
+so at most 220 pages. Shard 0 renders the sample. The page is no longer copied into the worker shards.
+
+Why a sample and not zero pages:
+
+- `extractNodeSsrAssets` in `scripts/site/build.ts` reads the stylesheet and font list of `data/ssr-assets.json` from a
+  built node page. With no node page it falls back to a findings page, and nothing keeps a findings page and a node
+  page on the same stylesheets.
+- `rust-api/src/node_ssr.rs` is written to match this template, and `site/test/security-hardening.test.ts` reads it.
+  The e2e fixture site has fewer than 240 records, so it keeps every record page and the template stays built and
+  tested.
+
+What follows from it:
+
+- The number of node pages in the archive no longer grows with the corpus.
+- The stylesheet names in `data/ssr-assets.json` change once, from the worker-shard names (`route-partition.<hash>.css`,
+  `work.<hash>.css`) to the shard-0 names of the same two files (`Base.<hash>.css`, `pages-b.<hash>.css`). The bytes
+  are the same and every sharded build ships both sets.
+- The first deploy after this change has to remove every other node page from S3: about 353,000 keys at the size
+  deployed on 2026-12-28, and about 1,800 more with every 4-hour build. `site-deployer` sends them as `DeleteObjects`
+  calls of 1,000 keys, one after another, in one run, and saves its state only after the last call. Its log has one
+  delete of comparable size: 61,120 keys on 2026-12-21, in a run of 403.8 s that also uploaded 248,873 files. Two
+  other runs of that day give the cost of the uploads, which leaves about 2.3 s per delete call. At that rate 353
+  calls need about 800 s of the function's 900 s, before the download and the uploads are counted. One run is not
+  expected to finish. A run that times out saves no state, so the next run starts the deletes again.
+- Phase 1b therefore requires a deployer that deletes at most a fixed number of keys per run (100,000 keys is about
+  230 s) and keeps the paths not yet deleted in its saved state, so that the next deploy removes the next slice. That
+  deployer change is separate from the Phase 1b commit and has to be applied first, because merging Phase 1b starts a
+  site build and a deploy at once.
+- The static copies were also a fallback: before Phase 1b, pointing `/node/*` back at S3 would have served pages at
+  most one build old. After Phase 1b that needs this change reverted and one full build and deploy first.

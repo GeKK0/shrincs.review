@@ -95,7 +95,7 @@ fn node(id: &str, title: &str, summary: &str, body: &str, pins: Value) -> Arc<Re
             "baseline": "R0",
             "targets": ["SPC-a"],
             "pins": pins,
-        }),
+        }).into(),
         body: body.into(),
     })
 }
@@ -151,12 +151,12 @@ fn search_boosts_exact_identifiers_above_tokenized_overlap() {
 }
 
 fn task_record(template: &RecordFile, id: &str, targets: &[&str], links: Value) -> Arc<RecordFile> {
-    let mut data = template.data.clone();
+    let mut data = template.data.to_value();
     data["id"] = json!(id);
     data["title"] = json!(format!("Task {id}"));
     data["targets"] = json!(targets);
     data["links"] = links;
-    Arc::new(RecordFile { path: format!("tasks/{id}.md"), data, body: template.body.clone() })
+    Arc::new(RecordFile { path: format!("tasks/{id}.md"), data: data.into(), body: template.body.clone() })
 }
 
 #[test]

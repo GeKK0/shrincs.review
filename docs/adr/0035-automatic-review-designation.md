@@ -28,7 +28,12 @@ designation that can decide the outcome, while human and agent reviews still cou
    profiles and foundation-model ARNs only, and `secretsmanager:GetSecretValue` on the internal HMAC secret only
    (`infra/modules/auto-reviewer`, behind `enable_auto_reviewer`, default off). Contributor text and upstream excerpts
    reach the model inside untrusted envelopes (protocol Part 8).
-3. **Budget.** $2 per item, $2,000 per UTC day, $30,000 per month (owner decision 2026-12-13; previously $500/$5,000, first $50/$1,000). The API holds the day and month totals in SQLite and
+3. **Budget.** $2 per item, $1,000 per UTC day, $10,000 per month (owner decision 2026-12-26, #209099; previously
+   $30/$800 from 2026-12-21 (#129729), $2,000/$30,000 from 2026-12-13, $500/$5,000, first $50/$1,000). These are the
+   defaults in `rust-api/src/autoreview.rs`. Since #129729, `AUTO_REVIEW_ITEM_CAP_USD`, `AUTO_REVIEW_DAILY_CAP_USD`
+   and `AUTO_REVIEW_MONTHLY_CAP_USD` in `api.env` override them; the API reads them at start, and
+   `GET /api/v1/status/live` shows the caps in effect. A cap below the spend already booked for its day or month
+   refuses every dispatch until it is raised or the period ends. The API holds the day and month totals in SQLite and
    reserves the per-item cap before dispatch [design choice: no DynamoDB ledger]. The Lambda checks every call's
    worst case against the item's remaining budget before the call. Prices are **upper bounds**, at or above the
    Opus 5.5 list price ($4 input, $20 output, $0.20 cache read per million tokens); Bedrock's own rate is not

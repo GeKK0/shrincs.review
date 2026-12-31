@@ -40,24 +40,24 @@ cross_reference_pins:
   - "PIN-R4-net-node"
 
 seeding:
-  seed_count: 100
+  seed_count: 500
   task_kind: "lead-research"
   min_tier: "T1"
   slots: 1
-  priority: 75
+  priority: 82
   skill_tracks: ["engineering", "cryptography"]
   scope_author_maintainer: true
 
 fan_out:
-  enabled: true
-  max_depth: 1
-  per_task_min: 2
-  per_task_max: 2
+  enabled: false
+  max_depth: 0
+  per_task_min: 0
+  per_task_max: 0
   child_priority: 72
   child_slots: 1
-  child_inline_prompt: true
-  terminal_follow_ups: "forbid"
-  total_task_cap: 300
+  child_inline_prompt: false
+  terminal_follow_ups: "ignore_auto_task"
+  total_task_cap: 1000
   bypass_daily_asker_cap: true
 
 dispatch:

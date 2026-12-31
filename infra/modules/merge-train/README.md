@@ -19,6 +19,12 @@ Exists only with `enable_merge_train = true`.
   `webhook-ingest` sends PR, review, check, merge-group and push events to it (`TRAIN_QUEUE_URL`). They are wake-ups:
   the train re-reads GitHub before acting, and scans every 60 seconds for anything lost. A message in the
   dead-letter queue raises an alarm on the alerts topic.
+- **Push alarm** (`push-alarm.tf`): a log metric filter counts the pull requests of every push from the daemon's
+  `train.cycle` lines (`Shrincs/MergeTrain` `PushedPrs`). In `live` mode an alarm goes to the alerts topic after nine
+  five-minute windows in a row without a push: 45 minutes after the last push while the daemon is logging. A silent
+  log group counts as no push, so a stopped host, a stopped daemon and a broken log path alarm too, somewhat later.
+  What to read when it fires:
+  [`docs/runbooks/merge-train.md`](../../../docs/runbooks/merge-train.md#the-no-push-alarm).
 - **State**: DynamoDB `shrincs-review-merge-train` (`pk`/`sk`, on demand, TTL `expires_at`, no PITR): the
   single-writer lock, per-PR states and batch history. The status API (`/api/v1/merge-train/*`) gets read access in
   its own change.

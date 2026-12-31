@@ -23,11 +23,14 @@ validity windows are recorded in [`protocol/signing-keys.json`](../protocol/sign
 
 ## 3. Verify the signed Git tag
 
-Check the `Version:` line in the header of `protocol/protocol.txt` (currently `0.3.10`) and verify the matching
-`protocol-v<version>` tag:
+Check the `Version:` line in the header of `protocol/protocol.txt` (currently `0.3.12`) and verify the matching
+`protocol-v<version>` tag locally against [`protocol/allowed_signers`](../protocol/allowed_signers):
 
 ```sh
-git -c gpg.ssh.allowedSignersFile=protocol/allowed_signers tag -v protocol-v0.3.10
+git -c gpg.ssh.allowedSignersFile=protocol/allowed_signers tag -v protocol-v0.3.12
 ```
+
+Local SSH tag verification against `protocol/allowed_signers` is the authoritative independent check regardless of how
+GitHub's UI displays a tag verification badge.
 
 For full signing-key history, see [`protocol/README.md`](../protocol/README.md#signing).

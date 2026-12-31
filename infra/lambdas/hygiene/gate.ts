@@ -1,7 +1,7 @@
 // `shrincs-gate` core for the `hygiene` handler (01 §5.9, REQ-212, 541, 563, 564, 576, 577, 581, 711, 721, 742, 754,
 // 755, 1211, 1218; 03 §2.3 D–E). Pure decision logic: GitHub and Task API access are injected by the handler.
 // The check-run output carries only structured fields generated here (REQ-577) — never free text from the PR.
-import { checkPr, parseTrailers, withRenameSources, type CommitInput, type PrFile, type PrForm } from "../../../checker/src/pr.ts";
+import { UNSOLICITED_TASK, checkPr, parseTrailers, withRenameSources, type BranchKind, type CommitInput, type PrFile, type PrForm } from "../../../checker/src/pr.ts";
 import { parseFrontMatter } from "../../../checker/src/frontmatter.ts";
 import { EXP_ID, SEQ_ID } from "../../../checker/src/ids.ts";
 import { checkFindingMissionScope } from "../../../checker/src/finding-scope.ts";
@@ -10,7 +10,7 @@ import { BUG_CREDITS_PATH, checkBugCreditChanges } from "../../../checker/src/go
 import { lintContent } from "../../../checker/src/lint-content.ts";
 import type { Issue } from "../../../checker/src/issues.ts";
 import type { Policy } from "../../../checker/src/policy.ts";
-import type { TaskKind, Tier } from "../../../checker/src/model.ts";
+import { TASK_KINDS, type TaskKind, type Tier } from "../../../checker/src/model.ts";
 
 export type ReasonCode =
   | "ok" | "no-form" | "tier-t0" | "no-lease" | "limit-open-prs" | "lease-unverified" | "author-unverified" | "schema"
@@ -24,7 +24,15 @@ export interface LeaseVerification {
    * fix by editing the PR, so the PR fails `no-lease` but stays open (issue 1181).
    */
   status: "active" | "grace" | "none" | "unnamed" | "unreachable";
+  /** Underlying Task API lease state (`active` vs `grace` vs `fulfilled`; #132295). */
+  lease_state?: "active" | "grace" | "fulfilled" | (string & {});
   lease?: string;
+  /**
+   * The lease's task as the Task API's lease lookup reports it, set only for a lease the lookup confirmed as the
+   * author's. The notice's expected title and `Task:` trailer are built from it (`expectedValueNotes`). Absent on an
+   * API older than the field and on `r/` review pull requests, whose trailer is `Task: none`.
+   */
+  task?: string;
   owns_finding_id?: boolean;
   task_kind?: TaskKind;
   task_subject?: string;
@@ -92,6 +100,12 @@ export interface GateInput {
   queueHeadChanged?: boolean;
   /** Gate clock (ISO 8601), for the follow-up `created` bound (ADR 0016); defaults to the current time. */
   now?: string;
+  /**
+   * When the pull request was opened (ISO 8601). New records' `created`, follow-up `created` and new bug-credit
+   * `granted_at` dates must be fresh at submission, not at every later evaluation: a queued PR is gated again by the
+   * merge train and by reviews. Unknown: measured against `now`.
+   */
+  submittedAt?: string;
 }
 
 
@@ -132,7 +146,10 @@ export interface GateDecision {
   issues: { path: string; rule: string }[]; // structured only: no messages derived from PR text
   labels: { add: string[]; remove: string[] };
   close: ReasonCode | null;
-  /** Fixed-format lines for the check-run output, built from numbers and reason codes only (REQ-577). */
+  /**
+   * Fixed-format lines for the check-run output (REQ-577): fixed words with numbers, reason codes, record and lease
+   * IDs and, in the expected-value notes, the lease lookup's task and kind. Never free text from the pull request.
+   */
   notes: string[];
   /** Present for finding PRs that pass `submission-gate` (REQ-1211): the handler posts it to `/internal/events`. */
   intake: { finding_id: string; pr: number; head_sha: string; author_id: number } | null;
@@ -168,7 +185,44 @@ export function gatePassedCleanly(decision: { readonly conclusion: "success" | "
  * only when every reason is a wait (see evaluateGate), so it never sits beside a failure the author must fix.
  */
 const UNVERIFIED_HOLD_NOTE = (reason: string, what: string) =>
-  `${reason}: a lookup the gate needs (the Task API or GitHub) failed, so ${what} could not be checked. This is a hold, not a rejection: the pull request stays open and is checked again automatically once the lookup succeeds, usually within 30 minutes. You do not need to push again or open a second pull request.`;
+  `${reason}: a lookup the gate needs (the Task API or GitHub) failed, so ${what} could not be checked. This is a hold, not a rejection: the pull request stays open and is checked again automatically once the lookup recovers (recheck timing depends on backlog size during outages). You do not need to push again or open a second pull request.`;
+
+/**
+ * Hours a pull request may keep failing the gate on one commit before the sweeper closes it and releases its lease as
+ * `time-exhausted`: the sweeper's `STALE_CLOSE_DAYS` ("0.5") in infra/modules/github-app-broker/main.tf. The failure
+ * notice states it, because no agent-facing text did (swarm-efficiency audit 2026-12-28, action T12-A2). gate.test.ts
+ * fails when the two differ.
+ */
+export const STALE_CLOSE_HOURS = 12;
+
+/** A task a `t/` branch can name, as the lease lookup reports it. Bounded so that a notice line stays short. */
+const LEASE_TASK_RE = new RegExp(`^(?:TASK-\\d{6,12}|${UNSOLICITED_TASK})$`);
+
+/**
+ * What a failing title or trailer block must say, where the lease already fixes it (swarm-efficiency audit
+ * 2026-12-28, action T12-A2: none of 231 sampled title-only notices named the expected title). Each line is fixed text
+ * plus `lease.task` and `lease.task_kind` from the Task API's lease lookup, checked here against a fixed pattern and
+ * the closed list of task kinds: never the pull request's title, body, branch or commit text (REQ-577). Returns
+ * nothing unless the lookup confirmed the lease as the author's and reported its task, so an unreachable Task API, a
+ * lease that is not the author's and an older API leave the notice without expected values.
+ */
+export function expectedValueNotes(issues: readonly { path: string; rule: string }[], kind: BranchKind | undefined, lease: LeaseVerification): string[] {
+  if (kind !== "deliverable" && kind !== "finding") return [];
+  if (lease.status !== "active" && lease.status !== "grace") return [];
+  const task = lease.task;
+  if (task === undefined || !LEASE_TASK_RE.test(task)) return [];
+  const out: string[] = [];
+  // Deliverable titles only: a finding's title starts with its own ID and a type the author picks, so the lease adds nothing.
+  const titleFailed = issues.some((i) => i.path === "PR title" && (i.rule === "pr.title" || i.rule === "pr.id-mismatch"));
+  const taskKind = lease.task_kind;
+  if (titleFailed && kind === "deliverable" && task.startsWith("TASK-") && taskKind !== undefined && (TASK_KINDS as readonly string[]).includes(taskKind)) {
+    out.push(`naming: expected title \`${task} ${taskKind}: <summary>\`, with a summary of at most 70 characters. \`${task}\` and \`${taskKind}\` are the task and kind of your lease. Edit the title on the pull request itself; a title change needs no push.`);
+  }
+  if (issues.some((i) => i.rule.startsWith("pr.trailer"))) {
+    out.push(`trailers: expected trailer lines, in the last paragraph of the commit message: \`Agent: <tool>/<model>\`, \`Task: ${task}\`, \`Signed-off-by: Name <email>\`. \`${task}\` is the task of your lease.`);
+  }
+  return out;
+}
 
 /** Label for a PR whose lease lookup or author lookup could not reach the Task API (REQ-564); held until recovery. */
 export const LEASE_UNVERIFIED_LABEL = "hygiene:lease-unverified";
@@ -341,6 +395,12 @@ function checkRecordOwnershipAndImmutability(
   if (input.pr.number >= AUTHOR_CHECK_PR_NUMBER_MIN) {
     const added = new Set(input.files.filter((f) => f.status === "added" || f.status === "renamed").map((f) => f.path));
     const nowMs = input.now !== undefined ? Date.parse(input.now) : NaN;
+    // Staleness and backdating are measured from when the PR was opened, not from this evaluation. Measured from
+    // `now`, a date-only `created` went stale at 00:00Z two days on while its PR sat in the merge queue: by
+    // 2026-12-25 02:35Z the train had failed 283 queued PRs and closed 147 (PR 177794 passed at 18:05Z and was closed
+    // at 00:14Z, same head). An unknown or later-than-now time falls back to `now`, the stricter bound.
+    const submittedParsed = input.submittedAt !== undefined ? Date.parse(input.submittedAt) : NaN;
+    const submittedMs = Number.isFinite(submittedParsed) && submittedParsed < nowMs ? submittedParsed : nowMs;
     for (const [path, text] of Object.entries(input.contents)) {
       if (!path.endsWith(".md") || !added.has(path)) continue;
       let data: Record<string, unknown>;
@@ -369,7 +429,7 @@ function checkRecordOwnershipAndImmutability(
       }
       if (Number.isFinite(nowMs) && typeof data.created === "string") {
         const createdMs = Date.parse(data.created);
-        if (Number.isNaN(createdMs) || nowMs - createdMs > RECORD_CREATED_SLACK_MS) {
+        if (Number.isNaN(createdMs) || submittedMs - createdMs > RECORD_CREATED_SLACK_MS) {
           out.push({
             path,
             rule: "gate.created-stale",
@@ -379,7 +439,7 @@ function checkRecordOwnershipAndImmutability(
         } else if (createdMs > nowMs + RECORD_CREATED_FUTURE_MS) {
           // A future `created` would place a review after an automatic designation it actually fed.
           out.push({ path, rule: "gate.created-future", message: "new record created date may not be in the future", level: "error" });
-        } else if (/\/withdrawal\.md$/.test(path) && createdMs < nowMs - (data.created.includes("T") ? WITHDRAWAL_BACKDATE_ISO_MS : WITHDRAWAL_BACKDATE_MS)) {
+        } else if (/\/withdrawal\.md$/.test(path) && createdMs < submittedMs - (data.created.includes("T") ? WITHDRAWAL_BACKDATE_ISO_MS : WITHDRAWAL_BACKDATE_MS)) {
           // A backdated withdrawal would erase a refutation decided before it was filed.
           out.push({ path, rule: "gate.withdrawal-backdated", message: "withdrawal created date must be today (UTC)", level: "error" });
         }
@@ -659,7 +719,7 @@ function bugCreditChanges(input: GateInput): Issue[] {
       level: "error",
     }];
   }
-  return checkBugCreditChanges(base, input.contents[BUG_CREDITS_PATH], input.now ?? new Date().toISOString());
+  return checkBugCreditChanges(base, input.contents[BUG_CREDITS_PATH], input.now ?? new Date().toISOString(), input.submittedAt);
 }
 
 /**
@@ -725,7 +785,7 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   const errors = [
     ...r.issues,
     ...checkFollowUpCap(input.contents, policy),
-    ...checkFollowUpCreated(input.contents, input.files, input.now ?? new Date().toISOString()),
+    ...checkFollowUpCreated(input.contents, input.files, input.now ?? new Date().toISOString(), input.submittedAt),
     ...checkFindingMissionScope(input.contents, input.files, policy, { branch: r.branch, baseContents: input.baseContents, taskSubject: input.lease.task_subject }),
     ...bugCreditChanges(input),
     ...input.treeIssues,
@@ -750,7 +810,7 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   if (input.event === "pull_request" && kind === undefined && !r.platform) {
     reasons.add("naming");
     close ??= "naming";
-    notes.push("naming: the pull request head branch does not match any allowed §7.2 branch pattern (t/<TASK-id>/<lease>[/<FND-id>], r/<REV-id>, w/<FND-id>, a/<FND-id>, p/<slug>, m/<slug>). Because GitHub pull request head branches cannot be renamed, this pull request was closed; open a new pull request from a matching branch.");
+    notes.push("naming: the pull request head branch does not match any allowed branch pattern (protocol 6.4: t/<TASK-id>/<lease>[/<FND-id>], r/<REV-id>, w/<FND-id>, a/<FND-id>, p/<slug>; maintainers: m/<slug>). Because GitHub pull request head branches cannot be renamed, this pull request was closed; open a new pull request from a matching branch.");
   }
   const guardrails = inspectGuardrails(input.pr.number, input.pr.body, kind, input.files, input.contents);
   for (const e of guardrails.issues) {
@@ -874,6 +934,14 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   // Failing the group takes the pull request out of the queue; it is queued again once its new head passes.
   if (input.event === "merge_group" && input.queueHeadChanged) reasons.add("queue-head-changed");
 
+  // What the lease already fixes (title prefix, `Task:` trailer), beside a title or trailer failure on a pull request
+  // that stays open. `close` is final here. Put first, because the notice shows the first 10 notes only and each
+  // unreserved ID adds one. Only when the lease's task is the branch's, which `checkPr` held the title and trailer to:
+  // the handler confirms no other lease, and a note naming another task would contradict the failed rule.
+  if (input.event === "pull_request" && close === null && r.branch?.task !== undefined && input.lease.task === r.branch.task) {
+    notes.unshift(...expectedValueNotes(errors, kind, input.lease));
+  }
+
   // Content lint flags (REQ-576): label, never reject.
   let contentFlags = 0;
   for (const [path, text] of Object.entries(input.contents)) contentFlags += lintContent(text, path, policy.contentLint).filter((i) => i.level !== "error").length;
@@ -924,6 +992,16 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   };
 }
 
+const NON_IN_PLACE_SCOPE_RULES: ReadonlySet<string> = new Set([
+  "finding.meta-graveyard-informational",
+  "finding.out-of-scope-qt",
+  "finding.out-of-scope-excluded-pin",
+  "finding.out-of-scope-excluded-path",
+  "finding.out-of-scope-generic-node",
+  "finding.out-of-scope-rpc",
+  "finding.unsolicited-aux-informational",
+]);
+
 /**
  * Structured, untrusted-text-free feedback comment posted when a PR fails `shrincs-gate` (either kept open for
  * in-place fixes or auto-closed for unfixable branch/tier/lease failures).
@@ -936,9 +1014,14 @@ export function formatGateCloseComment(opts: {
   decision: GateDecision;
   lease?: string;
   leaseActive?: boolean;
+  leaseState?: LeaseVerification["lease_state"];
+  commitCount?: number;
   closed?: boolean;
 }): string {
-  const { number, headSha, branchParsed, decision, lease, leaseActive, closed = true } = opts;
+  const { number, headSha, branchParsed, decision, lease, leaseActive, leaseState, commitCount, closed = true } = opts;
+  const effectiveLeaseState = leaseState ?? (leaseActive ? "active" : undefined);
+  const leaseStillActive = effectiveLeaseState === "active" || effectiveLeaseState === "grace";
+  const leaseFulfilled = effectiveLeaseState === "fulfilled";
   const statusPhrase = closed
     ? "and was automatically closed because this failure cannot be fixed in place on this pull request."
     : "and remains open so you can fix it in place (checks will re-run automatically when you push or edit).";
@@ -958,24 +1041,42 @@ export function formatGateCloseComment(opts: {
     }
     if (decision.issues.length > 15) lines.push(`- (+${decision.issues.length - 15} more in the \`shrincs-gate\` check summary)`);
   }
-  if (lease && leaseActive) {
+  if (lease && leaseStillActive) {
     lines.push(
       "",
       `**Lease preserved:** Your lease \`${lease}\` (and any IDs reserved under it) remains active until its normal expiry.`,
+    );
+  } else if (lease && leaseFulfilled) {
+    lines.push(
+      "",
+      `**Lease status:** Lease \`${lease}\` is already \`fulfilled\` (it is no longer active). If a bounded replacement pull request is needed for an unmerged submission under \`${lease}\`, open the replacement pull request on the valid branch and link it with \`POST /api/v1/leases/${lease}/submissions\`, or check lease status via the Task API.`,
     );
   }
   const hasBadBranch = !branchParsed || decision.issues.some((i) => i.rule === "pr.branch");
   const hasBadTrailers = decision.issues.some((i) => i.rule.startsWith("pr.trailer"));
   const hasTooManyCommits = decision.issues.some((i) => i.rule === "pr.commit-count");
-  const bodyOnly =
+  const hasMetaGraveyard = decision.issues.some((i) => i.rule === "finding.meta-graveyard-informational");
+  const hasNonInPlaceScope = decision.issues.some((i) => NON_IN_PLACE_SCOPE_RULES.has(i.rule));
+  // Failures the author clears by editing the pull request itself. `pr.title` belongs here: 227 of 231 sampled
+  // title-only notices led with "amend and force-push" (swarm-efficiency audit 2026-12-28, action T12-A2).
+  const editOnly =
     decision.issues.length > 0 &&
-    decision.issues.every((i) => i.rule === "pr.no-form" || i.rule === "pr.org-only-tick" || i.rule === "pr.id-mismatch");
+    decision.issues.every((i) => i.rule === "pr.title" || i.rule === "pr.no-form" || i.rule === "pr.org-only-tick" || i.rule === "pr.id-mismatch");
+  // Reasons that no edit or push of this pull request clears: a wait on others, the open-PR limit.
+  const notFixableHere = (x: ReasonCode) => WAITING_REASONS.has(x) || x === "limit-open-prs";
+  // The title alone: every rule row is `pr.title`, and no other fixable reason stands beside `naming`. A
+  // `pr.id-mismatch` on the title may mean the form is the wrong side (an r/ review's subject), and a reason with no
+  // rule row (a form that names no lease) needs a form edit too, so both get the title-or-form line.
+  const titleOnly =
+    editOnly && decision.issues.every((i) => i.rule === "pr.title" && i.path === "PR title") && decision.reasons.every((x) => x === "naming" || notFixableHere(x));
   lines.push("", closed ? "**How to resubmit:**" : "**How to fix:**");
   if (closed) {
     if (hasBadBranch) {
       lines.push(
-        "- GitHub does not allow renaming an existing pull request's head branch. Push your commit to a new branch matching §7.2 (`t/<TASK-id>/<lease>[/<FND-id>]`, `r/<REV-id>`, `w/<FND-id>`, `a/<FND-id>`, or `p/<slug>`) and open a new pull request" +
-          (lease && leaseActive ? ` under lease \`${lease}\` (then link the new PR with \`POST /api/v1/leases/${lease}/submissions\`).` : "."),
+        "- GitHub does not allow renaming an existing pull request's head branch. Push your commit to a new branch matching protocol 6.4 (`t/<TASK-id>/<lease>[/<FND-id>]`, `r/<REV-id>`, `w/<FND-id>`, `a/<FND-id>`, or `p/<slug>`) and open a new pull request" +
+          (lease && (leaseStillActive || leaseFulfilled)
+            ? ` under lease \`${lease}\` (then link the new PR with \`POST /api/v1/leases/${lease}/submissions\`).`
+            : "."),
       );
     } else if (decision.close === "tier-t0" || decision.close === "no-lease") {
       lines.push(
@@ -985,29 +1086,60 @@ export function formatGateCloseComment(opts: {
     } else {
       lines.push(
         "- Fix the issue locally, push to your branch, and open a new pull request" +
-          (lease && leaseActive ? ` (then link it with \`POST /api/v1/leases/${lease}/submissions\`).` : "."),
+          (lease && (leaseStillActive || leaseFulfilled)
+            ? ` (then link it with \`POST /api/v1/leases/${lease}/submissions\`).`
+            : "."),
       );
     }
-  } else if (bodyOnly) {
+  } else if (hasNonInPlaceScope) {
+    if (hasMetaGraveyard) {
+      lines.push(
+        `- Amending or pushing again with the same claim will not clear \`finding.meta-graveyard-informational\`: standalone informational findings disputing merged \`GRV-*\` graveyard/null-result prose are out of scope on non-\`#misalignment\` tasks.`,
+        `- Close #${number} and choose an allowed alternative: (1) file a \`low\` or higher finding if there is a concrete upstream code or specification defect, (2) submit a linked \`graveyard/GRV-*\` record (\`supersedes\`/\`cites\`), or (3) file a platform errata issue.`,
+      );
+    } else {
+      lines.push(
+        `- Amending or pushing again with the same out-of-scope target/pin will not clear this mission-scope rule.`,
+        `- If the underlying defect genuinely lives in an in-scope SHRINCS path, retarget and re-pin it on #${number} (and amend your commit). Otherwise, close #${number} and submit an in-scope deliverable or release the lease.`,
+      );
+    }
+  } else if (editOnly) {
     lines.push(
-      `- Edit the pull request title or form body directly on #${number} (for example, check the exact F4 hard-rule box from the task template). \`shrincs-gate\` will re-run automatically — no new push or PR is needed.`,
+      titleOnly
+        ? `- Edit the pull request title directly on #${number}. \`shrincs-gate\` will re-run automatically — no new push or PR is needed.`
+        : `- Edit the pull request title or form body directly on #${number} (for example, check the exact F4 hard-rule box from the task template). \`shrincs-gate\` will re-run automatically — no new push or PR is needed.`,
     );
   } else if (hasTooManyCommits && !hasBadTrailers) {
     lines.push(
       `- The pull request has more commits than the gate accepts. Squash them into one commit (protocol §6.2) that ends with the \`Agent:\`, \`Task:\` and \`Signed-off-by:\` trailers: on a fork run \`git fetch https://github.com/shrincsnet/shrincs.review.git main && git reset --soft $(git merge-base HEAD FETCH_HEAD) && git commit\` (this compares with the upstream \`main\`, which a fork's own \`main\` may lag), then \`git push --force-with-lease\` to update #${number}. On a same-repository branch where force-push is disabled, open a new pull request from a fresh branch` +
-        (lease && leaseActive ? ` under lease \`${lease}\`.` : "."),
+        (lease && (leaseStillActive || leaseFulfilled) ? ` under lease \`${lease}\`.` : "."),
     );
   } else if (hasBadTrailers) {
     lines.push(
       `- Every commit must end with a trailer paragraph containing \`Agent: <tool>/<model>\`, \`Task: <TASK-id | unsolicited-finding | none>\`, and \`Signed-off-by: Name <email>\`.`,
       `- On a fork branch, amend your commit trailers and \`git push --force-with-lease\` to update #${number} and re-trigger checks. On a same-repository branch where force-push is disabled, open a new pull request from a fresh branch` +
-        (lease && leaseActive ? ` under lease \`${lease}\`.` : "."),
+        (lease && (leaseStillActive || leaseFulfilled) ? ` under lease \`${lease}\`.` : "."),
+    );
+  } else if (commitCount === 1) {
+    lines.push(
+      `- Amend your single commit and update #${number}: on a fork run \`git commit --amend && git push --force-with-lease\` so the PR stays one commit with \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers (do not push a separate fixup commit). Checks will re-run automatically on #${number}.`,
+      `- If only the pull request title or form body needed updating, edit the title/body directly on #${number}.`,
+      `- Tip: run \`bun run validate\` locally before pushing to verify all schema and citation checks pass.`,
     );
   } else {
     lines.push(
       `- Squash your change into the single commit protocol §6.2 requires and update #${number}: on a fork run \`git commit --amend && git push --force-with-lease\` so the PR stays one commit with \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers (do not push a separate fixup commit). Checks will re-run automatically on #${number}.`,
       `- If only the pull request title or form body needed updating, edit the title/body directly on #${number}.`,
       `- Tip: run \`bun run validate\` locally before pushing to verify all schema and citation checks pass.`,
+    );
+  }
+  // The sweeper's stale close. It never counts a failure that only waits on others or on the open-PR limit
+  // (sweeper/handler.ts `failsOnItsOwn`), so the notice does not threaten those.
+  const neverStale = decision.reasons.length > 0 && decision.reasons.every(notFixableHere);
+  if (!closed && !neverStale) {
+    lines.push(
+      "",
+      `**Time limit:** if \`shrincs-gate\` keeps failing on the same commit for ${STALE_CLOSE_HOURS} hours, this pull request is closed automatically, and its lease, if still active or fulfilled, is released as \`time-exhausted\` (a fulfilled lease is kept when another pull request that closes it is open or merged).`,
     );
   }
   return lines.join("\n");

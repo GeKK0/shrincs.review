@@ -115,6 +115,7 @@ locals {
       BROKER_FUNCTION_NAME       = "${var.name_prefix}-broker-hygiene"
       VERIFY_MERGE_GROUP_CI      = tostring(var.verify_merge_group_ci)
       QUEUE_CI_BUCKET            = aws_s3_bucket.audit.id
+      BASE_ARCHIVE_BUCKET        = aws_s3_bucket.base_archives.id
       ORCHESTRATOR_BOT_USER_ID   = var.orchestrator_bot_user_id
       PR_BROKER_BOT_USER_IDS     = join(",", var.pr_broker_bot_user_ids)
       DISCUSSION_QUEUE_URL       = aws_sqs_queue.discussions.url
@@ -168,7 +169,13 @@ locals {
     # invocation used 1,900 MB and some reached 3,070/3,072 MB and died with Runtime.OutOfMemory; the train then
     # parks those PRs for two minutes, and verdicts took one to two minutes. Not capped by default: it reached 188
     # concurrent runs on 2026-12-17. The brokers it waits on have their own reservations, so it cannot starve them.
-    hygiene       = { memory = 10240, timeout = 600, reserved = var.hygiene_reserved_concurrency }
+    # hygiene has 900 s, Lambda's maximum, since 2026-12-28: a cold instance loads all of main before it answers.
+    # In one sampled hour a run with that load took 428 s on average (p90 581 s, longest 594 s), and 224 runs that
+    # day ended at the 600 s limit with no gate posted; 218 of them were below 10,000 MB, so they ran out of time,
+    # not memory. No higher value exists. Two numbers follow this one: QUEUE_LEASE_TTL_MS in hygiene/queue-attempt.ts
+    # (longer than it) and the discussions queue's visibility timeout below (6x it). The train-verdict function
+    # keeps its own 600 s.
+    hygiene       = { memory = 10240, timeout = 900, reserved = var.hygiene_reserved_concurrency }
     "merge-queue" = { memory = 512, timeout = 300, reserved = var.merge_queue_reserved_concurrency }
     reconciler    = { memory = 512, timeout = 300, reserved = 1 }
     # sweeper derives every finding outcome (`deriveAll`) from main's records after unpacking the tarball: at 1024 MB it
@@ -270,6 +277,83 @@ resource "aws_secretsmanager_secret" "internal_hmac_mirror" {
   description             = "Mirror-tier internal HMAC key for mirror-feedback-translator and mirror-sync."
   recovery_window_in_days = 7
   tags                    = { "shrincs:role" = "internal-hmac" }
+}
+
+# ---------------------------------------------------------------- base archives (hygiene)
+
+# One copy of a main commit's GitHub tarball, shared by every hygiene instance (infra/lambdas/hygiene/shared-archives.ts).
+# After each merge-train push, every warm instance downloaded the whole 442 MB archive from GitHub again: 353 times
+# in 20 minutes on 2026-12-24. Keyed by commit SHA, so a copy never changes; kept two days. A copy is never replaced:
+# every PutObject must carry If-None-Match (the code uploads with one PUT), so a hygiene instance that processed a
+# hostile PR cannot overwrite the copy the other instances read.
+resource "aws_s3_bucket" "base_archives" {
+  bucket = "${var.name_prefix}-base-archives-${local.account_id}"
+  tags   = { "shrincs:role" = "hygiene" }
+}
+
+resource "aws_s3_bucket_public_access_block" "base_archives" {
+  bucket                  = aws_s3_bucket.base_archives.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "base_archives" {
+  bucket = aws_s3_bucket.base_archives.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+resource "aws_s3_bucket_policy" "base_archives" {
+  bucket = aws_s3_bucket.base_archives.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "TlsOnly"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:*"
+        Resource  = [aws_s3_bucket.base_archives.arn, "${aws_s3_bucket.base_archives.arn}/*"]
+        Condition = { Bool = { "aws:SecureTransport" = "false" } }
+      },
+      {
+        # Also refuses multipart uploads (CreateMultipartUpload and UploadPart carry no If-None-Match).
+        Sid       = "NoOverwrite"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:PutObject"
+        Resource  = "${aws_s3_bucket.base_archives.arn}/*"
+        Condition = { Null = { "s3:if-none-match" = "true" } }
+      },
+    ]
+  })
+}
+
+resource "aws_s3_bucket_lifecycle_configuration" "base_archives" {
+  bucket = aws_s3_bucket.base_archives.id
+  rule {
+    id     = "abort-incomplete-mpu"
+    status = "Enabled"
+    filter {}
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 1
+    }
+  }
+  rule {
+    id     = "archives-2d"
+    status = "Enabled"
+    filter {
+      prefix = "archives/"
+    }
+    expiration {
+      days = 2
+    }
+  }
 }
 
 # ---------------------------------------------------------------- audit bucket (webhook payloads, dedup)
@@ -399,7 +483,7 @@ resource "aws_s3_bucket_lifecycle_configuration" "audit" {
 
 resource "aws_sqs_queue" "discussions" {
   name                       = "${var.name_prefix}-discussions"
-  visibility_timeout_seconds = 3600 # 6x the hygiene timeout (600 s)
+  visibility_timeout_seconds = 5400 # 6x the hygiene timeout (900 s)
   sqs_managed_sse_enabled    = true
 }
 
@@ -548,6 +632,12 @@ resource "aws_iam_role_policy" "hygiene" {
         { Sid = "InternalHmac", Effect = "Allow", Action = "secretsmanager:GetSecretValue", Resource = aws_secretsmanager_secret.internal_hmac.arn },
         { Sid = "DiscussionBucket", Effect = "Allow", Action = ["sqs:SendMessage", "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"], Resource = aws_sqs_queue.discussions.arn },
         { Sid = "Logs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.fn["hygiene"].arn}:*" },
+        { Sid = "BaseArchives", Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.base_archives.arn}/archives/*" },
+        # A missing copy answers 404 (not 403) only with ListBucket, and a prefix condition does not apply to GetObject or
+        # HeadObject. The bucket holds nothing else.
+        { Sid = "BaseArchivesList", Effect = "Allow", Action = "s3:ListBucket", Resource = aws_s3_bucket.base_archives.arn },
+        # Lambda sends the async on-failure record with the function's own role.
+        { Sid = "AsyncFailureDlq", Effect = "Allow", Action = "sqs:SendMessage", Resource = aws_sqs_queue.async_failures["hygiene"].arn },
       ],
       var.verify_merge_group_ci ? [{ Sid = "QueueCiAttempts", Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.audit.arn}/queue-ci/*" }] : [],
     )
@@ -565,7 +655,8 @@ resource "aws_iam_role_policy" "merge_queue" {
       { Sid = "GroupGateViaHygiene", Effect = "Allow", Action = "lambda:InvokeFunction", Resource = aws_lambda_function.fn["hygiene"].arn },
       { Sid = "ScanCursor", Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.audit.arn}/merge-queue/*" },
       { Sid = "ScanCursorList", Effect = "Allow", Action = "s3:ListBucket", Resource = aws_s3_bucket.audit.arn, Condition = { StringLike = { "s3:prefix" = ["merge-queue/*"] } } },
-      { Sid = "Logs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.fn["merge-queue"].arn}:*" }
+      { Sid = "Logs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.fn["merge-queue"].arn}:*" },
+      { Sid = "AsyncFailureDlq", Effect = "Allow", Action = "sqs:SendMessage", Resource = aws_sqs_queue.async_failures["merge-queue"].arn }
     ]
   })
 }
@@ -688,8 +779,8 @@ resource "aws_lambda_function" "train_verdict" {
   runtime                        = "nodejs22.x"
   architectures                  = ["arm64"]
   memory_size                    = var.train_verdict_memory_mb
-  timeout                        = local.fn_settings["hygiene"].timeout
-  reserved_concurrent_executions = var.hygiene_reserved_concurrency
+  timeout                        = 600 # not the gate's 900 s: it loads no tree, and the train waits 330 s for a verdict
+  reserved_concurrent_executions = var.train_verdict_reserved_concurrency
 
   ephemeral_storage {
     size = 2048
@@ -767,10 +858,31 @@ resource "aws_lambda_function_event_invoke_config" "reconciler" {
 
 # These functions acknowledge transient/superseded work cleanly or recover on the next scheduled run
 # (reconciler, sweeper); their large async retries would only amplify error storms.
+# Retries stay 0 for hygiene: a run costs up to 900 s at 10 GiB, and the reconciler resync and the merge-queue gate
+# backstop already re-request it. But a failed event must not vanish silently: on 2026-12-24/25 hygiene dropped 178
+# async events in 6 h (AsyncEventsDropped = Errors, OOMs and timeouts) and merge-queue failed 109 times, with no record.
+# The failure queues keep each event for triage and alarm on the first one.
 resource "aws_lambda_function_event_invoke_config" "no_async_retry" {
   for_each               = toset(["hygiene", "merge-queue", "sweeper"])
   function_name          = aws_lambda_function.fn[each.key].function_name
   maximum_retry_attempts = 0
+  dynamic "destination_config" {
+    for_each = contains(keys(aws_sqs_queue.async_failures), each.key) ? [aws_sqs_queue.async_failures[each.key].arn] : []
+    content {
+      on_failure {
+        destination = destination_config.value
+      }
+    }
+  }
+  depends_on = [aws_iam_role_policy.hygiene, aws_iam_role_policy.merge_queue]
+}
+
+resource "aws_sqs_queue" "async_failures" {
+  for_each                  = toset(["hygiene", "merge-queue"])
+  name                      = "${var.name_prefix}-${each.key}-async-failures-dlq"
+  message_retention_seconds = 1209600
+  sqs_managed_sse_enabled   = true
+  tags                      = { "shrincs:role" = each.key }
 }
 
 resource "aws_lambda_permission" "scheduled" {

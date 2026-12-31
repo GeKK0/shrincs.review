@@ -49,15 +49,15 @@ fn review(
     }
     Arc::new(RecordFile {
         path: format!("{dir}/reviews/{id}.md"),
-        body: String::new(),
-        data,
+        body: "".into(),
+        data: data.into(),
     })
 }
 
 fn object_review(id: &str, subject: &str, reviewer: i64, lease: &str) -> Arc<RecordFile> {
     Arc::new(RecordFile {
         path: format!("reviews/{id}.md"),
-        body: String::new(),
+        body: "".into(),
         data: json!({
             "id": id,
             "type": "review",
@@ -74,7 +74,7 @@ fn object_review(id: &str, subject: &str, reviewer: i64, lease: &str) -> Arc<Rec
             "verdict": "valid",
             "reproduction": "not-applicable",
             "reviewer_confidence": 0.9
-        }),
+        }).into(),
     })
 }
 
@@ -83,11 +83,11 @@ fn receipt_fixture() -> Arc<RepoContent> {
     let dir = format!("findings/{id}");
     let finding = Arc::new(RecordFile {
         path: format!("{dir}/finding.md"),
-        body: String::new(),
+        body: "".into(),
         data: json!({
             "id": id, "type": "finding", "title": "Example", "authors": [1], "created": "2026-12-15",
             "claimed_severity": "low", "targets": ["SPC-fxmss"]
-        }),
+        }).into(),
     });
     let reviews = [
         ("REV-000912", 2, Some("LSE-000912")),

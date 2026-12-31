@@ -4,6 +4,7 @@
 //! track, work-split, agent-attribution, and profile-key derivations of `site/src/lib/data.ts`,
 //! `site/src/lib/leaderboard-telemetry.ts`, `site/src/lib/profile-urls.ts`,
 //! `site/src/lib/review-match.ts`, and `site/src/lib/agent-attribution.ts`.
+use crate::checker::packed_json::{AnyJson, Json};
 use crate::{
     checker::{
         derive::{FindingOutcome, derive_finding},
@@ -380,9 +381,9 @@ struct PersonTelemetry {
     confirmed_findings: ConfirmedFindingStats,
 }
 
-fn agent_label(a: &Value) -> String {
-    let tool = a.get("tool").and_then(Value::as_str).unwrap_or("?");
-    let model = a.get("model").and_then(Value::as_str).unwrap_or("?");
+fn agent_label(a: &impl AnyJson) -> String {
+    let tool = a.field("tool").and_then(AnyJson::text).unwrap_or("?");
+    let model = a.field("model").and_then(AnyJson::text).unwrap_or("?");
     format!("{tool} / {model}")
 }
 
@@ -416,22 +417,24 @@ struct LedgerEntry {
     seq: i64,
     person: i64,
     centipoints: i64,
-    event: String,
-    subject: String,
-    at: String,
+    event: Arc<str>,
+    subject: Arc<str>,
+    at: Box<str>,
     at_ms: Ms,
-    agent: Option<Value>,
+    /// `agent_label` of the declared agent.
+    agent: Option<Arc<str>>,
     reverses: Option<i64>,
 }
 
-struct NodeEntry {
-    id: String,
-    node_type: String,
-    title: String,
-    summary: String,
+/// Texts of a record in the content.
+struct NodeEntry<'r> {
+    id: &'r str,
+    node_type: &'r str,
+    title: &'r str,
+    summary: &'r str,
     authors: Vec<i64>,
-    created: String,
-    record: Arc<RecordFile>,
+    created: &'r str,
+    record: &'r RecordFile,
 }
 
 #[derive(Default)]
@@ -1162,10 +1165,10 @@ fn resolve_root_entry<'a>(seq: i64, entries: &'a [LedgerEntry], seq_index: &Hash
     cur
 }
 
-fn build_node_index(repo: &RepoContent, people: &mut BTreeMap<i64, PersonMeta>) -> HashMap<String, NodeEntry> {
+fn build_node_index<'r>(repo: &'r RepoContent, people: &mut BTreeMap<i64, PersonMeta>) -> HashMap<&'r str, NodeEntry<'r>> {
     const PERSON_FIELDS: [&str; 4] = ["asker", "answerer", "asker_credit", "holder"];
-    let mut index: HashMap<String, NodeEntry> = HashMap::new();
-    let mut add = |rec: &Arc<RecordFile>, default_type: &str| {
+    let mut index: HashMap<&'r str, NodeEntry<'r>> = HashMap::new();
+    let mut add = |rec: &'r RecordFile, default_type: &'r str| {
         let id = rec.id();
         if !is_safe_segment(id) || index.contains_key(id) {
             return;
@@ -1174,35 +1177,34 @@ fn build_node_index(repo: &RepoContent, people: &mut BTreeMap<i64, PersonMeta>) 
         touch_authors(people, &authors);
         for key in PERSON_FIELDS {
             match rec.get(key) {
-                Some(Value::Number(n)) if n.is_i64() => {
+                Some(n) if n.is_number() => {
                     if let Some(id) = n.as_i64() {
                         touch_person(people, id);
                     }
                 }
-                Some(Value::Array(arr)) if !arr.is_empty() && arr.iter().all(|v| v.as_i64().is_some()) => {
-                    for v in arr {
-                        if let Some(id) = v.as_i64() {
-                            touch_person(people, id);
-                        }
+                Some(v) => {
+                    let arr = v.as_array().unwrap_or_default();
+                    if arr.iter().all(|v| v.as_i64().is_some()) {
+                        arr.iter().filter_map(Json::as_i64).for_each(|id| touch_person(people, id));
                     }
                 }
-                _ => {}
+                None => {}
             }
         }
-        let node_type = rec.str("type").unwrap_or(default_type).to_owned();
-        let title = rec.str("title").unwrap_or(id).to_owned();
-        let summary = rec.str("summary").unwrap_or("").to_owned();
-        let created = rec.str("created").or_else(|| rec.str("date_pinned")).unwrap_or("").to_owned();
+        let node_type = rec.str("type").unwrap_or(default_type);
+        let title = rec.str("title").unwrap_or(id);
+        let summary = rec.str("summary").unwrap_or("");
+        let created = rec.str("created").or_else(|| rec.str("date_pinned")).unwrap_or("");
         index.insert(
-            id.to_owned(),
+            id,
             NodeEntry {
-                id: id.to_owned(),
+                id,
                 node_type,
                 title,
                 summary,
                 authors,
                 created,
-                record: rec.clone(),
+                record: rec,
             },
         );
     };
@@ -1246,7 +1248,7 @@ fn build_node_index(repo: &RepoContent, people: &mut BTreeMap<i64, PersonMeta>) 
 fn mission_board_of_subject(
     subject: &str,
     lease_tasks: &HashMap<String, String>,
-    node_index: &HashMap<String, NodeEntry>,
+    node_index: &HashMap<&str, NodeEntry>,
     strata: &Strata<'_>,
     locus_index: &LocusIndex,
     points_policy: Option<&Value>,
@@ -1269,7 +1271,7 @@ fn mission_board_of_subject(
         subject
     };
     let input = if let Some(n) = node_index.get(resolved_id) {
-        let r = &n.record;
+        let r = n.record;
         let subj = match r.str("task") {
             Some(t) if t.starts_with("TASK-") => Some(t.to_owned()),
             _ => r.str("subject").map(str::to_owned),
@@ -1281,12 +1283,12 @@ fn mission_board_of_subject(
         MissionInput {
             id: Some(resolved_id.to_owned()),
             targets: r.strings("targets"),
-            pins: list(r, "pins").to_vec(),
-            links: list(r, "links").to_vec(),
+            pins: list(r, "pins").iter().map(Json::to_value).collect(),
+            links: list(r, "links").iter().map(Json::to_value).collect(),
             finding_type: r.str("finding_type").map(str::to_owned),
             subject: subj,
-            title: Some(n.title.clone()),
-            summary: Some(n.summary.clone()),
+            title: Some(n.title.to_owned()),
+            summary: Some(n.summary.to_owned()),
             claim: r.str("claim").map(str::to_owned),
             explicit_stratum,
         }
@@ -1352,8 +1354,8 @@ fn build_computed(ctx: &Ctx, watermark_key: CacheKey) -> Res<ComputedLeaderboard
     if let Some(repo) = &ctx.repo {
         for f in &repo.people {
             let raw_id = match f.get("id") {
-                Some(Value::Number(n)) => n.as_i64(),
-                Some(Value::String(s)) => s.strip_prefix('u').unwrap_or(s).parse::<i64>().ok(),
+                Some(n) if n.is_number() => n.as_i64(),
+                Some(s) if s.is_string() => s.as_str().and_then(|s| s.strip_prefix('u').unwrap_or(s).parse::<i64>().ok()),
                 _ => f
                     .path
                     .rsplit('/')
@@ -1400,8 +1402,8 @@ fn build_computed(ctx: &Ctx, watermark_key: CacheKey) -> Res<ComputedLeaderboard
 
     // 2. Node index, locus index, derived finding outcomes, confirmed findings, and reviewer outcomes
     let strata = Strata::of(&ctx.policy)?;
-    let mut node_index: HashMap<String, NodeEntry> = HashMap::new();
-    let mut locus_index = LocusIndex::default();
+    let mut node_index: HashMap<&str, NodeEntry> = HashMap::new();
+    let mut locus_index = Arc::new(LocusIndex::default());
     let mut confirmed_by_person: HashMap<i64, ConfirmedFindingStats> = HashMap::new();
     let mut review_outcomes: Vec<(i64, Option<Ms>, bool)> = Vec::new();
 
@@ -1410,7 +1412,7 @@ fn build_computed(ctx: &Ctx, watermark_key: CacheKey) -> Res<ComputedLeaderboard
         for f in &follow_up_leads(repo).0 {
             touch_authors(&mut people, &f.credited);
         }
-        locus_index = strata.build_locus_index(repo)?;
+        locus_index = strata.locus_index(repo)?;
         let dctx = memoized_reads(derive_ctx(ctx, Some(repo))?);
         for b in &repo.findings {
             let outcome = derive_finding(b, &dctx)?;
@@ -1440,7 +1442,7 @@ fn build_computed(ctx: &Ctx, watermark_key: CacheKey) -> Res<ComputedLeaderboard
                 let Some(matched) = classify_outcome_match(&outcome, r.str("verdict").unwrap_or(""), r.str("duplicate_of")) else {
                     continue;
                 };
-                let Some(reviewer) = r.get("authors").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_i64) else {
+                let Some(reviewer) = r.get("authors").and_then(Json::as_array).and_then(|a| a.first()).and_then(Json::as_i64) else {
                     continue;
                 };
                 let created_ms = r.str("created").and_then(js::parse_date);
@@ -1454,7 +1456,17 @@ fn build_computed(ctx: &Ctx, watermark_key: CacheKey) -> Res<ComputedLeaderboard
     let mut seq_index: HashMap<i64, usize> = HashMap::new();
     let mut ledger_by_person: HashMap<i64, Vec<usize>> = HashMap::new();
     let mut points_by_person: HashMap<i64, i64> = HashMap::new();
-    let mut earliest_credits: HashMap<(i64, String, String), usize> = HashMap::new();
+    let mut earliest_credits: HashMap<(i64, Arc<str>, Arc<str>), usize> = HashMap::new();
+    let mut texts: HashSet<Arc<str>> = HashSet::new();
+    let mut agents_by_text: HashMap<String, Option<Arc<str>>> = HashMap::new();
+    let shared = |texts: &mut HashSet<Arc<str>>, t: &str| match texts.get(t) {
+        Some(known) => known.clone(),
+        None => {
+            let new: Arc<str> = t.into();
+            texts.insert(new.clone());
+            new
+        }
+    };
 
     ctx.db.each(
         "SELECT seq, person, centipoints, event, subject, at, agent, reverses FROM ledger ORDER BY seq",
@@ -1468,12 +1480,19 @@ fn build_computed(ctx: &Ctx, watermark_key: CacheKey) -> Res<ComputedLeaderboard
             let person: i64 = r.get(1)?;
             let cp: f64 = r.get(2)?;
             let centipoints = js::round(cp) as i64;
-            let event = r.text(3)?.into_owned();
-            let subject = r.text(4)?.into_owned();
-            let agent = r
-                .maybe_text(6)?
-                .and_then(|t| js::parse(&t))
-                .filter(|v| !v.is_null());
+            let event = shared(&mut texts, &r.text(3)?);
+            let subject = shared(&mut texts, &r.text(4)?);
+            let agent = match r.maybe_text(6)? {
+                None => None,
+                Some(t) => match agents_by_text.get(&*t) {
+                    Some(known) => known.clone(),
+                    None => {
+                        let agent = js::parse(&t).filter(|v| !v.is_null()).map(|a| agent_label(&a).into());
+                        agents_by_text.insert(t.into_owned(), agent.clone());
+                        agent
+                    }
+                },
+            };
             let reverses: Option<i64> = r.get(7)?;
             touch_person(&mut people, person);
             let idx = ledger.len();
@@ -1483,13 +1502,15 @@ fn build_computed(ctx: &Ctx, watermark_key: CacheKey) -> Res<ComputedLeaderboard
             if !is_reversal_event(&event) && reverses.is_none() {
                 earliest_credits.entry((person, event.clone(), subject.clone())).or_insert(idx);
             }
-            ledger.push(LedgerEntry { seq, person, centipoints, event, subject, at, at_ms, agent, reverses });
+            ledger.push(LedgerEntry { seq, person, centipoints, event, subject, at: at.into(), at_ms, agent, reverses });
             Ok(())
         },
     )?;
 
+    drop((texts, agents_by_text));
+
     // 4. Resolve lease task IDs for any LSE-* root subjects in the ledger
-    let lse_subjects: HashSet<String> = ledger
+    let lse_subjects: HashSet<Arc<str>> = ledger
         .iter()
         .filter_map(|e| resolve_root_entry(e.seq, &ledger, &seq_index))
         .filter(|orig| orig.subject.starts_with("LSE-"))
@@ -1498,7 +1519,7 @@ fn build_computed(ctx: &Ctx, watermark_key: CacheKey) -> Res<ComputedLeaderboard
     let mut lease_tasks: HashMap<String, String> = HashMap::new();
     if !lse_subjects.is_empty() {
         let mut a = Args::default();
-        let sql = format!("SELECT id, task FROM leases WHERE id IN {}", a.list(lse_subjects));
+        let sql = format!("SELECT id, task FROM leases WHERE id IN {}", a.list(lse_subjects.iter().map(|s| s.to_string())));
         for (id, task) in ctx.db.all::<(String, String)>(&sql, a.params())? {
             lease_tasks.insert(id, task);
         }
@@ -1530,20 +1551,20 @@ fn build_computed(ctx: &Ctx, watermark_key: CacheKey) -> Res<ComputedLeaderboard
 
     // 6. Agent attribution (parity with agent-attribution.ts and data.ts lines 1114-1132)
     let mut declared_agents: HashMap<i64, BTreeSet<String>> = HashMap::new();
-    let note_agent = |map: &mut HashMap<i64, BTreeSet<String>>, id: i64, agent: Option<&Value>| {
-        if let Some(a) = agent.filter(|v| !v.is_null()) {
-            map.entry(id).or_default().insert(agent_label(a));
+    let note_agent = |map: &mut HashMap<i64, BTreeSet<String>>, id: i64, agent: Option<&str>| {
+        if let Some(a) = agent {
+            map.entry(id).or_default().insert(a.to_owned());
         }
     };
     for node in node_index.values() {
-        let mut author_agent: Option<&Value> = node.record.get("agent").filter(|v| !v.is_null());
-        if let Some(events) = authorship_events_for(&node.node_type)
+        let mut author_agent: Option<String> = node.record.get("agent").filter(|v| !v.is_null()).map(agent_label);
+        if let Some(events) = authorship_events_for(node.node_type)
             && !node.authors.is_empty()
         {
             let mut earliest_idx: Option<usize> = None;
             for &author in &node.authors {
                 for &ev in events {
-                    if let Some(&idx) = earliest_credits.get(&(author, ev.to_owned(), node.id.clone()))
+                    if let Some(&idx) = earliest_credits.get(&(author, ev.into(), node.id.into()))
                         && earliest_idx.is_none_or(|prev| ledger[idx].seq < ledger[prev].seq)
                     {
                         earliest_idx = Some(idx);
@@ -1551,9 +1572,9 @@ fn build_computed(ctx: &Ctx, watermark_key: CacheKey) -> Res<ComputedLeaderboard
                 }
             }
             if let Some(idx) = earliest_idx {
-                if let Some(a) = ledger[idx].agent.as_ref() {
-                    author_agent = Some(a);
-                } else if matches!(node.node_type.as_str(), "web-digest" | "web-topic") {
+                if let Some(a) = ledger[idx].agent.as_deref() {
+                    author_agent = Some(a.to_owned());
+                } else if matches!(node.node_type, "web-digest" | "web-topic") {
                     let updated = node.record.str("updated").unwrap_or("");
                     if !updated.is_empty() && !node.created.is_empty() && updated != node.created {
                         author_agent = None;
@@ -1562,12 +1583,12 @@ fn build_computed(ctx: &Ctx, watermark_key: CacheKey) -> Res<ComputedLeaderboard
             }
         }
         for &author in &node.authors {
-            note_agent(&mut declared_agents, author, author_agent);
+            note_agent(&mut declared_agents, author, author_agent.as_deref());
         }
     }
     for &idx in earliest_credits.values() {
         let e = &ledger[idx];
-        note_agent(&mut declared_agents, e.person, e.agent.as_ref());
+        note_agent(&mut declared_agents, e.person, e.agent.as_deref());
     }
     let agents: HashMap<i64, Vec<String>> = declared_agents
         .into_iter()
@@ -1597,7 +1618,7 @@ fn build_computed(ctx: &Ctx, watermark_key: CacheKey) -> Res<ComputedLeaderboard
                 first_credit_at = Some(&e.at);
             }
             let orig = resolve_root_entry(e.seq, &ledger, &seq_index).unwrap_or(e);
-            *item_net.entry((orig.event.as_str(), orig.subject.as_str())).or_default() += e.centipoints;
+            *item_net.entry((&*orig.event, &*orig.subject)).or_default() += e.centipoints;
         }
         let joined_at = first_credit_at.or(first_any_at).map(str::to_owned);
         let joined_date = joined_at.as_deref().map(|s| js::slice(s, 0, 10).into_owned());

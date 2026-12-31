@@ -395,7 +395,7 @@ agent:
   model: "claude-opus-5-5"
   autonomy: "autopilot"
   operator_reviewed: false
-  protocol_version: "0.3.10"
+  protocol_version: "0.3.12"
   guardrail_encountered: false
   # guardrail_note: "Model refused exploit reproduction on X; verified Y statically instead." # required when guardrail_encountered is true
   subagents:
@@ -604,7 +604,7 @@ partial clone then enters `Updating files` and lazy-fetches missing blobs one at
 with `--sparse` and set the cone before working:
 
 ```sh
-git clone --filter=blob:none --depth 50 --sparse \
+git clone --filter=blob:none --sparse \
   https://github.com/<login>/shrincs.review.git
 git -C shrincs.review sparse-checkout set --cone policy baseline checker protocol
 ```

@@ -36,9 +36,16 @@ import {
   sanitizeMirrorOutbound,
   mirrorLabelsForFinding,
 } from "../../checker/src/mirror-docs.ts";
-import { loadMirrorsConfig, type MirrorEntryConfig } from "../../checker/src/mirrors.ts";
+import {
+  loadMirrorsConfig,
+  routeFindingToStackedPr,
+  type MirrorEntryConfig,
+  type MirrorStackedPrConfig,
+} from "../../checker/src/mirrors.ts";
+import { makeLogger } from "../../infra/lambdas/lib/env.ts";
 import { makeBedrockConverseComplete } from "../../infra/lambdas/mirror-sync/bedrock.ts";
 import { makeDefaultAwsDdbStateClient } from "../../infra/lambdas/mirror-sync/ddb.ts";
+import { fetchMirrorSnapshot } from "../../infra/lambdas/mirror-sync/snapshot-source.ts";
 import {
   renderCuratedDraftPrBody,
   renderGroupedDecisionIssue,
@@ -74,10 +81,53 @@ import type { MirrorRunReport, MirrorSyncSummary } from "../../infra/mirror-work
 const DEFAULT_REGION = process.env.AWS_REGION ?? "us-east-1";
 const DEFAULT_SITE_ORIGIN = process.env.SITE_ORIGIN ?? "https://shrincs.review";
 const DEFAULT_API_BASE = process.env.TASK_API_BASE ?? "https://shrincs.review";
-const DEFAULT_BROKER_FN = process.env.BROKER_FUNCTION_NAME ?? "shrincs-review-broker-mirror";
+const DEFAULT_BROKER_FN = process.env.BROKER_FUNCTION_NAME ?? "shrincs-review-broker-mirror-sync";
 const DEFAULT_STATE_TABLE = process.env.STATE_TABLE ?? "shrincs-review-mirror-state";
 const DEFAULT_HMAC_SECRET_ID = process.env.INTERNAL_HMAC_SECRET_ARN ?? "shrincs-review/internal-hmac";
 const DEFAULT_MIRROR_BOT_LOGINS = ["shrincs-mirror-bot[bot]"] as const;
+
+/** True when `stacked_prs` declares multiple independent leaf PR branches (e.g. parallel upstream PRs off `main`). */
+export function hasSiblingStackedPrs(mirror: MirrorEntryConfig): boolean {
+  const stack = mirror.stacked_prs ?? [];
+  if (stack.length <= 1) return false;
+  const parentBranches = new Set(stack.map((sp) => sp.base_branch));
+  const leaves = stack.filter((sp) => !parentBranches.has(sp.head_branch));
+  return leaves.length > 1;
+}
+
+/** Base branch targeted by proposals/dossiers: top stacked PR branch for linear stacks, `main` for sibling-PR mirrors or non-stacked mirrors. */
+export function resolveMirrorBaseBranch(mirror: MirrorEntryConfig): string {
+  const stack = mirror.stacked_prs ?? [];
+  if (stack.length === 0 || hasSiblingStackedPrs(mirror)) return "main";
+  return stack[stack.length - 1]!.head_branch;
+}
+
+/** Resolve the owning `MirrorStackedPrConfig` for a set of findings on a `stacked_prs` mirror. */
+export function resolveProposalTargetPr(
+  mirror: MirrorEntryConfig,
+  findings: ReadonlyArray<{ findingId: string; pinKey: string; pinnedPaths?: ReadonlyArray<{ path: string; lines?: string }> }>,
+): MirrorStackedPrConfig | null {
+  const stack = mirror.stacked_prs ?? [];
+  if (stack.length === 0) return null;
+  if (!hasSiblingStackedPrs(mirror)) return stack[stack.length - 1]!;
+  const counts = new Map<string, { pr: MirrorStackedPrConfig; count: number }>();
+  for (const f of findings) {
+    const pins =
+      f.pinnedPaths && f.pinnedPaths.length > 0
+        ? f.pinnedPaths.map((p) => ({ pin: f.pinKey, path: p.path, lines: p.lines }))
+        : [{ pin: f.pinKey }];
+    const decision = routeFindingToStackedPr({ findingId: f.findingId, pins }, mirror);
+    if (decision) {
+      const cur = counts.get(decision.stackedPr.id);
+      counts.set(decision.stackedPr.id, { pr: decision.stackedPr, count: (cur?.count ?? 0) + 1 });
+    }
+  }
+  let best: { pr: MirrorStackedPrConfig; count: number } | null = null;
+  for (const entry of counts.values()) {
+    if (!best || entry.count > best.count) best = entry;
+  }
+  return best?.pr ?? stack[0]!;
+}
 
 const HARDENED_GIT_ARGS = [
   "-c",
@@ -250,14 +300,21 @@ async function ghApi<T>(mirrorRepo: string, method: string, path: string, body?:
   return (await res.json()) as T;
 }
 
-async function ensureMirrorLabels(mirrorRepo: string): Promise<void> {
+async function ensureMirrorLabels(mirrorRepo: string, mirror?: MirrorEntryConfig): Promise<void> {
   const existing = await ghApi<Array<{ name: string; color?: string; description?: string | null }>>(
     mirrorRepo,
     "GET",
     `/repos/${mirrorRepo}/labels?per_page=100`,
   );
   const byLower = new Map(existing.map((l) => [l.name.toLowerCase(), l]));
-  for (const l of MIRROR_LABELS) {
+  const prLabels = (mirror?.stacked_prs ?? [])
+    .filter((s) => s.label)
+    .map((s) => ({
+      name: s.label!,
+      color: "1d76db",
+      description: `Commentary and proposals isolated strictly to Upstream PR ${s.upstream_pr}`,
+    }));
+  for (const l of [...MIRROR_LABELS, ...prLabels]) {
     const cur = byLower.get(l.name.toLowerCase());
     if (!cur) {
       await ghApi(mirrorRepo, "POST", `/repos/${mirrorRepo}/labels`, { name: l.name, color: l.color, description: l.description });
@@ -278,6 +335,7 @@ export interface MirrorGitHubItem {
   html_url: string;
   body: string;
   isPr: boolean;
+  headRef?: string;
   labels: string[];
   findingIds: string[];
   proposalSlug: string | null;
@@ -292,14 +350,14 @@ export interface RawMirrorIssueItem {
   body?: string;
   user?: { login?: string } | null;
   pull_request?: unknown;
-  head?: { repo?: { full_name?: string } | null } | null;
+  head?: { ref?: string; repo?: { full_name?: string } | null } | null;
   labels?: Array<{ name?: string } | string>;
 }
 
 export interface RawMirrorPullItem {
   number: number;
   user?: { login?: string } | null;
-  head?: { repo?: { full_name?: string } | null } | null;
+  head?: { ref?: string; repo?: { full_name?: string } | null } | null;
 }
 
 /**
@@ -320,6 +378,7 @@ export function filterTrustedOpenMirrorItems(
     if (!author || !allowedBots.has(author)) continue;
 
     const isPr = Boolean(i.pull_request);
+    let headRef: string | undefined;
     if (isPr) {
       const prMeta = pullsByNumber?.get(i.number);
       const headRepo = i.head?.repo?.full_name ?? prMeta?.head?.repo?.full_name ?? "";
@@ -328,6 +387,7 @@ export function filterTrustedOpenMirrorItems(
         const prAuthor = prMeta.user?.login?.trim().toLowerCase() ?? "";
         if (!prAuthor || !allowedBots.has(prAuthor)) continue;
       }
+      headRef = i.head?.ref ?? prMeta?.head?.ref;
     }
 
     const body = i.body ?? "";
@@ -342,6 +402,7 @@ export function filterTrustedOpenMirrorItems(
       html_url: i.html_url,
       body,
       isPr,
+      ...(headRef ? { headRef } : {}),
       labels,
       findingIds,
       proposalSlug: slugMatch ? slugMatch[1]! : null,
@@ -470,29 +531,30 @@ function runGit(args: string[], cwd: string, input?: string, extraEnv?: Record<s
   return (r.stdout ?? "").trim();
 }
 
-function prepareMirrorClone(mirrorRepo: string): string {
+function prepareMirrorClone(mirrorRepo: string, baseBranch = "main"): string {
   const root = join(resolveMirrorCacheBase(), "clones");
   mkdirSync(root, { recursive: true, mode: 0o700 });
   chmodSync(root, 0o700);
-  const dir = join(root, mirrorRepo.split("/")[1]!);
+  const suffix = baseBranch === "main" ? "" : `--${baseBranch.replace(/[^A-Za-z0-9._-]+/g, "_")}`;
+  const dir = join(root, `${mirrorRepo.split("/")[1]!}${suffix}`);
   const url = `https://github.com/${mirrorRepo}.git`;
   if (!existsSync(join(dir, ".git"))) {
     rmSync(dir, { recursive: true, force: true });
-    runGit(["clone", "--quiet", "--depth=1", "--branch", "main", url, dir], root);
+    runGit(["clone", "--quiet", "--depth=1", "--branch", baseBranch, url, dir], root);
   } else {
-    runGit(["fetch", "--quiet", "--depth=1", "origin", "main"], dir);
-    runGit(["checkout", "--quiet", "-B", "main", "origin/main"], dir);
+    runGit(["fetch", "--quiet", "--depth=1", "origin", `${baseBranch}:refs/remotes/origin/${baseBranch}`], dir);
+    runGit(["checkout", "--quiet", "-B", baseBranch, `origin/${baseBranch}`], dir);
     runGit(["clean", "--quiet", "-fd"], dir);
   }
   return dir;
 }
 
-function pushProposalBranch(mirrorRepo: string, mirrorCloneDir: string, verified: VerifiedProposal): void {
+function pushProposalBranch(mirrorRepo: string, mirrorCloneDir: string, verified: VerifiedProposal, baseBranch = "main"): void {
   const scratch = mkdtempSync(join(tmpdir(), "shrincs-push-"));
   chmodSync(scratch, 0o700);
   try {
     runGit(["clone", "--quiet", "--no-hardlinks", mirrorCloneDir, scratch], tmpdir());
-    runGit(["checkout", "--quiet", "-B", verified.branch, "main"], scratch);
+    runGit(["checkout", "--quiet", "-B", verified.branch, baseBranch], scratch);
     runGit(["apply", "-"], scratch, verified.unifiedDiff);
     runGit(["add", "-A"], scratch);
     runGit(["commit", "--quiet", "-m", verified.commitMessage], scratch);
@@ -518,11 +580,11 @@ function listGitTreeFiles(cwd: string, ref: string): string[] | null {
     .filter(Boolean);
 }
 
-function listProposalBranchFiles(mirrorCloneDir: string, verified: VerifiedProposal): string[] | null {
+function listProposalBranchFiles(mirrorCloneDir: string, verified: VerifiedProposal, baseBranch = "main"): string[] | null {
   const scratch = mkdtempSync(join(tmpdir(), "shrincs-linkcheck-"));
   try {
     runGit(["clone", "--quiet", "--no-hardlinks", mirrorCloneDir, scratch], tmpdir());
-    runGit(["checkout", "--quiet", "-B", verified.branch, "main"], scratch);
+    runGit(["checkout", "--quiet", "-B", verified.branch, baseBranch], scratch);
     runGit(["apply", "-"], scratch, verified.unifiedDiff);
     runGit(["add", "-A"], scratch);
     const r = spawnSync("git", [...HARDENED_GIT_ARGS, "ls-files"], {
@@ -580,12 +642,12 @@ export function writeSafeCloneFile(rootDir: string, relPath: string, content: st
   writeFileSync(current, content, "utf8");
 }
 
-function pushDossierBranch(mirrorRepo: string, mirrorCloneDir: string, files: Record<string, string>): void {
+function pushDossierBranch(mirrorRepo: string, mirrorCloneDir: string, files: Record<string, string>, baseBranch = "main"): void {
   const scratch = mkdtempSync(join(tmpdir(), "shrincs-dossier-"));
   chmodSync(scratch, 0o700);
   try {
     runGit(["clone", "--quiet", "--no-hardlinks", mirrorCloneDir, scratch], tmpdir());
-    runGit(["checkout", "--quiet", "-B", "review-dossier", "main"], scratch);
+    runGit(["checkout", "--quiet", "-B", "review-dossier", baseBranch], scratch);
     for (const [rel, content] of Object.entries(files)) {
       writeSafeCloneFile(scratch, rel, content);
     }
@@ -603,6 +665,7 @@ function pushEvidenceBundle(
   mirrorRepo: string,
   mirrorCloneDir: string,
   files: Record<string, string>,
+  baseBranch = "main",
 ): { ref: string; files: string[] } {
   const scratch = mkdtempSync(join(tmpdir(), "shrincs-evidence-"));
   chmodSync(scratch, 0o700);
@@ -620,7 +683,7 @@ function pushEvidenceBundle(
     if (fetchExisting.status === 0) {
       runGit(["checkout", "--quiet", "-B", "review-evidence", "FETCH_HEAD"], scratch);
     } else {
-      runGit(["checkout", "--quiet", "-B", "review-evidence", "main"], scratch);
+      runGit(["checkout", "--quiet", "-B", "review-evidence", baseBranch], scratch);
     }
     for (const [rel, content] of Object.entries(files)) {
       writeSafeCloneFile(scratch, rel, content);
@@ -696,9 +759,13 @@ async function processMirror(opts: {
   console.log(
     `\n=== [${mirror.key}] ${mirror.mirror_repo} (${enrichedAll.length} clean findings${reviewNeededCount > 0 ? `, incl. ${reviewNeededCount} review-needed` : ""}) ===`,
   );
-  if (!args.dryRun) await ensureMirrorLabels(mirror.mirror_repo);
+  if (!args.dryRun) await ensureMirrorLabels(mirror.mirror_repo, mirror);
 
-  const openItems = await listOpenMirrorItems(mirror.mirror_repo);
+  const baseBranch = resolveMirrorBaseBranch(mirror);
+  const stackedHeadRefs = new Set((mirror.stacked_prs ?? []).map((sp) => sp.head_branch));
+  const openItems = (await listOpenMirrorItems(mirror.mirror_repo)).filter(
+    (item) => !(item.isPr && item.headRef && stackedHeadRefs.has(item.headRef)),
+  );
   const curatedCoveredIds = new Set<string>();
   const existingSlugs = new Set<string>();
   const existingPrs: PublishedPrLink[] = [];
@@ -885,7 +952,7 @@ async function processMirror(opts: {
   }
 
   // Stage 2: Sandboxed patch synthesis & real test execution for Draft PR plans
-  const mirrorCloneDir = prepareMirrorClone(mirror.mirror_repo);
+  const mirrorCloneDir = prepareMirrorClone(mirror.mirror_repo, baseBranch);
   const cacheDir = join(resolveCacheRoot(), mirror.key);
   mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
   chmodSync(cacheDir, 0o700);
@@ -896,6 +963,15 @@ async function processMirror(opts: {
   const maxChangedLines = mirror.patch_writer?.max_changed_lines ?? 400;
 
   const verifiedProposals: VerifiedProposal[] = [];
+  const proposalTargetBySlug = new Map<string, { baseBranch: string; pinnedCommit: string; label?: string; cloneDir: string }>();
+  const cloneByBranch = new Map<string, string>([[baseBranch, mirrorCloneDir]]);
+  const getCloneForBranch = (branch: string): string => {
+    const hit = cloneByBranch.get(branch);
+    if (hit) return hit;
+    const dir = prepareMirrorClone(mirror.mirror_repo, branch);
+    cloneByBranch.set(branch, dir);
+    return dir;
+  };
   const fallbackDecisionPlans: ProposalPlan[] = [];
   const selectedPrPlans = prPlans.slice(0, args.maxPrsPerMirror);
 
@@ -922,12 +998,16 @@ async function processMirror(opts: {
 
   for (const plan of selectedPrPlans) {
     const planFindings = plan.findingIds.map((id) => enrichedById.get(id)!).filter(Boolean);
-    console.log(`[${mirror.key}] synthesizing & testing proposal/${plan.slug} (${plan.findingIds.join(", ")})...`);
+    const targetPr = resolveProposalTargetPr(mirror, planFindings);
+    const planBaseBranch = targetPr ? targetPr.head_branch : baseBranch;
+    const planPinnedCommit = targetPr ? targetPr.commit : pinnedCommit;
+    const planCloneDir = getCloneForBranch(planBaseBranch);
+    console.log(`[${mirror.key}] synthesizing & testing proposal/${plan.slug} -> ${planBaseBranch} (${plan.findingIds.join(", ")})...`);
     const res = await synthesizeAndVerifyProposal({
       sourceRepo: mirror.source_repo,
       mirrorRepo: mirror.mirror_repo,
-      pinnedCommit,
-      mirrorCloneDir,
+      pinnedCommit: planPinnedCommit,
+      mirrorCloneDir: planCloneDir,
       plan,
       findings: planFindings,
       testCommand,
@@ -941,12 +1021,18 @@ async function processMirror(opts: {
           siteOrigin: DEFAULT_SITE_ORIGIN,
           mirrorRepo: mirror.mirror_repo,
           sourceRepo: mirror.source_repo,
-          pinnedCommit,
+          pinnedCommit: planPinnedCommit,
           ...rArgs,
         }),
     });
     if (res.ok) {
       verifiedProposals.push(res.verified);
+      proposalTargetBySlug.set(plan.slug, {
+        baseBranch: planBaseBranch,
+        pinnedCommit: planPinnedCommit,
+        label: targetPr?.label,
+        cloneDir: planCloneDir,
+      });
       console.log(
         `  PASS proposal/${plan.slug} (+${res.verified.addedLines}/-${res.verified.removedLines} across ${res.verified.filesChanged.length} files)`,
       );
@@ -960,8 +1046,11 @@ async function processMirror(opts: {
     }
   }
 
-  // 3-way combined compatibility check across newly verified proposals
-  const combinedCheck = checkCombinedCompatibility(mirrorCloneDir, verifiedProposals);
+  // 3-way combined compatibility check across newly verified proposals (checked on proposals targeting the shared baseBranch)
+  const sharedBaseProposals = verifiedProposals.filter(
+    (v) => (proposalTargetBySlug.get(v.plan.slug)?.baseBranch ?? baseBranch) === baseBranch,
+  );
+  const combinedCheck = checkCombinedCompatibility(mirrorCloneDir, sharedBaseProposals);
   console.log(`[${mirror.key}] combined 3-way check: ${combinedCheck.detail}`);
 
   // Stage 3: Publish verified Draft PRs & grouped Decision Issues + consolidate superseded raw issues
@@ -1015,44 +1104,62 @@ async function processMirror(opts: {
     if (args.dryRun) {
       evidenceBase = { ref: "review-evidence", files: Object.keys(evidenceFiles) };
     } else {
-      evidenceBase = pushEvidenceBundle(mirror.mirror_repo, mirrorCloneDir, evidenceFiles);
+      evidenceBase = pushEvidenceBundle(mirror.mirror_repo, mirrorCloneDir, evidenceFiles, baseBranch);
       console.log(
         `[${mirror.key}] published evidence bundle at pinned commit ${evidenceBase.ref.slice(0, 12)} (${evidenceBase.files.length} files)`,
       );
     }
   }
 
-  // Build fail-closed tree index: frozen main, review-dossier, pinned evidence, and only pushed proposal branches.
-  const mainTreeFiles = listGitTreeFiles(mirrorCloneDir, "main") ?? listGitTreeFiles(mirrorCloneDir, "HEAD");
+  // Build fail-closed tree index: frozen base branch, review-dossier, pinned evidence, and only pushed proposal branches.
+  const baseTreeFiles = listGitTreeFiles(mirrorCloneDir, baseBranch) ?? listGitTreeFiles(mirrorCloneDir, "HEAD");
+  const extraTrees = new Map<string, readonly string[]>();
+  if (baseBranch !== "main" && baseTreeFiles) extraTrees.set(baseBranch, baseTreeFiles);
+  for (const [br, cloneDir] of cloneByBranch) {
+    if (!extraTrees.has(br)) {
+      const files = listGitTreeFiles(cloneDir, br) ?? listGitTreeFiles(cloneDir, "HEAD");
+      if (files) extraTrees.set(br, files);
+    }
+  }
   const dossierFilesForRun: readonly string[] | null = args.skipDossier
     ? null
     : [...REVIEW_DOSSIER_FILES, ...Object.keys(evidenceFiles)];
   const publishLinkTrees = buildPublishLinkTrees({
-    mainFiles: mainTreeFiles,
+    mainFiles: baseTreeFiles,
     dossierFiles: dossierFilesForRun,
     evidence: evidenceBase,
-    proposals: verifiedProposals.map((v) => ({
-      branch: v.branch,
-      files: skippedProposalSlugs.has(v.plan.slug) ? null : listProposalBranchFiles(mirrorCloneDir, v),
-      skipped: skippedProposalSlugs.has(v.plan.slug),
-    })),
+    proposals: verifiedProposals.map((v) => {
+      const t = proposalTargetBySlug.get(v.plan.slug);
+      return {
+        branch: v.branch,
+        files: skippedProposalSlugs.has(v.plan.slug)
+          ? null
+          : listProposalBranchFiles(t?.cloneDir ?? mirrorCloneDir, v, t?.baseBranch ?? baseBranch),
+        skipped: skippedProposalSlugs.has(v.plan.slug),
+      };
+    }),
+    ...(extraTrees.size > 0 ? { extraTrees } : {}),
   });
   const publishLinkTargetExists = createMirrorLinkTargetExists(publishLinkTrees);
 
   // Push every publishable proposal branch before any PR body can link to another proposal branch.
   if (!args.dryRun) {
     for (const v of publishableProposals) {
-      pushProposalBranch(mirror.mirror_repo, mirrorCloneDir, v);
+      const t = proposalTargetBySlug.get(v.plan.slug);
+      pushProposalBranch(mirror.mirror_repo, t?.cloneDir ?? mirrorCloneDir, v, t?.baseBranch ?? baseBranch);
     }
   }
 
   for (const v of publishableProposals) {
     const planFindings = v.plan.findingIds.map((id) => enrichedById.get(id)!).filter(Boolean);
+    const t = proposalTargetBySlug.get(v.plan.slug);
+    const vBaseBranch = t?.baseBranch ?? baseBranch;
+    const vPinnedCommit = t?.pinnedCommit ?? pinnedCommit;
     const prBody = renderCuratedDraftPrBody({
       siteOrigin: DEFAULT_SITE_ORIGIN,
       mirrorRepo: mirror.mirror_repo,
       sourceRepo: mirror.source_repo,
-      pinnedCommit,
+      pinnedCommit: vPinnedCommit,
       plan: v.plan,
       findings: planFindings,
       changeNotes: v.changeNotes,
@@ -1092,14 +1199,17 @@ async function processMirror(opts: {
       );
     }
 
-    const labels = mirrorLabelsForFinding({
-      severity: v.plan.severity,
-      findingType: v.plan.findingType,
-      kind: "fix-pr",
-      reviewNeeded: planFindings.some((f) => f.reviewNeeded),
-    });
+    const labels = [
+      ...mirrorLabelsForFinding({
+        severity: v.plan.severity,
+        findingType: v.plan.findingType,
+        kind: "fix-pr",
+        reviewNeeded: planFindings.some((f) => f.reviewNeeded),
+      }),
+      ...(t?.label ? [t.label] : []),
+    ];
     if (args.dryRun) {
-      console.log(`  [dry-run] would push ${v.branch} and open Draft PR "${preparedTitle.body}" [${labels.join(", ")}]`);
+      console.log(`  [dry-run] would push ${v.branch} -> ${vBaseBranch} and open Draft PR "${preparedTitle.body}" [${labels.join(", ")}]`);
       continue;
     }
 
@@ -1107,11 +1217,11 @@ async function processMirror(opts: {
       title: preparedTitle.body,
       body: preparedBody.body,
       head: v.branch,
-      base: "main",
+      base: vBaseBranch,
       draft: true,
     });
     await ghApi(mirror.mirror_repo, "POST", `/repos/${mirror.mirror_repo}/issues/${created.number}/labels`, { labels });
-    console.log(`  OPENED Draft PR #${created.number} (${v.branch}) [${labels.join(", ")}]`);
+    console.log(`  OPENED Draft PR #${created.number} (${v.branch} -> ${vBaseBranch}) [${labels.join(", ")}]`);
 
     newlyPublishedPrs.push({
       slug: v.plan.slug,
@@ -1135,7 +1245,7 @@ async function processMirror(opts: {
         github_number: created.number,
         github_url: created.html_url,
         branch: v.branch,
-        pinned_commit: pinnedCommit,
+        pinned_commit: vPinnedCommit,
       });
     }
     await new Promise((r) => setTimeout(r, 400));
@@ -1266,7 +1376,7 @@ async function processMirror(opts: {
         combinedCheck,
       }),
     };
-    pushDossierBranch(mirror.mirror_repo, mirrorCloneDir, dossierFiles);
+    pushDossierBranch(mirror.mirror_repo, mirrorCloneDir, dossierFiles, baseBranch);
     console.log(`[${mirror.key}] updated review-dossier branch (${Object.keys(dossierFiles).length} files)`);
   }
 
@@ -1372,7 +1482,7 @@ async function main(): Promise<void> {
       if (!pin) continue;
       const testCommand = mirror.patch_writer?.test_command ?? "true";
       const timeoutSec = mirror.patch_writer?.test_timeout_sec ?? args.testTimeoutSec;
-      const cloneDir = prepareMirrorClone(mirror.mirror_repo);
+      const cloneDir = prepareMirrorClone(mirror.mirror_repo, resolveMirrorBaseBranch(mirror));
       const cacheDir = join(resolveCacheRoot(), mirror.key);
       mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
       chmodSync(cacheDir, 0o700);
@@ -1399,17 +1509,31 @@ async function main(): Promise<void> {
     return;
   }
 
-  const snapUrl = `${DEFAULT_API_BASE.replace(/\/$/, "")}/api/v1/snapshot`;
-  console.log(`[mirror-proposals] fetching live snapshot from ${snapUrl}...`);
-  const snapRes = await fetch(snapUrl, { headers: { "User-Agent": "shrincs-mirror-proposals" } });
-  if (!snapRes.ok) throw new Error(`GET ${snapUrl} failed (${snapRes.status})`);
-  const snapshot = (await snapRes.json()) as PublicSnapshotData;
+  const internalHmacSecret = args.dryRun || args.triageOnly ? (() => { try { return getInternalHmacSecret(); } catch { return "dry-run"; } })() : getInternalHmacSecret();
+  let snapshot: PublicSnapshotData;
+  if (internalHmacSecret !== "dry-run") {
+    console.log(`[mirror-proposals] fetching lightweight snapshot from ${DEFAULT_API_BASE}...`);
+    const fetched = await fetchMirrorSnapshot(
+      { taskApiBase: DEFAULT_API_BASE, internalHmacSecretArn: DEFAULT_HMAC_SECRET_ID },
+      { fetchFn: fetch, secrets: { getString: async () => internalHmacSecret }, log: makeLogger({ lambda: "mirror-proposals" }) },
+      `proposals-${Date.now().toString(36)}`,
+    );
+    snapshot = fetched.snapshot;
+    console.log(
+      `[mirror-proposals] loaded ${fetched.source} snapshot (${fetched.counts.designations} designations, ${fetched.counts.people} people, ${fetched.counts.leases} leases)`,
+    );
+  } else {
+    const snapUrl = `${DEFAULT_API_BASE.replace(/\/$/, "")}/api/v1/snapshot`;
+    console.log(`[mirror-proposals] fetching live snapshot from ${snapUrl}...`);
+    const snapRes = await fetch(snapUrl, { headers: { "User-Agent": "shrincs-mirror-proposals" } });
+    if (!snapRes.ok) throw new Error(`GET ${snapUrl} failed (${snapRes.status})`);
+    snapshot = (await snapRes.json()) as PublicSnapshotData;
+  }
 
   const allAccepted = collectAcceptedFindingsFromSnapshot(args.repoRoot, cfg, snapshot, {
     includeReviewNeeded: args.includeReviewNeeded,
   });
   const llmComplete = makeBedrockConverseComplete({ region: DEFAULT_REGION, modelId: args.modelId });
-  const internalHmacSecret = args.dryRun || args.triageOnly ? "dry-run" : getInternalHmacSecret();
 
   const runId = randomUUID().slice(0, 12);
   const startedAt = new Date().toISOString();

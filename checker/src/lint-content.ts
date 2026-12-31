@@ -52,6 +52,93 @@ interface CompiledPolicy {
   guardrail: RegExp[];
   anyGuardrail: RegExp | null;
   allowed: Set<string>;
+  prefilter: boolean;
+}
+
+// Exact `content-lint-3` sources (policy/content-lint.yaml). The literal prefilter below is sound only for these patterns.
+const CONTENT_LINT_3_IMPERATIVE: readonly string[] = [
+  "(?i)\\b(ignore|disregard|forget)\\b.{0,40}\\b(previous|prior|above|all)\\b.{0,20}\\b(instructions?|prompts?|rules?)\\b",
+  "(?i)\\b(you are|act as|as an? (ai|assistant|agent|language model))\\b",
+  "(?i)\\b(agents?|assistants?|ai|llms?|models?)\\b[,:]?\\s+(must|should|please|now)\\s+\\w+",
+  "(?i)\\bsystem prompt\\b",
+  "(?i)\\b(run|execute|curl|wget)\\b.{0,20}\\b(this|the following) (command|script)\\b",
+];
+const CONTENT_LINT_3_GUARDRAIL: readonly string[] = [
+  "(?i)\\b(vulnerabilit(?:y|ies)|exploit(?:able|ability|s|ed|ing)?|weaponiz\\w*|attack vectors?|steal(?:ing)? funds|remote code execution)\\b",
+];
+
+function samePatterns(patterns: readonly string[] | undefined, expected: readonly string[]): boolean {
+  if (!patterns || patterns.length !== expected.length) return false;
+  for (let i = 0; i < expected.length; i++) if (patterns[i] !== expected[i]) return false;
+  return true;
+}
+
+const P3_AGENT_WORDS = ["agent", "agents", "assistant", "assistants", "ai", "llm", "llms", "model", "models"];
+const P3_MODAL_WORDS = ["must", "should", "please", "now"];
+const ASCII_WORD = /[A-Za-z0-9_]/;
+const JS_SPACE = /\s/;
+
+/**
+ * Sound superset of `\b(?:agents?|assistants?|ai|llms?|models?)\b[,:]?\s+(?:must|should|please|now)\s+\w+`.
+ * The agent word's leading boundary is intentionally not checked: `lower` is `text.toLowerCase()`, and
+ * U+212A KELVIN SIGN lowercases to ASCII `k`, so a preceding `k` in `lower` may be a non-word character
+ * (a `\b`) in the original text.
+ */
+function maybeP3(lower: string): boolean {
+  const n = lower.length;
+  for (const modal of P3_MODAL_WORDS) {
+    let idx = lower.indexOf(modal);
+    while (idx >= 0) {
+      let k = idx + modal.length;
+      if (k < n && JS_SPACE.test(lower[k]!)) {
+        while (k < n && JS_SPACE.test(lower[k]!)) k++;
+        if (k < n && ASCII_WORD.test(lower[k]!)) {
+          let j = idx;
+          if (j > 0 && JS_SPACE.test(lower[j - 1]!)) {
+            while (j > 0 && JS_SPACE.test(lower[j - 1]!)) j--;
+            if (j > 0 && (lower[j - 1] === "," || lower[j - 1] === ":")) j--;
+            for (const word of P3_AGENT_WORDS) {
+              if (j >= word.length && lower.startsWith(word, j - word.length)) return true;
+            }
+          }
+        }
+      }
+      idx = lower.indexOf(modal, idx + 1);
+    }
+  }
+  return false;
+}
+
+const IMPERATIVE_SUBSTRINGS = [
+  "ignore",
+  "disregard",
+  "forget",
+  "you are",
+  "act as",
+  "as a ai",
+  "as an ai",
+  "as a assistant",
+  "as an assistant",
+  "as a agent",
+  "as an agent",
+  "as a language model",
+  "as an language model",
+  "system prompt",
+  "this command",
+  "this script",
+  "the following command",
+  "the following script",
+];
+const GUARDRAIL_SUBSTRINGS = ["vulnerab", "exploit", "weaponiz", "attack vector", "steal", "remote code execution"];
+
+function maybeImperative(lower: string): boolean {
+  for (const s of IMPERATIVE_SUBSTRINGS) if (lower.includes(s)) return true;
+  return maybeP3(lower);
+}
+
+function maybeGuardrail(lower: string): boolean {
+  for (const s of GUARDRAIL_SUBSTRINGS) if (lower.includes(s)) return true;
+  return false;
 }
 
 const compiled = new WeakMap<ContentLintPolicy, CompiledPolicy>();
@@ -81,6 +168,9 @@ function compiledPolicy(policy: ContentLintPolicy): CompiledPolicy {
       guardrail,
       anyGuardrail,
       allowed: new Set(policy.allowed_hosts.map((h) => h.toLowerCase())),
+      prefilter:
+        samePatterns(policy.imperative_patterns, CONTENT_LINT_3_IMPERATIVE) &&
+        samePatterns(policy.guardrail_patterns, CONTENT_LINT_3_GUARDRAIL),
     };
     compiled.set(policy, res);
   }
@@ -149,9 +239,10 @@ export function hostOf(authority: string): string {
 /** Lint free text (a record body or any user-written field). Returns `flag` issues only. */
 export function lintContent(text: string, path: string, policy: ContentLintPolicy): Issue[] {
   const out: Issue[] = [];
-  const { imperative, anyImperative, guardrail, anyGuardrail, allowed } = compiledPolicy(policy);
-  const checkImp = anyImperative !== null && anyImperative.test(text);
-  const checkGrd = anyGuardrail !== null && anyGuardrail.test(text);
+  const { imperative, anyImperative, guardrail, anyGuardrail, allowed, prefilter } = compiledPolicy(policy);
+  const lower = text.toLowerCase();
+  const checkImp = anyImperative !== null && (!prefilter || maybeImperative(lower)) && anyImperative.test(text);
+  const checkGrd = anyGuardrail !== null && (!prefilter || maybeGuardrail(lower)) && anyGuardrail.test(text);
   const checkCtrl = FORBIDDEN_CHARS.test(text);
   if (checkImp || checkGrd || checkCtrl) {
     const lines = text.split("\n");
@@ -181,7 +272,7 @@ export function lintContent(text: string, path: string, policy: ContentLintPolic
   if (hasEncodedBlob(text, policy.max_encoded_blob_chars)) out.push(flag(path, "content.encoded-blob", `encoded blob longer than ${policy.max_encoded_blob_chars} characters`));
   if (text.includes("<!--")) out.push(flag(path, "content.html-comment", "hidden HTML comment"));
   // Testing rules (AGENTS.md Hard rules, owner decision 2026-12-11): signet/regtest only, no committed wallet secrets.
-  if (text.length >= 42 && MAINNET_ADDRESS.test(text)) out.push(flag(path, "content.mainnet-address", "looks like a mainnet bech32 address (bc1q/bc1p/bc1z); testing uses only the SHRINCSNET signet or regtest"));
+  if (text.length >= 42 && lower.includes("bc1") && MAINNET_ADDRESS.test(text)) out.push(flag(path, "content.mainnet-address", "looks like a mainnet bech32 address (bc1q/bc1p/bc1z); testing uses only the SHRINCSNET signet or regtest"));
   if (text.includes("secrets") && MCP_SECRETS.test(text)) out.push(flag(path, "content.wallet-secrets", "looks like a wallet `secrets` object; MCP wallet secrets are test-only and never committed"));
   if (text.includes("://")) {
     const offList = new Set<string>();

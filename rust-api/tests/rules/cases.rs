@@ -3,6 +3,7 @@ use super::Found;
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use shrincs_api::checker::packed_json::Json;
 use shrincs_api::{checker::{auto_review::Designation, derive as d, loader, locus::{self, MissionInput, Strata}, model::{RecordFile, RepoContent}, policy::Policy, replenish::{MirrorUtility, rank_areas}, points::{self as pts, ObjectPointsFacts, OutcomePointsOptions, PaidSoFar, PointsHistory}}, js, util::Error};
 use std::{collections::HashSet, path::Path, rc::Rc};
 
@@ -12,7 +13,7 @@ const PARALLEL_RECORDS: usize = 1_000;
 fn set(v: &Value) -> Option<HashSet<String>> { v.as_array().map(|a| a.iter().map(|x| x.as_str().unwrap().to_owned()).collect()) }
 fn input(r: &RecordFile) -> MissionInput {
     let t = |k: &str| r.str(k).map(str::to_owned);
-    let l = |k: &str| r.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+    let l = |k: &str| r.get(k).and_then(Json::as_array).unwrap_or_default().iter().map(Json::to_value).collect();
     MissionInput { id: t("id"), targets: r.strings("targets"), pins: l("pins"), links: l("links"), finding_type: t("finding_type"), subject: t("subject").or(t("task")), title: t("title"), summary: t("summary"), claim: t("claim"), explicit_stratum: t("stratum") }
 }
 fn pair(k: &str) -> (i64, i64) { let (a, b) = k.split_once('|').unwrap(); (a.parse().unwrap(), b.parse().unwrap()) }
@@ -31,7 +32,8 @@ pub fn compare(base: &Value, c: &Value) -> Found {
     if f["uncapped"] == true {
         let pp = policy.0["points"].as_object_mut().unwrap();
         for k in ["graph_daily_cap", "null_result_daily_cap", "failed_refutation_daily_cap", "deliverable_daily_cap", "informational_finding_daily_cap", "pair_cap_per_30d"] { pp.insert(k.into(), json!(9_007_199_254_740_991i64)); }
-        pp.shift_remove("bug_report_cap_7d"); pp.insert("duplicate_free_count_30d".into(), json!(0));
+        for k in ["bug_report_cap_7d", "null_result_daily_curve", "null_result_prose_daily_cap", "null_result_verified_multiplier"] { pp.shift_remove(k); }
+        pp.insert("duplicate_free_count_30d".into(), json!(0));
         pp.insert("exclude_meta_graveyard_findings".into(), json!(false));
         pp.insert("exclude_misalignment_receipt_graveyard".into(), json!(false));
         if let Some(b) = pp.get_mut("breadth_bonus") { b["include_graph_nodes"] = json!(true); b["min_finding_severity"] = json!("informational"); }

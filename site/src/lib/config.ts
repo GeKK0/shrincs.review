@@ -38,7 +38,7 @@ interface ProjectJson {
   githubAppName?: string;
   /** Issue form file for eligibility exception requests (ADR 0019). */
   exceptionTemplate?: string;
-  /** Invite link of the project's chat group (Telegram), for people to talk. Not a record: findings and reviews live on GitHub. */
+  /** Invite link of the project's chat group (X), for people to talk. Not a record: findings and reviews live on GitHub. */
   chatUrl?: string;
 }
 

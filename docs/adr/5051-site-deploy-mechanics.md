@@ -67,3 +67,23 @@ prefix and invalidates CloudFront HTML paths. Everything below that line was lef
   separate, narrowly scoped publisher for `data/content/*`.
 - The Lambda needs `broker-deployer` (contents:read on the bot App) pre-launch, `s3:GetObject/PutObject/
   DeleteObject/ListBucket` on `site/*` only, and `cloudfront:CreateInvalidation` on the one distribution.
+
+## Amendment 2026-12-29: deletes are bounded per run
+
+The sync deleted every stale key in one pass and saved state only after it. A build that drops most of its files
+(ADR 0050 Phase 1b drops about 352,700 node pages) would need more than the Lambda's 900 s, and a run that stops
+saves nothing, so the next run would start again. Now:
+
+- One run deletes at most `MAX_DELETES_PER_RUN` (100,000) stale keys, one `DeleteObjects` call of 1,000 at a time,
+  and starts no call later than `DELETE_TIME_BUDGET_MS` (600 s) after the run began.
+- Keys past either limit, and keys S3 reports an error for, are carried: the new state lists them as files, with the
+  hash the old state had (or a hash of zeros when there was no state), and is written as usual. The next deploy finds
+  them in the state and not in the build and deletes the next slice. The state format does not change, so a deployer
+  without this change reads it and deletes the carried keys in one pass.
+- Uploads are complete before the first delete, so the site is right after every run. Keys under `node/` go last:
+  CloudFront sends `/node/*` only to the API, so their S3 copies cannot be read.
+- Only deleted keys are invalidated. A carried key is invalidated in the run that deletes it.
+- A run that finds the published build already deployed returns `up-to-date` and deletes nothing: carried keys wait
+  for the next published build.
+- The `site-deployer.deployed` log line has `deleted` and `carried_deletes`; keys S3 refused also give one
+  `site-deployer.delete-failed` warn line per call.

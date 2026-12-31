@@ -2,6 +2,7 @@
 //!
 //! Front matter stays JSON (`RecordFile::data`): records carry fields from older schema versions, and the API stores and
 //! hashes some of it as it is.
+use super::packed_json::{Body, Json, Packed};
 use crate::{context::Memo, util::{numbers, strings}};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -21,12 +22,12 @@ pub const SEVERITIES: [&str; 5] = ["informational", "low", "medium", "high", "cr
 pub struct RecordFile {
     /// Repo-relative.
     pub path: String,
-    pub data: Value,
-    pub body: String,
+    pub data: Packed,
+    pub body: Body,
 }
 
 impl RecordFile {
-    pub fn get(&self, key: &str) -> Option<&Value> {
+    pub fn get(&self, key: &str) -> Option<&Json> {
         self.data.get(key)
     }
     /// The field when it is a string.

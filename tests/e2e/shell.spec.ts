@@ -179,8 +179,8 @@ test("footer: all nine entries, Join included, then the licence line, the chat g
   await expect(footer.locator("a[href='/activity.xml']")).toHaveText("Atom feed");
   await expect(footer.locator("a[href='/protocol.txt']")).toHaveText("Rules: the protocol");
   // The chat group (owner request 2026-12-12): an outside link to the configured invite, for people to talk.
-  await expect(footer.locator("a[data-chat-link]")).toHaveText("Discuss on Telegram");
-  await expect(footer.locator("a[data-chat-link]")).toHaveAttribute("href", /^https:\/\/t\.me\//);
+  await expect(footer.locator("a[data-chat-link]")).toHaveText("Discuss on X");
+  await expect(footer.locator("a[data-chat-link]")).toHaveAttribute("href", /^https:\/\/x\.com\/i\/chat\/group_join\//);
   await expect(footer.locator("a")).toHaveCount(12);
 });
 

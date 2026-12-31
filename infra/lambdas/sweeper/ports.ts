@@ -2,7 +2,7 @@
 // checks:read (no broker is assigned yet, ADR 5036). Method names follow REST, plus three GraphQL operations for
 // Discussions (labels on Discussions exist only in GraphQL).
 import type { Policy } from "../../../checker/src/policy.ts";
-import type { RepoContent } from "../../../checker/src/model.ts";
+import type { FindingBundle, GovernanceRoster } from "../../../checker/src/model.ts";
 
 export interface SweepPull {
   number: number;
@@ -65,6 +65,8 @@ export interface SweeperState {
   /** PR number → ISO time the merge conflict was first seen (kept across days). */
   conflict_since: Record<string, string>;
   main_sha?: string;
+  /** `loadMain` attempts today that have not loaded main yet (a Lambda OOM kill ends one without any handler). */
+  load_main_attempts?: number;
   /** ISO timestamp when the latest PR pass completed (recorded when `resweepIntervalMinutes` is configured). */
   completed_at?: string;
 }
@@ -86,8 +88,8 @@ export interface SweeperConfig {
 export interface SweeperDeps {
   config: SweeperConfig;
   github: SweeperGithubPort;
-  /** Records at `main` (tarball via contents API, unpacked to /tmp by the adapter) and the policy files there. */
-  loadMain(): Promise<{ sha: string; repo: RepoContent; policy: Policy }>;
+  /** Findings, governance roster and policy at `main` (tarball via contents API, unpacked to /tmp by the adapter). */
+  loadMain(): Promise<{ sha: string; findings: FindingBundle[]; governance: GovernanceRoster; policy: Policy }>;
   /** S3 GetObject/PutObject of the JSON state (undefined when absent). */
   state: { getObject(): Promise<string | undefined>; putObject(body: string): Promise<void> };
   /** POST /internal/events (HMAC); best effort. */

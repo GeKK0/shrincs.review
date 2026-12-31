@@ -6,6 +6,9 @@ Date: 2026-12-13
 Amends: ADR 0040 (refill the question pool), whose pool count now includes the backlog; ADR 0037 (launch-phase
 limits), whose dispatch order is unchanged but now ranks the active tasks only. Follows pull request 6894 (bulk
 queries for issuing work) and pull request 7122 (the strict issue rule).
+Amended by: dispatch-13 (2026-12-15) — when `policy/dispatch.yaml` sets `allow_backlog_claim: true`, claiming or
+confirming a backlog task by ID atomically promotes that row (`window.promote`, reason `claim-by-id`) instead of
+refusing with `task-not-open: backlog`.
 Note: Two accepted decisions share number 0041; this file covers the active task window. For questions from anyone
 and the review queue, see [`0041-questions-from-anyone-and-the-review-queue.md`](0041-questions-from-anyone-and-the-review-queue.md).
 
@@ -22,8 +25,10 @@ Nobody can work on eleven thousand questions at once: at any moment a few hundre
 
 ## Decision
 - **Two states for an open question.** An open task of a windowed kind is either **active** (issued exactly as
-  before) or in the **backlog** (open, never offered by next-task, a claim by name refused with
-  `task-not-open: backlog; it is offered when the active set has room`). The flag is the column `tasks.backlog`
+  before) or in the **backlog** (open, never offered by next-task; when `allow_backlog_claim` is `false`, a claim by
+  ID is refused with `task-not-open: backlog; it is offered when the active set has room`, whereas under
+  `allow_backlog_claim: true` (`dispatch-13`) claiming or confirming by ID atomically promotes the task with reason
+  `claim-by-id`). The flag is the column `tasks.backlog`
   (migration v15; every row starts at 0, which is "active").
 - **The dispatcher reads active rows only.** With the window on, the dispatcher's task query names the partial
   index `tasks_active_available` (`WHERE base_state = 'open' AND backlog = 0`). A backlog row is not in that index,
@@ -140,8 +145,10 @@ production.
 The rule "one answer, one holder per question" (`withheld`, `single_answer_kinds`) was proposed in pull request 4065
 and reached `main` inside pull request 7122 while this change was being written. This change is rebased on it and the
 two compose as follows. The window's migration is v15 (v13 is the `prs_lease` index of the strict rule, v14 is `question_reviews`, and v15 adds `tasks.backlog`) and its policy
-version is `dispatch-7`. In `issueLease` and in a claim the backlog is checked first, so a backlog task is refused as
-`task-not-open: backlog` before the strict rule is asked. The strict rule's sets are still built once per call over
+version is `dispatch-7`. In `issueLease` and in a claim the backlog is checked first: when `allow_backlog_claim` is
+`false`, a backlog task is refused as `task-not-open: backlog` before the strict rule is asked (when
+`allow_backlog_claim: true` under `dispatch-13`, claiming or confirming by ID atomically promotes the task with reason
+`claim-by-id` and then proceeds through the strict rule). The strict rule's sets are still built once per call over
 all leases and submissions; the candidate loop they are applied to now runs over the active tasks only. "On offer"
 (no active or fulfilled lease) covers the strict rule's three reasons except one: an open pull request that the gate
 recorded under a lease but that is not linked as a submission yet. Such a task counts as on offer for a short time;

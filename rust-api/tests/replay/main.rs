@@ -760,7 +760,7 @@ fn table_difference(table: &str, ours: &str, theirs: &str, full: bool) -> String
             text_difference(&format!("{what}, column {} ", column_name(table, i)), &text(&x[i]), &text(&y[i]), full)
         }
         (x, y) => {
-            let text = |r: Option<&Vec<Value>>| r.map_or("(no row)".into(), |r| short(&js::stringify(&r.clone().into()), full));
+            let text = |r: Option<&Vec<Value>>| r.map_or("(no row)".into(), |r| short(&js::stringify::<Value>(&r.clone().into()), full));
             format!("{what}\n      rust:  {}\n      trace: {}", text(x), text(y))
         }
     }
@@ -1044,8 +1044,8 @@ fn row_differences(table: &str, old: &str, new: &str, out: &mut Vec<String>) {
                     json_differences(v, w, format!("{table} row {i}, {name} "), out);
                 }
             },
-            (Some(x), None) => out.push(format!("{table} row {i}: gone: {}", short(&js::stringify(&x.clone().into()), false))),
-            (None, Some(y)) => out.push(format!("{table} row {i}: new: {}", short(&js::stringify(&y.clone().into()), false))),
+            (Some(x), None) => out.push(format!("{table} row {i}: gone: {}", short(&js::stringify::<Value>(&x.clone().into()), false))),
+            (None, Some(y)) => out.push(format!("{table} row {i}: new: {}", short(&js::stringify::<Value>(&y.clone().into()), false))),
             (None, None) => {}
         }
     }
@@ -1197,7 +1197,7 @@ fn run_trace(lines: &[&str], o: &Options) -> (Vec<Done>, Vec<String>) {
                     println!("  headers {:?}\n  body    {body}\n  expects {} {}", q.headers, r.status, show(&r.body.bytes()));
                 }
                 if let Some(v) = &step.out {
-                    println!("  expects {}", js::stringify(&v.clone().into()));
+                    println!("  expects {}", js::stringify::<Value>(&v.clone().into()));
                 }
                 println!("  calls   {}\n  changes {:?}\n", calls.join("\n          "), step.post.keys().collect::<BTreeSet<_>>());
             }

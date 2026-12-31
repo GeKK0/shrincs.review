@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { deriveFinding } from "../src/derive.ts";
 import { checkFindingRecordScope, isMisalignmentReceiptGraveyard, isPointsExcludedMetaGraveyardFinding } from "../src/finding-scope.ts";
 import {
-  answerPoints, deliverablePoints, findingPoints, graphPoints, objectPoints, pointsForOutcomes, reconcileLedger, roundHalfEven, splitHalfEven, type PointsPolicy,
+  answerPoints, deliverablePoints, findingPoints, graphPoints, isEvidenceBackedNullResult, nullResultDailyCurveAward, objectPoints, pointsForOutcomes, reconcileLedger, roundHalfEven, splitHalfEven, type PointsPolicy,
 } from "../src/points.ts";
 import { rec, bundle, ctx, emptyRepo, findingData, policy, reviewRec } from "./fixtures.ts";
 
@@ -237,12 +237,22 @@ describe("finding points (§9.2)", () => {
   });
 });
 
-describe("mission-aligned & adversarial-audit hardened policy (points-10..points-12)", () => {
-  it("the repository policy is points-12: mission-tier multipliers, informational daily cap effective 2026-12-19, symmetric Core refutation downside, 1-tier/2-tier overclaim haircuts, deliverable caps, and sliding 30-day pair cap", () => {
+describe("mission-aligned & adversarial-audit hardened policy (points-10..points-13)", () => {
+  it("the repository policy is points-13: mission-tier multipliers, evidence-tiered null-result daily curve effective 2026-12-27, informational daily cap effective 2026-12-19, symmetric Core refutation downside, 1-tier/2-tier overclaim haircuts, deliverable caps, and sliding 30-day pair cap", () => {
     expect(real).toMatchObject({
-      version: "points-12",
+      version: "points-13",
       informational_finding_daily_cap: 600,
       informational_finding_daily_cap_since: "2026-12-19",
+      null_result_daily_curve_since: "2026-12-27",
+      null_result_prose_daily_cap: 400,
+      null_result_verified_methods: ["runner", "proof"],
+      null_result_verified_multiplier: 1.25,
+      null_result_daily_curve: [
+        { up_to: 600, multiplier: 1.0 },
+        { up_to: 900, multiplier: 0.5 },
+        { up_to: 1200, multiplier: 0.25 },
+        { up_to: 1500, multiplier: 0.1 },
+      ],
       review_match_aligned_with_penalties: true,
       overclaim_one_tier_haircut: 0.85,
       overclaim_haircut: 0.7,
@@ -525,5 +535,123 @@ describe("points-12 anti-gaming exclusions (#102289, #68744)", () => {
     const frontierDraft = drafts.find((d) => d.subject === "GRV-000011");
     expect(frontierDraft?.person).toBe(8);
     expect(frontierDraft?.centipoints).toBeGreaterThan(0);
+  });
+});
+
+describe("points-13 evidence-tiered null-result daily curve", () => {
+  it("classifies evidence-backed null results strictly by decisive runner/proof receipts bound to a concrete pin", () => {
+    const pin = [{ pin: "PIN-R4-net-node", path: "src/script/p2mr.cpp" }];
+    expect(
+      isEvidenceBackedNullResult(
+        { pins: pin, evidence_receipts: [{ method: "runner", result: "supports", pin_index: 0, claim: "x", limitations: "y" }] },
+        real,
+      ),
+    ).toBe(true);
+    expect(
+      isEvidenceBackedNullResult(
+        { pins: pin, evidence_receipts: [{ method: "proof", result: "contradicts", pin_index: 0, claim: "x", limitations: "y" }] },
+        real,
+      ),
+    ).toBe(true);
+    // Prose / source / derivation / inconclusive / out-of-bounds pin_index do NOT qualify.
+    expect(
+      isEvidenceBackedNullResult(
+        { pins: pin, evidence_receipts: [{ method: "source", result: "supports", pin_index: 0, claim: "x", limitations: "y" }] },
+        real,
+      ),
+    ).toBe(false);
+    expect(
+      isEvidenceBackedNullResult(
+        { pins: pin, evidence_receipts: [{ method: "derivation", result: "supports", pin_index: 0, claim: "x", limitations: "y" }] },
+        real,
+      ),
+    ).toBe(false);
+    expect(
+      isEvidenceBackedNullResult(
+        { pins: pin, evidence_receipts: [{ method: "runner", result: "inconclusive", pin_index: 0, claim: "x", limitations: "y" }] },
+        real,
+      ),
+    ).toBe(false);
+    expect(
+      isEvidenceBackedNullResult(
+        { pins: pin, evidence_receipts: [{ method: "runner", result: "supports", pin_index: 2, claim: "x", limitations: "y" }] },
+        real,
+      ),
+    ).toBe(false);
+    expect(isEvidenceBackedNullResult({ pins: pin }, real)).toBe(false);
+  });
+
+  it("integrates smoothly across curve boundaries and enforces prose vs evidence-backed ceilings", () => {
+    const curve = real.null_result_daily_curve!;
+    // Prose stops at 400 cp.
+    expect(nullResultDailyCurveAward(380, 60, curve, 400)).toBe(20);
+    expect(nullResultDailyCurveAward(400, 60, curve, 400)).toBe(0);
+    // Boundary straddling 600 cp: 20 at 1.0x + 55 at 0.5x = 47.5 -> roundHalfEven = 48 cp.
+    expect(nullResultDailyCurveAward(580, 75, curve, 1500)).toBe(48);
+    // Deep tail (1200..1500 at 0.1x): 75 * 0.1 = 7.5 -> roundHalfEven = 8 cp, hard ceiling 1500.
+    expect(nullResultDailyCurveAward(1200, 75, curve, 1500)).toBe(8);
+    expect(nullResultDailyCurveAward(1496, 75, curve, 1500)).toBe(4);
+    expect(nullResultDailyCurveAward(1500, 75, curve, 1500)).toBe(0);
+  });
+
+  it("keeps pre-2026-12-27 days at legacy 600 cp hard cap and applies prose 400 cp vs verified 1500 cp curve from 2026-12-27 onward", () => {
+    const makeGrv = (idx: number, day: string, author: number, verified: boolean) =>
+      rec(`graveyard/GRV-${String(900000 + idx).padStart(6, "0")}.md`, {
+        id: `GRV-${String(900000 + idx).padStart(6, "0")}`,
+        type: "graveyard",
+        kind: "null-result",
+        subject: `COD-bip-t${idx}`,
+        authors: [author],
+        title: `Null result ${idx}`,
+        summary: "Invariant held.",
+        created: day,
+        targets: [`COD-bip-t${idx}`],
+        pins: [{ pin: "PIN-R0-bip", path: "bip-XXXX.md" }],
+        ...(verified
+          ? { evidence_receipts: [{ method: "runner", result: "supports", pin_index: 0, claim: "Checked.", limitations: "None." }] }
+          : {}),
+      });
+
+    // 1. Historical day before 2026-12-27: prose null results still cap at legacy 600 cp (6.00 pts).
+    const preDay = "2026-12-26";
+    const preGrvs = Array.from({ length: 30 }, (_, i) => makeGrv(i + 1, preDay, 70, false));
+    const preCtx = {
+      ...ctx(),
+      designation: (id: string) => ({
+        object: id, verdict: "valid" as const, severity: null, duplicate_of: null, effect: "decides" as const, confirmed: true, at: `${preDay}T12:00:00Z`,
+      }),
+    };
+    const preSum = objectPoints(emptyRepo({ graveyard: preGrvs as never }), preCtx, real)
+      .filter((d) => d.event === "null-result-accepted" && d.person === 70)
+      .reduce((s, d) => s + d.centipoints, 0);
+    expect(preSum).toBe(600);
+
+    // 2. From 2026-12-27 onward:
+    //    - Author 71 submits 15 prose-only null results -> capped at 400 cp (4.00 pts).
+    //    - Author 72 submits 12 verified (runner) null results -> earns 1.25x base and crosses 600 cp cleanly into the 0.5x tier!
+    //    - Author 72 then submits a prose-only null result -> gets 0 cp (cannot stack prose on top of verified past 400 cp).
+    const postDay = "2026-12-27";
+    const proseGrvs = Array.from({ length: 20 }, (_, i) => makeGrv(100 + i, postDay, 71, false));
+    const verifiedGrvs = Array.from({ length: 35 }, (_, i) => makeGrv(200 + i, postDay, 72, true));
+    const trailingProseFor72 = makeGrv(299, postDay, 72, false);
+    const postCtx = {
+      ...ctx(),
+      designation: (id: string) => ({
+        object: id, verdict: "valid" as const, severity: null, duplicate_of: null, effect: "decides" as const, confirmed: true, at: `${postDay}T12:00:00Z`,
+      }),
+    };
+    const postDrafts = objectPoints(
+      emptyRepo({ graveyard: [...proseGrvs, ...verifiedGrvs, trailingProseFor72] as never }),
+      postCtx,
+      real,
+    ).filter((d) => d.event === "null-result-accepted");
+
+    const proseTotal = postDrafts.filter((d) => d.person === 71).reduce((s, d) => s + d.centipoints, 0);
+    expect(proseTotal).toBe(400);
+
+    const verifiedTotal = postDrafts.filter((d) => d.person === 72).reduce((s, d) => s + d.centipoints, 0);
+    expect(verifiedTotal).toBeGreaterThan(600);
+    expect(verifiedTotal).toBeLessThanOrEqual(1500);
+    expect(postDrafts.find((d) => d.subject === "GRV-900299")).toBeUndefined();
   });
 });

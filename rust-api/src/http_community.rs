@@ -1,17 +1,21 @@
 //! Public community reads (ADRs 0016, 0025, 0039). An unknown subject still
 //! has an empty public view.
 use crate::{
-    app::{Lane, Route, cached, plain, public_read}, context::Ctx, http_boundary::{Reply, TaskRequest}, js,
+    app::{CACHE_MS, Lane, Route, cached, plain, public_read}, context::Ctx, http_boundary::{Reply, TaskRequest}, js,
     implementers::{EntryFilter, all_entries, context_index as context_ids, paginate_watch_items, parse_scope, parse_watch_filter, read_index, snapshot_section, subject_view, watch_items, watch_json_items, watch_rss},
-    questions::{how_to_ask, question_view_by_id, question_views_page, queue_view}, snapshot::{follow_up_items, follow_up_items_page}, util::{Object, Res},
+    questions::{how_to_ask, question_view_by_id, question_views_page_with_total, queue_view}, snapshot::follow_up_items_page, util::{Object, Res},
 };
+use parking_lot::Mutex;
+use regex::Regex;
 use serde_json::{Value, json};
+use std::{collections::HashMap, sync::{Arc, LazyLock}};
 
 pub const ROUTES: &[Route] = &[
     cached("/api/v1/follow-ups", Lane::Read, follow_ups),
     cached("/api/v1/implementer", Lane::Read, implementer),
     cached("/api/v1/implementer/subjects/:id", Lane::Read, subject),
-    cached("/api/v1/questions", Lane::Read, questions),
+    // Calls `app::public_read` and caches by `(id, target, offset, limit, sort)` so `cursor` and `sort` never collide.
+    plain("GET", "/api/v1/questions", Lane::Read, questions),
     cached("/api/v1/questions/:id", Lane::Read, question),
     cached("/api/v1/implementer/focus", Lane::Read, focus),
     cached("/api/v1/implementer/context-index", Lane::Read, context_index),
@@ -83,16 +87,43 @@ fn target_filter(c: &TaskRequest) -> Result<Option<&str>, String> {
     if known { Ok(Some(target)) } else { Err("target: a record or graph node ID".into()) }
 }
 
+/// Optional `cursor` (`c<offset>`) for GET /api/v1/questions pagination, matching GET /api/v1/tasks.
+fn question_cursor_offset(c: &TaskRequest) -> Result<Option<usize>, String> {
+    static CURSOR: LazyLock<Regex> = LazyLock::new(|| Regex::new("^c([0-9]{1,9})$").unwrap());
+    let Some(cursor) = c.query("cursor").filter(|v| !v.is_empty()) else { return Ok(None) };
+    let Some(m) = CURSOR.captures(cursor) else { return Err("cursor: c<offset> from next_cursor".into()) };
+    m[1].parse::<usize>().map(Some).map_err(|_| "cursor: c<offset> from next_cursor".into())
+}
+
+/// Optional `sort` (`oldest` | `newest`) for GET /api/v1/questions; defaults to oldest-first.
+fn question_sort(c: &TaskRequest) -> Result<bool, String> {
+    match c.query("sort").filter(|s| !s.is_empty()) {
+        None | Some("oldest") => Ok(false),
+        Some("newest") => Ok(true),
+        Some(_) => Err("sort: oldest | newest".into()),
+    }
+}
+
 fn refused(reason: &str) -> Res<Reply> {
     Ok(Reply::json(400, &json!({ "error": "invalid-input", "reason": reason })))
 }
 
 fn follow_ups(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
-    let follow_ups = match follow_up_page(c).and_then(|page| Ok((page, target_filter(c)?))) {
-        Ok((None, target)) => follow_up_items(ctx, None, target),
-        Ok((Some((offset, limit)), target)) => follow_up_items_page(ctx, offset, limit, target),
+    let (page, target) = match follow_up_page(c).and_then(|page| Ok((page, target_filter(c)?))) {
+        Ok(v) => v,
         Err(reason) => return refused(&reason),
     };
+    let (offset, limit) = page.unwrap_or((0, FOLLOW_UPS_PAGE_DEFAULT));
+    let total = ctx.repo.as_deref().map_or(0, |repo| {
+        let all = crate::snapshot::follow_ups(repo);
+        match target {
+            Some(t) => all.0.iter().filter(|l| l.source == t || l.targets.iter().any(|x| x == t)).count(),
+            None => all.0.len(),
+        }
+    });
+    let follow_ups = follow_up_items_page(ctx, offset, limit, target);
+    let next = offset.saturating_add(follow_ups.len());
+    let next_offset = (next < total).then_some(next);
     let proposals = all_entries(ctx, EntryFilter::Kind("focus"))?.into_iter().map(|e| {
         let task = e.round_task.clone();
         let mut out = json!(e);
@@ -101,7 +132,10 @@ fn follow_ups(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
         out["priority"] = true.into();
         out
     }).collect::<Vec<_>>();
-    Ok(Reply::json(200, &generated(ctx, json!({ "follow_ups": follow_ups, "priority_proposals": proposals })).into()))
+    Ok(Reply::json(200, &generated(ctx, json!({
+        "total": total, "offset": offset, "limit": limit, "next_offset": next_offset,
+        "follow_ups": follow_ups, "priority_proposals": proposals,
+    })).into()))
 }
 fn implementer(ctx: &Ctx, _: &TaskRequest) -> Res<Reply> {
     let mut out = generated(ctx, snapshot_section(ctx)?);
@@ -111,12 +145,88 @@ fn implementer(ctx: &Ctx, _: &TaskRequest) -> Res<Reply> {
 fn subject(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     Ok(Reply::json(200, &subject_view(ctx, c.param("id"), None)?))
 }
+const QUESTIONS_CACHE_MAX: usize = 256;
+
+#[derive(Default)]
+struct QuestionsCache(Mutex<HashMap<String, (i64, Arc<[u8]>)>>);
+
+fn questions_cache_key(
+    id: Option<&str>,
+    target: Option<&str>,
+    offset: usize,
+    limit: Option<usize>,
+    newest_first: bool,
+) -> String {
+    format!(
+        "{}|{}|{}|{}|{}",
+        id.unwrap_or(""),
+        target.unwrap_or(""),
+        offset,
+        limit.map_or_else(|| "all".into(), |n| n.to_string()),
+        if newest_first { "newest" } else { "oldest" },
+    )
+}
+
 fn questions(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
+    public_read(ctx, c)?;
     let page = match question_page(c) { Ok(page) => page, Err(reason) => return refused(&reason) };
+    let cursor = match question_cursor_offset(c) { Ok(cursor) => cursor, Err(reason) => return refused(&reason) };
+    if cursor.is_some() && c.query("offset").is_some_and(|v| !v.is_empty()) {
+        return refused("offset and cursor cannot both be set");
+    }
+    let newest_first = match question_sort(c) { Ok(newest) => newest, Err(reason) => return refused(&reason) };
     let target = match target_filter(c) { Ok(target) => target, Err(reason) => return refused(&reason) };
     let id = match question_id_filter(c) { Ok(id) => id, Err(reason) => return refused(&reason) };
-    let (offset, limit) = page.map_or((0, None), |(offset, limit)| (offset, Some(limit)));
-    Ok(Reply::json(200, &generated(ctx, json!({ "questions": question_views_page(ctx, None, target, id, offset, limit)?, "ask": how_to_ask(ctx)? })).into()))
+    let (offset, limit) = match (page, cursor) {
+        (Some((_, limit)), Some(offset)) => (offset, Some(limit)),
+        (Some((offset, limit)), None) => (offset, Some(limit)),
+        (None, Some(offset)) => (offset, Some(QUESTIONS_PAGE_DEFAULT)),
+        (None, None) => (0, None),
+    };
+    let key = questions_cache_key(id, target, offset, limit, newest_first);
+    let now = ctx.now();
+    let cache = ctx.app.state.get(QuestionsCache::default);
+    if let Some((at, body)) = cache.0.lock().get(&key).cloned() {
+        let remaining = CACHE_MS - (now - at);
+        if remaining > 0 {
+            return Ok(Reply {
+                status: 200,
+                headers: vec![
+                    ("content-type".into(), "application/json".into()),
+                    ("cache-control".into(), format!("public, max-age={}", remaining.div_euclid(1000))),
+                ],
+                body,
+                encoded: true,
+            });
+        }
+    }
+    let (total, items) = question_views_page_with_total(ctx, None, target, id, offset, limit, newest_first)?;
+    let next = offset.saturating_add(items.len());
+    let has_more = next < total;
+    let mut body = json!({
+        "total": total,
+        "offset": offset,
+        "next_offset": has_more.then_some(next),
+        "next_cursor": has_more.then(|| format!("c{next}")),
+        "questions": items,
+        "ask": how_to_ask(ctx)?,
+    });
+    if let Some(limit) = limit {
+        body["limit"] = limit.into();
+    }
+    let reply = Reply::json(200, &generated(ctx, body).into())
+        .header("cache-control", format!("public, max-age={}", CACHE_MS / 1000));
+    {
+        let mut guard = cache.0.lock();
+        if guard.len() >= QUESTIONS_CACHE_MAX {
+            guard.retain(|_, (at, _)| now - *at < CACHE_MS);
+            if guard.len() >= QUESTIONS_CACHE_MAX {
+                guard.clear();
+            }
+        }
+        guard.insert(key, (now, reply.body.clone()));
+    }
+    Ok(reply)
 }
 fn question(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     Ok(question_view_by_id(ctx, c.param("id"), None)?.map_or_else(|| Reply::json(404, &json!({ "error": "invalid-input", "reason": "not-found: question" })), |q| Reply::json(200, &q)))

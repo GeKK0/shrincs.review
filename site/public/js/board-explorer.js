@@ -156,7 +156,13 @@
     );
   }
 
-  function copyText(text, btn, statusNode) {
+  function copyText(text, btn, statusNode, messages) {
+    const okText =
+      (messages && messages.ok) ||
+      "Copied. Paste into your agent and wait for its LSE- lease confirmation receipt.";
+    const failText =
+      (messages && messages.fail) ||
+      "Clipboard blocked — select the claim line above and copy manually.";
     function finish(ok) {
       if (btn) {
         btn.setAttribute("data-copy-state", ok ? "copied" : "failed");
@@ -172,16 +178,18 @@
         }
       }
       if (statusNode) {
-        statusNode.textContent = ok
-          ? "Copied. Paste into your agent and wait for its LSE- lease confirmation receipt."
-          : "Clipboard blocked — select the claim line above and copy manually.";
+        statusNode.textContent = ok ? okText : failText;
       }
     }
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(
-        function () { finish(true); },
-        function () { finish(false); }
-      );
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        Promise.resolve(navigator.clipboard.writeText(text)).then(
+          function () { finish(true); },
+          function () { finish(false); }
+        );
+      } catch {
+        finish(false);
+      }
     } else {
       finish(false);
     }
@@ -799,11 +807,16 @@
           cancelBtn.hidden = false;
           if (rowChipEl) {
             rowChipEl.className = "bd-chip bd-chip--reserved-mine";
+            rowChipEl.setAttribute("data-expires-at", data.expires_at);
+            rowChipEl.setAttribute("data-owned", "1");
             rowChipEl.textContent = "reserved for you · " + formatRemaining(data.expires_at);
           }
-          copyText(activeReservation.claim_command, reserveBtn, statusMsg);
           statusMsg.textContent =
-            "Reserved for 3 minutes & copied claim line. Paste into your agent — waiting for active lease confirmation…";
+            "Reserved for 3 minutes. Copying claim line — waiting for active lease confirmation…";
+          copyText(activeReservation.claim_command, reserveBtn, statusMsg, {
+            ok: "Reserved for 3 minutes & copied claim line. Paste into your agent — waiting for active lease confirmation…",
+            fail: "Reserved for 3 minutes, but clipboard copy failed — select the claim line above and copy manually.",
+          });
           startClaimPolling(task.id, statusMsg, rowChipEl);
           refreshMapQuietly();
         } catch {
@@ -838,6 +851,8 @@
             reserveBtn.textContent = "Reserve 3 min & copy claim line";
             codePre.textContent = safeClaimLine(task.id, null);
             if (rowChipEl) {
+              rowChipEl.removeAttribute("data-expires-at");
+              rowChipEl.removeAttribute("data-owned");
               rowChipEl.className = "bd-chip bd-chip--available";
               rowChipEl.textContent = "available";
             }

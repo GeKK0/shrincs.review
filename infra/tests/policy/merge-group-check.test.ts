@@ -46,7 +46,22 @@ describe("hygiene verification of merge group CI (ADR 0036)", () => {
   it("confines the enabled hygiene checkpoint grant to queue-ci objects", () => {
     const policy = resources(broker, "aws_iam_role_policy").find(r => r.name === "hygiene")!.body;
     expect(policy).toMatch(/var\.verify_merge_group_ci \? \[\s*\{ Sid = "QueueCiAttempts".*Action = \["s3:GetObject", "s3:PutObject"\], Resource = "\$\{aws_s3_bucket\.audit\.arn\}\/queue-ci\/\*"/);
-    expect(policy.match(/"s3:[^"]+"/g)).toEqual(['"s3:GetObject"', '"s3:PutObject"']);
+    // Every other S3 grant is on the shared base-archive bucket (infra/lambdas/hygiene/shared-archives.ts), not the audit bucket.
+    const s3Statements = policy.split("\n").filter((l) => /"s3:/.test(l));
+    const onAudit = s3Statements.filter((l) => l.includes("aws_s3_bucket.audit"));
+    expect(onAudit.flatMap((l) => l.match(/"s3:[^"]+"/g) ?? [])).toEqual(['"s3:GetObject"', '"s3:PutObject"']);
+    for (const l of s3Statements.filter((l) => !l.includes("aws_s3_bucket.audit"))) {
+      expect(l).toMatch(/Resource = (?:"\$\{aws_s3_bucket\.base_archives\.arn\}\/archives\/\*"|aws_s3_bucket\.base_archives\.arn) \}/);
+    }
+    expect(s3Statements).toHaveLength(3);
+  });
+
+  it("never lets a shared base archive be replaced: every PutObject must carry If-None-Match", () => {
+    const policy = resources(broker, "aws_s3_bucket_policy").find((r) => r.name === "base_archives")!.body;
+    expect(policy).toMatch(/Sid\s*=\s*"NoOverwrite"\s+Effect\s*=\s*"Deny"\s+Principal\s*=\s*"\*"\s+Action\s*=\s*"s3:PutObject"\s+Resource\s*=\s*"\$\{aws_s3_bucket\.base_archives\.arn\}\/\*"\s+Condition\s*=\s*\{ Null = \{ "s3:if-none-match" = "true" \} \}/);
+    const hygiene = resources(broker, "aws_iam_role_policy").find((r) => r.name === "hygiene")!.body;
+    expect(hygiene).not.toMatch(/s3:DeleteObject|s3:AbortMultipartUpload/);
+    expect(code("lambdas/hygiene/shared-archives.ts")).toMatch(/putIfAbsentEffect\(bucket, key, body/);
   });
 });
 

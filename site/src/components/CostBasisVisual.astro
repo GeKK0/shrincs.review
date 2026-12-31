@@ -104,6 +104,13 @@ const decaySteps = decay.map((d, idx) => {
 });
 
 const nullCap = pts.null_result_daily_cap ?? 600;
+const nullProseCap = typeof pts.null_result_prose_daily_cap === "number" ? pts.null_result_prose_daily_cap : null;
+const nullCurveMax = Array.isArray(pts.null_result_daily_curve) && pts.null_result_daily_curve.length > 0
+  ? Math.max(...pts.null_result_daily_curve.map((t) => t.up_to))
+  : null;
+const nullCapLabel = nullProseCap !== null && nullCurveMax !== null
+  ? `prose ${formatPoints(nullProseCap)} / verified curve ${formatPoints(nullCurveMax)}/day`
+  : `cap ${formatPoints(nullCap)}/day`;
 const trivialCredit = typeof pts.review_matched_trivial === "number" ? pts.review_matched_trivial : 50;
 const trivialPts = formatPoints(trivialCredit);
 const delivCapPts = formatPoints(pts.deliverable_daily_cap ?? 2400);
@@ -192,7 +199,7 @@ const breadthMax = formatPoints(pts.breadth_bonus?.deep_four_strata ?? 1500);
       <h3>3. Fact-checking, decay &amp; breadth</h3>
       <p class="cb-desc">Fact-checkers earn boosted bounties when disproving bad claims while wrong approvals lose points. Repeated null results and same-target Low/Info micro-findings decay.</p>
       <svg class="cb-svg" viewBox="0 0 380 154" role="img" aria-label="Null-result saturation step decay and fact-checking versus breadth incentives">
-        <text x="2" y="13" class="cb-svg-txt cb-svg-muted">Null-result target decay (cap {formatPoints(nullCap)}/day)</text>
+        <text x="2" y="13" class="cb-svg-txt cb-svg-muted">Null-result target decay ({nullCapLabel})</text>
         {decaySteps.map((d) => (
           <g>
             <rect x={d.x} y={56 - d.barH} width="40" height={d.barH} class="cb-bar-spent" />

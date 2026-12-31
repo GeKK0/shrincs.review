@@ -279,7 +279,8 @@ describe("tar extractor", () => {
   it("enforces size limits (tar-bomb)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tar-"));
     const big = tgz(entry("top/big.bin", Buffer.alloc(300_000)));
-    await expect(extractTarGz([big], dir, { maxCompressedBytes: 1e9, maxTotalBytes: 100_000, maxEntries: 10, maxFileBytes: 1e9 }, new Set(["other"]))).rejects.toBeInstanceOf(TarLimitError);
+    // Filtered out, it is charged only to the stream limit (4x maxTotalBytes by default).
+    await expect(extractTarGz([big], dir, { maxCompressedBytes: 1e9, maxTotalBytes: 70_000, maxEntries: 10, maxFileBytes: 1e9 }, new Set(["other"]))).rejects.toBeInstanceOf(TarLimitError);
     await expect(extractTarGz([big], dir, { maxCompressedBytes: 1e9, maxTotalBytes: 100_000, maxEntries: 10, maxFileBytes: 1e9 })).rejects.toBeInstanceOf(TarLimitError);
     const r = await extractTarGz([big], dir, { maxCompressedBytes: 1e9, maxTotalBytes: 1e9, maxEntries: 10, maxFileBytes: 1000 });
     expect(r.skipped).toEqual(["big.bin"]);
@@ -1027,6 +1028,9 @@ describe("hygiene main", () => {
     expect(Object.keys(steps)).toEqual(expect.arrayContaining(["archives", "archive", "extract_head", "extract", "tree_memory", "load", "validate", "github_http", "api_http", "total"]));
     for (const v of Object.values(steps)) expect(Number.isInteger(v) && v >= 0).toBe(true);
     expect(steps.archives).toBeGreaterThanOrEqual(1);
+    // Which base the run validated against and how the warm base got there (this run loads no base archive).
+    const done = logged.find((l) => l.msg === "hygiene.done")!;
+    expect(Object.keys(done)).toEqual(expect.arrayContaining(["base_sha", "advance_outcome"]));
     // Without the variable (or with it empty, as the module sets it when no queue App is configured) nothing changes.
     expect(() => configFromEnv({ ...env, READ_BROKER_FUNCTION_NAME: "" })).not.toThrow();
   });

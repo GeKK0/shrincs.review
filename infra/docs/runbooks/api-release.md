@@ -20,8 +20,13 @@ sudo /usr/local/sbin/shrincs-install-release <version> <sha256>
 ```
 - **Before anything changes,** the new program has to run on the host and accept its settings and content. If not, the
   installer says `nothing changed`.
-- **If the new release does not become healthy** within 120 seconds, or ends twice, the installer goes back to the release
+- **If the new release does not become healthy** within 300 seconds, ends twice, or misses three checks of `/api/v1/status` in a
+  row in the 300 seconds after that, the installer goes back to the release
   before by itself. It then ends with an error and says which release runs.
+- **The alert path is checked, and never fails an install.** The installer starts `shrincs-alert-shipper` again and then logs
+  `alert shipper: CloudWatch Logs accepted a marker ...` or `WARNING: THE ALERT SHIPPER DELIVERS NOTHING ...`. With the
+  warning the release runs, but no `ALERT` alarm of the host can fire: find the cause the same day
+  ([host README](../../host/README.md#api-worker-and-shutdown-alarms)).
 
 ## Go back
 ```sh
@@ -51,6 +56,11 @@ no harm: read the result with `journalctl -t shrincs-release`.
 4. `cat /var/lib/shrincs/content/state.json` after the next merge to `main`: the commit must move.
 5. `systemctl status litestream shrincs-snapshot.timer shrincs-export.timer`. Run the isolated restore drill
    within the first hour, using the first completed snapshot started after the restart.
+6. `journalctl -u shrincs-alert-shipper -b --no-pager | grep -E 'CloudWatch Logs accepted|send attempt' | tail -n 3`: the
+   last line must be `CloudWatch Logs accepted ...`. The shipper prints that line only at its first delivery and at the first
+   one after a failure, so its age says nothing. A `send attempt N failed` line after it means delivery stopped; no line
+   means nothing was delivered since the host booted. And the alarm `shrincs-review-api-alert-shipper-silent` must be OK
+   within 15 minutes. The release tool does not show the installer's lines.
 
 ## Isolated restore drill
 

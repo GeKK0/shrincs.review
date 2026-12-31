@@ -4,6 +4,7 @@
 //! and drops replaced atlases strictly outside locks.
 use crate::{
     checker::{
+        follow_ups::follow_up_leads,
         knowledge_web::{BuildAtlasOptions, KnowledgeAtlas, build_knowledge_atlas},
         model::RepoContent,
         policy::Policy,
@@ -15,7 +16,7 @@ use crate::{
     util::Res,
 };
 use parking_lot::Mutex;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Weak, atomic::{AtomicBool, Ordering}};
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct AtlasStamp {
@@ -66,6 +67,46 @@ impl Entry {
 struct SharedAtlasCache {
     last: Mutex<Option<Entry>>,
     maker: OneMaker,
+    /// New content took an atlas away (`drop_stale_atlas`): from then on, no atlas means an import and not the start.
+    dropped: AtomicBool,
+}
+
+impl SharedAtlasCache {
+    /// Why the atlas kept does not serve `(repo, policy, stamp)`, for the live status (`App::note_atlas_build`): "start" (none was
+    /// made yet), "import" (new content), "policy", or what the stamp counts: "designation", "promotion" (a promoted
+    /// misalignment) or "designation+promotion".
+    fn cause(&self, repo: &Arc<RepoContent>, policy: &Arc<Policy>, stamp: &AtlasStamp) -> &'static str {
+        let kept = self.last.lock();
+        let Some(e) = kept.as_ref() else { return if self.dropped.load(Ordering::Relaxed) { "import" } else { "start" } };
+        if e.repo.strong_count() == 0 || !std::ptr::eq(e.repo.as_ptr(), Arc::as_ptr(repo)) {
+            return "import";
+        }
+        if !atlas_policy_eq(&e.policy, policy) {
+            return "policy";
+        }
+        let promoted = |s: &AtlasStamp| (s.promoted_count, s.promoted_latest.clone());
+        match (e.stamp.designations != stamp.designations, promoted(&e.stamp) != promoted(stamp)) {
+            (true, true) => "designation+promotion",
+            (true, false) => "designation",
+            (false, true) => "promotion",
+            // Not reached: the one kept would have served.
+            (false, false) => "other",
+        }
+    }
+}
+
+/// The atlas made last, for a work packet or the MCP index, while something still has it.
+#[derive(Default)]
+struct LastAtlas(Mutex<Weak<KnowledgeAtlas>>);
+
+/// `build_knowledge_atlas`, with what is the same in the atlas made last taken from there. Each one alone takes 1.7 GB, and up to
+/// four are there at a time: one for the work packets and one for the MCP index, and their replacements.
+pub(crate) fn build_atlas(ctx: &Ctx, repo: &RepoContent, opts: BuildAtlasOptions) -> Res<Arc<KnowledgeAtlas>> {
+    let last = ctx.app.state.get(LastAtlas::default);
+    let like = last.0.lock().upgrade();
+    let atlas = Arc::new(build_knowledge_atlas(repo, BuildAtlasOptions { like: like.as_deref(), ..opts })?);
+    *last.0.lock() = Arc::downgrade(&atlas);
+    Ok(atlas)
 }
 
 /// Whether the shared cache already holds an up-to-date atlas for `(repo, ctx.policy, stamp)`.
@@ -88,12 +129,15 @@ pub(crate) fn get_atlas(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Arc<Knowledge
             .filter(|e| e.matches(repo, &ctx.policy, &stamp))
             .map(|e| e.atlas.clone())
     };
-    cache.maker.get(ctx, "knowledge-atlas", kept, || {
+    cache.maker.get_once(ctx, "knowledge-atlas", kept, || {
+        let _job = ctx.app.heavy_job("knowledge-atlas");
+        let (cause, started) = (cache.cause(repo, &ctx.policy, &stamp), std::time::Instant::now());
         let dctx = memoized_reads(derive_ctx(ctx, Some(repo))?);
-        let atlas = Arc::new(build_knowledge_atlas(
-            repo,
-            BuildAtlasOptions { policy: Some(ctx.policy.clone()), dctx: Some(&dctx), ..Default::default() },
-        )?);
+        let follow_ups = follow_up_leads(repo);
+        let atlas = build_atlas(
+            ctx, repo,
+            BuildAtlasOptions { policy: Some(ctx.policy.clone()), dctx: Some(&dctx), follow_ups: Some(&follow_ups.0), ..Default::default() },
+        )?;
         let old = cache.last.lock().replace(Entry {
             repo: Arc::downgrade(repo),
             policy: ctx.policy.clone(),
@@ -102,6 +146,7 @@ pub(crate) fn get_atlas(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Arc<Knowledge
             atlas: atlas.clone(),
         });
         drop(old);
+        ctx.app.note_atlas_build(cause, started.elapsed().as_millis() as u64);
         Ok(atlas)
     })
 }
@@ -147,5 +192,8 @@ pub fn drop_stale_atlas(app: &App) {
             .is_some_and(|e| e.repo.strong_count() == 0 || current_ptr != Some(e.repo.as_ptr()));
         if is_stale { guard.take() } else { None }
     };
+    if stale.is_some() {
+        cache.dropped.store(true, Ordering::Relaxed);
+    }
     drop(stale);
 }

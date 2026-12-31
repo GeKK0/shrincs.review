@@ -51,12 +51,22 @@ on:
       - "bun.lock"
       - "scripts/site/**"
       - "scripts/ops/site-snapshot-source.ts"
+      - "scripts/ops/lottery-draw-source.ts"
+      - "scripts/ops/verify-lottery-draw.ts"
       - "scripts/ops/check-site-archive-limits.ts"
       - ".github/workflows/site.yml"
   # Manual rebuild (e.g. after the SITE_ORIGIN variable changes at launch). Both jobs refuse any ref but main.
   workflow_dispatch:
   schedule:
     - cron: "23 */4 * * *"
+    # Post-cutoff rebuilds after Tuesday 9:00 AM America/New_York (EDT=13:00Z, EST=14:00Z)
+    # to freeze cutoff standings and progressively publish the 5 sequential Bitcoin lottery blocks (H..H+4).
+    - cron: "05 13 * * 2"
+    - cron: "35 13 * * 2"
+    - cron: "05 14 * * 2"
+    - cron: "35 14 * * 2"
+    - cron: "05 15 * * 2"
+    - cron: "45 15 * * 2"
 
 permissions:
   contents: read
@@ -65,7 +75,10 @@ jobs:
   build:
     if: github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.SITE_SCHEDULE_ENABLED == 'true')
     runs-on: ${{ vars.CI_SITE_RUNNER || vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 30
+    # 60, the policy maximum: on 2026-12-24 the build step grew from 742-946 s to 1,459-1,657 s on the 16 GiB
+    # runner (shard 0 near its 6 GiB heap), the job to ~33 min, and the 30-minute limit cancelled the 20:26Z and
+    # 00:41Z scheduled runs after `build` had finished. A larger CI_SITE_RUNNER is the lever past this.
+    timeout-minutes: 60
     concurrency:
       group: site-build
       cancel-in-progress: ${{ github.event_name == 'push' }}
@@ -112,9 +125,17 @@ jobs:
           SITE_ALLOW_EMPTY_SNAPSHOT: ${{ vars.SITE_ALLOW_EMPTY_SNAPSHOT }}
         run: |
           bun scripts/ops/site-snapshot-source.ts --out "$RUNNER_TEMP/api-snapshot.json" --last-good "$RUNNER_TEMP/last-good"
-          rm -rf "$RUNNER_TEMP/last-good"
       - name: install
         run: bun install --frozen-lockfile --ignore-scripts
+      # Freeze post-cutoff lottery entrants and fetch/cross-verify sequential Bitcoin mainnet blocks H..H+4
+      # from mempool.space + blockstream.info (fails open with last-good fallback; zero secrets).
+      - name: resolve lottery draw state (frozen entrants & Bitcoin blocks H..H+4)
+        run: |
+          bun scripts/ops/lottery-draw-source.ts \
+            --snapshot "${API_SNAPSHOT:-}" \
+            --last-good "$RUNNER_TEMP/last-good" \
+            --out "$RUNNER_TEMP/lottery-draws.json"
+          rm -rf "$RUNNER_TEMP/last-good"
       - name: build
         env:
           SITE_ORIGIN: ${{ vars.SITE_ORIGIN || 'https://staging.shrincs.review' }}
@@ -124,13 +145,16 @@ jobs:
       # The snapshot travels with the site, so the next build can fall back on it. It is the public API's data.
       - name: embed the API snapshot this build used
         run: if [ -n "${API_SNAPSHOT:-}" ]; then mkdir -p site/dist/_build && gzip -n -9 -c "$API_SNAPSHOT" > site/dist/_build/api-snapshot.json.gz; fi
+      # The frozen lottery draw state travels with the site, so future builds preserve post-cutoff entrants & finalized blocks.
+      - name: embed the lottery draw state this build used
+        run: if [ -n "${LOTTERY_DRAWS_FILE:-}" ] && [ -f "$LOTTERY_DRAWS_FILE" ]; then mkdir -p site/dist/_build && cp "$LOTTERY_DRAWS_FILE" site/dist/_build/lottery-draws.json; fi
       - name: pack site.tgz
         run: |
           set -euo pipefail
           if command -v pigz >/dev/null 2>&1; then
-            COMPRESS=(pigz -n -3)
+            COMPRESS=(pigz -n -6)
           else
-            COMPRESS=(gzip -n -3)
+            COMPRESS=(gzip -n -6)
           fi
           tar -C site/dist --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - . | "${COMPRESS[@]}" > site.tgz
       - name: verify site.tgz fits site-deployer limits
@@ -147,7 +171,9 @@ jobs:
     needs: build
     if: github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.SITE_SCHEDULE_ENABLED == 'true')
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # 20, not 10: the slowest recent publish took 8 min 41 s (2026-12-28 12:47Z, 7 min 53 s of it in the release step), and the
+    # compare retry below can add up to about 6 minutes.
+    timeout-minutes: 20
     concurrency:
       group: site-publish
       cancel-in-progress: false
@@ -209,7 +235,29 @@ jobs:
                   exit 0
                 fi
               else
-                status="$(gh api "repos/$REPO/compare/$prev...$GITHUB_SHA" --jq .status)"
+                # GitHub's compare API can fail for minutes at a time. On 2026-12-28 this step failed at 20:42Z with
+                # "unexpected end of JSON input" and that build was never published; from 22:18Z to 22:21Z the call
+                # answered HTTP 500 with an empty body, which prints that error. So try 5 times, 15, 30, 60 and 90 s
+                # apart, each attempt cut at 30 s. Only a status GitHub documents ends the loop. Anything else is no
+                # answer, and with no answer the step fails and publishes nothing.
+                status=""
+                attempt=0
+                for delay in 15 30 60 90 0; do
+                  attempt=$((attempt + 1))
+                  if status="$(timeout 30 gh api "repos/$REPO/compare/$prev...$GITHUB_SHA" --jq .status)"; then
+                    case "$status" in ahead | behind | diverged | identical) break ;; esac
+                    cause="unexpected status '$status'"
+                  else
+                    cause="gh api exited $?"
+                  fi
+                  status=""
+                  if [ "$delay" -eq 0 ]; then
+                    echo "::error::cannot tell whether $GITHUB_SHA is ahead of published $prev: the GitHub compare API gave no answer in $attempt attempts (last: $cause); not publishing. The next scheduled build tries again, or dispatch site.yml"
+                    exit 1
+                  fi
+                  echo "::warning::GitHub compare API attempt $attempt for $prev...$GITHUB_SHA failed ($cause); retrying in ${delay}s"
+                  sleep "$delay"
+                done
                 if [ "$status" != "ahead" ]; then
                   echo "::notice::$GITHUB_SHA is $status relative to published $prev; not publishing"
                   exit 0

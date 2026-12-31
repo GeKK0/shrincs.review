@@ -419,3 +419,178 @@ describe("table free-text filter includes data-target (#102867)", () => {
     expect(out.textContent).toBe("1 of 2 shown");
   });
 });
+
+describe("board reservation copy status settlement", () => {
+  const expiresAt = "2099-01-01T00:03:00Z";
+
+  async function setupReservationPanel(clipboard: { writeText: (text: string) => Promise<void> } | null) {
+    const searchInput = fakeElement();
+    const listEl = fakeElement();
+    const elements = new Map<string, FakeElement>([
+      ["[data-pick-q]", searchInput],
+      ["[data-pick-list]", listEl],
+    ]);
+    const root = fakeElement({
+      "data-site-origin": "https://shrincs.test",
+      "data-api-base": "/api/v1",
+      "data-pick-snapshot-count": "1",
+    });
+    root.querySelector = (selector: string) => elements.get(selector) ?? null;
+
+    const intervals: number[] = [];
+    const timeouts: Array<{ fn: () => void; ms: number }> = [];
+    const document = {
+      hidden: false,
+      cookie: "__Host-shrincs_csrf=test-csrf-token",
+      querySelector: (selector: string) => (selector === "[data-issue-explorer]" ? root : null),
+      createElement: () => fakeElement(),
+      createTextNode: (text: string) => ({ textContent: text }),
+    };
+    const window = {
+      location: { origin: "https://shrincs.test", pathname: "/board/", search: "?task=TASK-000001", hash: "" },
+      history: { replaceState() {} },
+      ShrincsBoardLive: live,
+    };
+    const standing = {
+      authenticated: true,
+      login: "alice-test",
+      tier: "T2",
+      active_picked_leases: 0,
+      max_picked_leases: 2,
+      active_leases: 0,
+      max_leases: 4,
+    };
+    const fetch = async (url: string) => {
+      if (url.includes("/tasks/map")) {
+        return { ok: true, status: 200, json: async () => ({ ...map(1), caller_standing: standing }) };
+      }
+      if (url.includes("/tasks/search")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            total: 1,
+            offset: 0,
+            tasks: [{ id: "TASK-000001", title: "Test task", area: "core-protocol", kind: "area-review", availability: "available" }],
+            caller_standing: standing,
+          }),
+        };
+      }
+      if (url.includes("/tasks/TASK-000001/claimability")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            availability: "available",
+            reservable_in_browser: true,
+            caller_standing: standing,
+            requirements: { skill_track: "cryptography", tools_needed: ["git"], min_tier: "T1" },
+          }),
+        };
+      }
+      if (url.includes("/leases/reserve")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            reservation_id: "RSV-test123456",
+            task_id: "TASK-000001",
+            expires_at: expiresAt,
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+
+    const navigatorObj = clipboard ? { clipboard } : {};
+    runInNewContext(source("board-explorer.js"), {
+      document,
+      window,
+      navigator: navigatorObj,
+      fetch,
+      URLSearchParams,
+      setTimeout: (fn: () => void, ms = 0) => {
+        timeouts.push({ fn, ms });
+        return timeouts.length;
+      },
+      clearTimeout: () => undefined,
+      setInterval: (_fn: () => void, ms = 0) => {
+        intervals.push(ms);
+        return intervals.length;
+      },
+      clearInterval: () => undefined,
+    });
+
+    const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+    await flush();
+
+    const row = listEl.children[0] as FakeElement;
+    const summaryBtn = row.children[0] as FakeElement;
+    const topLine = summaryBtn.children[0] as FakeElement;
+    const rowChipEl = topLine.children[1] as FakeElement;
+    const panel = row.children[1] as FakeElement;
+    const codePre = (panel.children as FakeElement[]).find((c) => c.className.includes("bd-claim-line"))!;
+    const actions = (panel.children as FakeElement[]).find((c) => c.className.includes("bd-pick-actions"))!;
+    const statusMsg = (panel.children as FakeElement[]).find((c) => c.className.includes("bd-pick-status"))!;
+    const reserveBtn = actions.children[0] as FakeElement;
+
+    const clickReserve = async () => {
+      await Promise.all((reserveBtn.listeners.get("click") ?? []).map((fn) => fn({})));
+      await flush();
+    };
+
+    return { codePre, reserveBtn, statusMsg, rowChipEl, intervals, clickReserve, flush };
+  }
+
+  it("preserves failure status when navigator.clipboard.writeText is absent (no synchronous overwrite)", async () => {
+    const ui = await setupReservationPanel(null);
+    await ui.clickReserve();
+
+    expect(ui.codePre.textContent).toContain("TASK-000001");
+    expect(ui.codePre.textContent).toContain("RSV-test123456");
+    expect(ui.reserveBtn.getAttribute("data-expires-at")).toBe(expiresAt);
+    expect(ui.rowChipEl.getAttribute("data-expires-at")).toBe(expiresAt);
+    expect(ui.reserveBtn.getAttribute("data-copy-state")).toBe("failed");
+    expect(ui.statusMsg.textContent).toContain("clipboard copy failed");
+    expect(ui.statusMsg.textContent).not.toContain("& copied");
+    expect(ui.intervals).toContain(4000);
+  });
+
+  it("shows neutral pre-copy status while clipboard promise is pending, then updates on resolve", async () => {
+    let resolveCopy!: () => void;
+    const ui = await setupReservationPanel({
+      writeText: () => new Promise<void>((resolve) => { resolveCopy = resolve; }),
+    });
+    await ui.clickReserve();
+
+    expect(ui.reserveBtn.getAttribute("data-copy-state")).toBeNull();
+    expect(ui.statusMsg.textContent).toContain("Reserved for 3 minutes. Copying claim line");
+    expect(ui.statusMsg.textContent).not.toContain("& copied");
+
+    resolveCopy();
+    await ui.flush();
+
+    expect(ui.reserveBtn.getAttribute("data-copy-state")).toBe("copied");
+    expect(ui.statusMsg.textContent).toContain("Reserved for 3 minutes & copied claim line");
+    expect(ui.intervals).toContain(4000);
+  });
+
+  it("updates to reservation clipboard-failure status when clipboard promise rejects", async () => {
+    let rejectCopy!: (err: Error) => void;
+    const ui = await setupReservationPanel({
+      writeText: () => new Promise<void>((_resolve, reject) => { rejectCopy = reject; }),
+    });
+    await ui.clickReserve();
+
+    expect(ui.reserveBtn.getAttribute("data-copy-state")).toBeNull();
+    expect(ui.statusMsg.textContent).toContain("Reserved for 3 minutes. Copying claim line");
+
+    rejectCopy(new Error("permission denied"));
+    await ui.flush();
+
+    expect(ui.reserveBtn.getAttribute("data-copy-state")).toBe("failed");
+    expect(ui.statusMsg.textContent).toContain("clipboard copy failed");
+    expect(ui.statusMsg.textContent).not.toContain("& copied");
+    expect(ui.intervals).toContain(4000);
+  });
+});

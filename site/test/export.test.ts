@@ -1,9 +1,10 @@
-import { execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { shardedFiles } from "../src/lib/export-shards.ts";
 
 const REPO_ROOT = join(import.meta.dirname, "../..");
 const FIXTURE_CONTENT = join(REPO_ROOT, "tests/fixtures/content");
@@ -21,7 +22,7 @@ interface ExportRun {
   };
 }
 
-function runExportWithSnapshot(snapshotPath: string): ExportRun {
+function runExportWithSnapshot(snapshotPath: string): Promise<ExportRun> {
   const script = `
     import { exportFiles, manifestBody } from ${JSON.stringify(EXPORT_MODULE)};
     process.stdout.write(JSON.stringify({
@@ -29,24 +30,37 @@ function runExportWithSnapshot(snapshotPath: string): ExportRun {
       manifest: JSON.parse(manifestBody),
     }));
   `;
-  const stdout = execFileSync("bun", ["-e", script], {
-    cwd: REPO_ROOT,
-    env: {
-      ...process.env,
-      CONTENT_ROOT: FIXTURE_CONTENT,
-      API_SNAPSHOT: snapshotPath,
-      SITE_SHARD_COUNT: "1",
-      SITE_SHARD_INDEX: "0",
-      SITE_SAMPLE_ROUTES: "0",
-    },
-    maxBuffer: 64 * 1024 * 1024,
-    encoding: "utf8",
+  return new Promise((resolve, reject) => {
+    const child = spawn("bun", ["-e", script], {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        CONTENT_ROOT: FIXTURE_CONTENT,
+        API_SNAPSHOT: snapshotPath,
+        SITE_SHARD_COUNT: "1",
+        SITE_SHARD_INDEX: "0",
+        SITE_SAMPLE_ROUTES: "0",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    child.stdout.on("data", (d: Buffer) => out.push(d));
+    child.stderr.on("data", (d: Buffer) => err.push(d));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) return reject(new Error(`bun -e export failed (${code}): ${Buffer.concat(err).toString("utf8")}`));
+      try {
+        resolve(JSON.parse(Buffer.concat(out).toString("utf8")) as ExportRun);
+      } catch (e) {
+        reject(e);
+      }
+    });
   });
-  return JSON.parse(stdout) as ExportRun;
 }
 
 describe("content-addressed data exports", () => {
-  it("keeps shard SHA-256 hashes stable across snapshot metadata ticks while updating content-manifest.json", () => {
+  it("keeps shard SHA-256 hashes stable across snapshot metadata ticks while updating content-manifest.json", async () => {
     const dir = mkdtempSync(join(tmpdir(), "site-export-test-"));
     try {
       const base = JSON.parse(readFileSync(FIXTURE_SNAPSHOT, "utf8")) as Record<string, unknown>;
@@ -72,8 +86,7 @@ describe("content-addressed data exports", () => {
         }),
       );
 
-      const runA = runExportWithSnapshot(snapA);
-      const runB = runExportWithSnapshot(snapB);
+      const [runA, runB] = await Promise.all([runExportWithSnapshot(snapA), runExportWithSnapshot(snapB)]);
 
       expect(runA.files.length).toBeGreaterThan(5);
       expect(runA.files.map((f) => ({ name: f.name, sha256: f.sha256, path: f.path }))).toEqual(
@@ -107,8 +120,8 @@ describe("content-addressed data exports", () => {
     }
   });
 
-  it("omits duplicate Markdown body fields from nodes and findings exports and writes compact JSON", () => {
-    const run = runExportWithSnapshot(FIXTURE_SNAPSHOT);
+  it("omits duplicate Markdown body fields from nodes and findings exports and writes compact JSON", async () => {
+    const run = await runExportWithSnapshot(FIXTURE_SNAPSHOT);
     for (const f of run.files) {
       expect(f.body.endsWith("\n")).toBe(true);
       expect(f.body.slice(0, -1)).not.toContain("\n");
@@ -152,40 +165,21 @@ describe("content-addressed data exports", () => {
   });
 
   it("splits shardedFiles by byte cap and record cap, emitting oversized single rows alone", () => {
-    const script = `
-      import { shardedFiles } from ${JSON.stringify(EXPORT_MODULE)};
-      const rows = [
-        { id: "r1", text: "a".repeat(60) },
-        { id: "r2", text: "b".repeat(60) },
-        { id: "r3", text: "c".repeat(400) },
-        { id: "r4", text: "d".repeat(60) },
-        { id: "r5", text: "e".repeat(60) },
-      ];
-      const byBytes = shardedFiles("sample", "Sample rows", rows, 100, 260);
-      const byCount = shardedFiles("counted", "Counted rows", rows, 2, 100_000);
-      const empty = shardedFiles("empty", "Empty rows", [], 10, 260);
-      process.stdout.write(JSON.stringify({
-        byBytes: byBytes.map((f) => ({ name: f.name, bytes: f.bytes, records: f.records, ids: JSON.parse(f.body).records.map((r) => r.id) })),
-        byCount: byCount.map((f) => ({ name: f.name, records: f.records, ids: JSON.parse(f.body).records.map((r) => r.id) })),
-        empty: empty.map((f) => ({ name: f.name, records: f.records })),
-      }));
-    `;
-    const stdout = execFileSync("bun", ["-e", script], {
-      cwd: REPO_ROOT,
-      env: {
-        ...process.env,
-        CONTENT_ROOT: FIXTURE_CONTENT,
-        API_SNAPSHOT: FIXTURE_SNAPSHOT,
-        SITE_SHARD_COUNT: "1",
-        SITE_SHARD_INDEX: "0",
-        SITE_SAMPLE_ROUTES: "0",
-      },
-      encoding: "utf8",
-    });
-    const res = JSON.parse(stdout) as {
-      byBytes: { name: string; bytes: number; records: number; ids: string[] }[];
-      byCount: { name: string; records: number; ids: string[] }[];
-      empty: { name: string; records: number }[];
+    const rows = [
+      { id: "r1", text: "a".repeat(60) },
+      { id: "r2", text: "b".repeat(60) },
+      { id: "r3", text: "c".repeat(400) },
+      { id: "r4", text: "d".repeat(60) },
+      { id: "r5", text: "e".repeat(60) },
+    ];
+    const byBytes = shardedFiles("sample", "Sample rows", rows, 100, 260);
+    const byCount = shardedFiles("counted", "Counted rows", rows, 2, 100_000);
+    const empty = shardedFiles("empty", "Empty rows", [], 10, 260);
+    const ids = (f: { body: string }) => (JSON.parse(f.body) as { records: { id: string }[] }).records.map((r) => r.id);
+    const res = {
+      byBytes: byBytes.map((f) => ({ name: f.name, bytes: f.bytes, records: f.records, ids: ids(f) })),
+      byCount: byCount.map((f) => ({ name: f.name, records: f.records, ids: ids(f) })),
+      empty: empty.map((f) => ({ name: f.name, records: f.records })),
     };
     expect(res.byBytes.map((s) => s.name)).toEqual(["sample", "sample-part-2", "sample-part-3"]);
     expect(res.byBytes.map((s) => s.ids)).toEqual([["r1", "r2"], ["r3"], ["r4", "r5"]]);

@@ -27,8 +27,8 @@ describe("Lambda concurrency isolation and account limit math", () => {
     const mbMain = code("modules/mirror-bridge/main.tf");
 
     // A reservation is also a cap, and the gate peaked at 188 concurrent runs: it stays unreserved.
-    expect(variableDefault(gabVars, "hygiene_reserved_concurrency")).toBe("-1");
-    expect(gabMain).toMatch(/hygiene\s*=\s*\{\s*memory\s*=\s*10240,\s*timeout\s*=\s*600,\s*reserved\s*=\s*var\.hygiene_reserved_concurrency\s*\}/);
+    expect(variableDefault(gabVars, "hygiene_reserved_concurrency")).toBe("50");
+    expect(gabMain).toMatch(/hygiene\s*=\s*\{\s*memory\s*=\s*10240,\s*timeout\s*=\s*900,\s*reserved\s*=\s*var\.hygiene_reserved_concurrency\s*\}/);
 
     const brokerDefault = Number(variableDefault(gabVars, "broker_reserved_concurrency"));
     expect(brokerDefault).toBeGreaterThanOrEqual(1);
@@ -175,9 +175,9 @@ describe("egress-proxy logrotate + auto-recover and api-host alert shipper + 24G
     expect(alarm).toMatch(/alarm_actions\s*=\s*\["arn:aws:automate:\$\{var\.region\}:ec2:recover"\]/);
   });
 
-  it("sets shrincs-api.service MemoryMax=24G, masks fwupd-refresh, bounds edge-not-found logs, and wires all six sanitized journal ALERT markers", () => {
+  it("sets shrincs-api.service MemoryMax=48G, masks fwupd-refresh, bounds edge-not-found logs, and wires all six sanitized journal ALERT markers", () => {
     const unit = read(join(INFRA, "host/systemd/shrincs-api.service"));
-    expect(unit).toMatch(/^MemoryMax=24G$/m);
+    expect(unit).toMatch(/^MemoryMax=48G$/m);
     expect(unit).toMatch(/^Environment=SQLITE_WAL_AUTOCHECKPOINT=0$/m);
 
     const litestream = read(join(INFRA, "host/litestream.yml.tmpl"));
@@ -185,17 +185,18 @@ describe("egress-proxy logrotate + auto-recover and api-host alert shipper + 24G
 
     const ci = read(join(INFRA, "modules/web-host/cloud-init.yaml.tftpl"));
     expect(ci).toContain("systemctl mask fwupd-refresh.timer fwupd-refresh.service");
-    expect(ci).toContain("path: /usr/local/sbin/shrincs-alert-shipper");
-    expect(ci).toContain("path: /etc/systemd/system/shrincs-alert-shipper.service");
-    expect(ci).toContain("_SYSTEMD_UNIT=shrincs-api.service");
-    expect(ci).toContain("^ALERT (?P<marker>api-worker-failed|api-shutdown-failed|content-sync-failed|bug-report-record-failed|auto-review-failed|auto-review-budget-exhausted)(?:[ :]|$)");
-    expect(ci).toContain("ALERT api-worker-failed");
-    expect(ci).toContain("ALERT api-shutdown-failed");
-    expect(ci).toContain("ALERT content-sync-failed");
-    expect(ci).toContain("ALERT bug-report-record-failed");
-    expect(ci).toContain("ALERT auto-review-failed");
-    expect(ci).toContain("ALERT auto-review-budget-exhausted");
-    expect(ci).toContain("shrincs-alert-shipper.service");
+    // The alert shipper comes with the release (host/install.sh installs and starts it), not with the boot configuration: a
+    // host reads that once, so a shipper that was added there later never reached the running host.
+    expect(stripComments(ci)).not.toContain("shrincs-alert-shipper");
+    const shipper = read(join(INFRA, "host/shrincs-alert-shipper.py"));
+    const shipperUnit = read(join(INFRA, "host/systemd/shrincs-alert-shipper.service"));
+    const install = read(join(INFRA, "host/install.sh"));
+    expect(install).toMatch(/^UNITS=\(.* shrincs-alert-shipper\.service\)$/m);
+    expect(install).toContain('"$DEST/host/shrincs-alert-shipper.py" "$SBIN_DIR/shrincs-alert-shipper"');
+    expect(shipperUnit).toMatch(/^ExecStart=\/usr\/local\/sbin\/shrincs-alert-shipper$/m);
+    expect(shipper).toContain('API_UNIT = "shrincs-api.service"');
+    expect(shipper).toContain('f"_SYSTEMD_UNIT={API_UNIT}"');
+    expect(shipper).toContain("^ALERT (?P<marker>api-worker-failed|api-shutdown-failed|content-sync-failed|bug-report-record-failed|auto-review-failed|auto-review-budget-exhausted)(?:[ :]|$)");
 
     const edgeLogs = block("modules/web-host/main.tf", "aws_cloudwatch_log_group", "edge_not_found");
     expect(edgeLogs).toMatch(/name\s*=\s*"\/aws\/lambda\/us-east-1\.\$\{local\.edge_nf_fn\}"/);
@@ -211,11 +212,8 @@ describe("egress-proxy logrotate + auto-recover and api-host alert shipper + 24G
       expect(budget).toContain(`"${sku}"`);
     }
 
-    // Extract the embedded Python script and syntax-check it when python3 is available.
-    const m = /path: \/usr\/local\/sbin\/shrincs-alert-shipper\n[\s\S]*?content: \|\n([\s\S]*?)\n  - path: \/etc\/systemd\/system\/shrincs-alert-shipper\.service/.exec(ci);
-    expect(m).not.toBeNull();
-    const pyScript = (m?.[1] ?? "").replace(/^      /gm, "");
-    const check = spawnSync("python3", ["-c", "import ast, sys; ast.parse(sys.stdin.read())"], { input: pyScript, encoding: "utf8" });
+    // Syntax-check the shipper when python3 is available.
+    const check = spawnSync("python3", ["-c", "import ast, sys; ast.parse(sys.stdin.read())"], { input: shipper, encoding: "utf8" });
     if (check.error === undefined) {
       expect(check.status, check.stderr).toBe(0);
     }
@@ -332,6 +330,8 @@ describe("billing cost guardrails (right-sizing, S3 lifecycle, async retries, co
     expect(variableDefault(gabVars, "train_verdict_memory_mb")).toBe("1536");
     const tv = block(gabMain, "aws_lambda_function", "train_verdict");
     expect(tv).toMatch(/memory_size\s*=\s*var\.train_verdict_memory_mb\b/);
+    // Its own limit, not the gate's 900 s: it loads no tree and the train waits 330 s for a verdict.
+    expect(tv).toMatch(/\btimeout\s*=\s*600\b/);
     expect(tv).toMatch(/ephemeral_storage\s*\{\s*size\s*=\s*2048\s*\}/);
     expect(block(gabMain, "aws_lambda_function", "fn")).toMatch(/ephemeral_storage\s*\{\s*size\s*=\s*lookup\(\{ hygiene = 10240, sweeper = 6144 \}/);
     expect(code(gabMain)).toMatch(/sweeper\s*=\s*\{\s*memory\s*=\s*5120,\s*timeout\s*=\s*600,\s*reserved\s*=\s*1\s*\}/);
@@ -340,6 +340,24 @@ describe("billing cost guardrails (right-sizing, S3 lifecycle, async retries, co
     const retryConfig = block(gabMain, "aws_lambda_function_event_invoke_config", "no_async_retry");
     expect(retryConfig).toMatch(/maximum_retry_attempts\s*=\s*0\b/);
     expect(retryConfig).toMatch(/for_each\s*=\s*toset\(\["hygiene", "merge-queue", "sweeper"\]\)/);
+  });
+
+  // 2026-12-24/25: with 0 retries and no destination, hygiene dropped 178 async events in 6 h without a trace.
+  it("sends failed hygiene and merge-queue async events to an encrypted, alarmed DLQ", () => {
+    const retryConfig = block(gabMain, "aws_lambda_function_event_invoke_config", "no_async_retry");
+    expect(retryConfig).toMatch(/on_failure\s*\{\s*destination\s*=\s*destination_config\.value\s*\}/);
+    expect(retryConfig).toMatch(/aws_sqs_queue\.async_failures\[each\.key\]\.arn/);
+    const dlq = block(gabMain, "aws_sqs_queue", "async_failures");
+    expect(dlq).toMatch(/for_each\s*=\s*toset\(\["hygiene", "merge-queue"\]\)/);
+    expect(dlq).toMatch(/sqs_managed_sse_enabled\s*=\s*true/);
+    expect(dlq).toMatch(/message_retention_seconds\s*=\s*1209600/);
+    for (const [policy, fn] of [["hygiene", "hygiene"], ["merge_queue", "merge-queue"]] as const) {
+      expect(block(gabMain, "aws_iam_role_policy", policy), fn).toMatch(
+        new RegExp(`Action\\s*=\\s*"sqs:SendMessage",\\s*Resource\\s*=\\s*aws_sqs_queue\\.async_failures\\["${fn}"\\]\\.arn`),
+      );
+    }
+    expect(code("modules/github-app-broker/outputs.tf")).toMatch(/output\s+"dlq_names"[\s\S]*?aws_sqs_queue\.async_failures/);
+    expect(code("envs/prod/main.tf")).toMatch(/sqs_dlq_names\s*=\s*concat\(\s*module\.github_app_broker\.dlq_names,/);
   });
 
   it("tightens S3 noncurrent/deletion-marker lifecycles and deployer cadence", () => {

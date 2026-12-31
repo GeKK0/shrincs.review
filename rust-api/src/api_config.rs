@@ -7,8 +7,9 @@
 //!   A feature that is asked for without its address stops the start.
 //! - **An address that is not on 127.0.0.1 needs `ALLOW_REAL_CLIENTS=1` too** (http_client.rs).
 use crate::{
-    autoreview::{AutoReviewLimits, auto_review_enabled}, aws::{KeySource, Keys}, checker::{loader::read_content, minisign::{MinisignKey, parse_keyring}}, contentsync::{Boot, TarballLimits, Validate, boot_content_root, release_info},
+    autoreview::{AutoReviewLimits, auto_review_enabled}, aws::{KeySource, Keys, S3Object}, checker::{loader::read_content, minisign::{MinisignKey, parse_keyring}}, contentsync::{Boot, TarballLimits, Validate, boot_content_root, release_info},
     context::{ApiConfig, ApiSecrets}, http_client::{Base, check_proxy}, issuefiler::{BrokerReporterMode, issue_filer_enabled}, js::{self, Ms},
+    node_ssr::{SSR_ASSETS_KEY, SsrAssetsSource},
 };
 use serde_json::{Value, json};
 use std::{collections::HashMap, io::ErrorKind, path::{Path, PathBuf}, sync::Arc, time::Duration};
@@ -118,8 +119,8 @@ pub struct Outside {
     pub lambda: Option<LambdaSettings>,
     pub broker: Option<String>,
     pub broker_reporter_mode: BrokerReporterMode,
-    /// Optional base origin for polling `/data/ssr-assets.json` every 60 s via conditional ETag (ADR 0050).
-    pub ssr_assets_base: Option<Base>,
+    /// Where the stylesheet manifest of `/node/` pages is read every 60 s, with a conditional ETag (ADR 0050).
+    pub ssr_assets: Option<SsrAssetsSource>,
     /// HTTPS_PROXY, NO_PROXY and their lower-case forms.
     pub proxy: HashMap<String, String>,
 }
@@ -162,6 +163,7 @@ fn outside(env: &Env) -> Result<Outside, String> {
     }
     let sign_in = web.map(|web| Ok::<_, String>(SignIn { web, client_id: required(env, "GITHUB_CLIENT_ID")?, client_secret: required(env, "GITHUB_CLIENT_SECRET")? })).transpose()?;
     let metadata = base("AWS_METADATA_BASE", true)?;
+    let ssr_metadata = metadata.clone();
     let lambda = lambda.map(|base| {
         let keys = match metadata {
             Some(metadata) => KeySource::Instance { metadata, cached: Default::default() },
@@ -182,16 +184,33 @@ fn outside(env: &Env) -> Result<Outside, String> {
         Some("installation-token") => BrokerReporterMode::InstallationToken,
         Some(_) => return Err("invalid environment variable BROKER_REPORTER_MODE".into()),
     };
-    let ssr_assets_base = if real && env.get("SSR_ASSETS_POLL").is_none_or(|v| v != "0") {
-        env.get("SITE_ORIGIN")
-            .filter(|v| !v.is_empty())
-            .and_then(|v| Base::parse("SITE_ORIGIN", v, real, false).ok())
-    } else {
-        None
-    };
+    let ssr_assets = if real && env.get("SSR_ASSETS_POLL").is_none_or(|v| v != "0") { ssr_assets_source(env, ssr_metadata)? } else { None };
     Ok(Outside {
-        github_api, github_downloads: base("GITHUB_DOWNLOAD_BASE", false)?, sign_in, lambda, broker, broker_reporter_mode, read_token: env.get("GITHUB_APP_READ_TOKEN").filter(|t| !t.is_empty()).cloned(), ssr_assets_base, proxy,
+        github_api, github_downloads: base("GITHUB_DOWNLOAD_BASE", false)?, sign_in, lambda, broker, broker_reporter_mode, read_token: env.get("GITHUB_APP_READ_TOKEN").filter(|t| !t.is_empty()).cloned(), ssr_assets, proxy,
     })
+}
+
+/// With SITE_BUCKET (the API host): the manifest in the bucket, read with the role of the instance (or fixed keys). The host's egress
+/// proxy does not let it reach SITE_ORIGIN, so that way never loaded a manifest there. Without SITE_BUCKET: SITE_ORIGIN, as before.
+fn ssr_assets_source(env: &Env, metadata: Option<Base>) -> Result<Option<SsrAssetsSource>, String> {
+    let Some(bucket) = env.get("SITE_BUCKET").filter(|v| !v.is_empty()) else {
+        return Ok(env.get("SITE_ORIGIN").filter(|v| !v.is_empty()).and_then(|v| Base::parse("SITE_ORIGIN", v, true, false).ok()).map(SsrAssetsSource::Origin));
+    };
+    // No dot: a name with one does not match the certificate of `*.s3.<region>.amazonaws.com`.
+    let name = |v: &str| (3..=63).contains(&v.len()) && v.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-')) && !v.starts_with('-') && !v.ends_with('-');
+    if !name(bucket) {
+        return Err("invalid environment variable SITE_BUCKET".into());
+    }
+    let region = required(env, "AWS_REGION")?;
+    if !region.split('-').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())) {
+        return Err("invalid environment variable AWS_REGION".into());
+    }
+    let keys = match metadata {
+        Some(metadata) => KeySource::Instance { metadata, cached: Default::default() },
+        None => KeySource::Fixed(Arc::new(Keys { id: required(env, "AWS_ACCESS_KEY_ID")?, secret: required(env, "AWS_SECRET_ACCESS_KEY")?, session: env.get("AWS_SESSION_TOKEN").filter(|s| !s.is_empty()).cloned() })),
+    };
+    let base = Base::parse("SITE_BUCKET", &format!("https://{bucket}.s3.{region}.amazonaws.com"), true, false)?;
+    Ok(Some(SsrAssetsSource::Bucket(S3Object { base, key: SSR_ASSETS_KEY.into(), region, keys })))
 }
 
 /// Whether the server could start with these settings, without the secrets, which only its unit has.

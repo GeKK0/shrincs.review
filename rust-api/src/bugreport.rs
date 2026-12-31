@@ -893,7 +893,7 @@ mod tests {
             "steps": "-----BEGIN PRIVATE KEY-----\nMIIabc\n-----END PRIVATE KEY-----", "expected": format!("the id was {hex}"), "actual": format!("{aws} then {aws} again"),
             "environment": "me@example.com cookie=abcdef123456 Bearer abcdefghijklmnopqrstuvwxyz", "workaround": github, "error_body": format!(r#"{{"secrets":{{"pk":"dummy"}},"jwt":"{jwt}","aws":"{aws}"}}"#),
         })));
-        let text = js::stringify(&clean.into());
+        let text = js::stringify(&Value::from(clean));
         for secret in [&aws, &hex, &jwt, &github, "MIIabc", "me@example.com", "abcdef123456", "abcdefghijklmnopqrstuvwxyz", "dummy"] {
             assert!(!text.contains(secret), "{secret} is still in {text}");
         }

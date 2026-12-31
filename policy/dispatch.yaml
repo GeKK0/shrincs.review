@@ -1,5 +1,5 @@
 # Next-task ordering (REQ-543). Applied in order; ties broken at random among the top candidates (REQ-592).
-version: dispatch-17
+version: dispatch-19
 order:
   - high-critical-review-slots
   - finding-review-slots
@@ -23,7 +23,7 @@ newcomer_first_track: general
 # Review priority vs bulk lead-research (owner direction 2026-12-13, dispatch-6): finding-review tasks carry priority
 # 60 and rank ahead of directed questions and bulk lead-research. Bulk repo lead-research tasks are capped below 50
 # (bulk_lead_research_priority_cap: 45), so they sit in the low tier below directed_priority_min (50) and never starve
-# finding reviews. Explicit directed questions (implementer focus 95, POST /api/v1/questions 92, replenish 96) remain
+# finding reviews. Explicit directed questions (implementer focus 95, POST /api/v1/questions 92, replenish 60) remain
 # above directed_priority_min (50) and run right after finding-review slots.
 review_priority: 60
 deprioritized_review_priority: 10
@@ -62,8 +62,11 @@ answered_retire_after: 0
 # Without this key the rule is off.
 single_answer_kinds: [lead-research, proof-new, proof-recheck, crosstest-adapter, model-section, explainer-module, graph-curation, triage, baseline-update]
 # Next-task never offers a task again to a person who released a lease on it with one of these reasons. A claim by
-# name still works.
-no_reoffer_release_reasons: [already-reported, premise-doubtful, out-of-scope]
+# name still works, and the task stays on offer to everyone else. other, blocked-tool and blocked-knowledge were added
+# on 2026-12-28 (ADR 0037 amendment of that day, issue 173903): a task released with one of them came straight back
+# to the same account. time-exhausted is left out on purpose: it says nothing about the task, and the sweeper sets it
+# when it closes a stale pull request. Review kinds do not change: they already leave out every former holder.
+no_reoffer_release_reasons: [already-reported, premise-doubtful, out-of-scope, other, blocked-tool, blocked-knowledge]
 # Answered elsewhere (ADR 0037 amendment of 2026-12-14, dispatch-9, issue 5301). The answered check above is keyed on
 # the task: a question answered by a record that names another task, or no task, stays open, and each person who is
 # handed it releases it as already-reported. Once this many different people have released a lead-research task as
@@ -74,6 +77,11 @@ no_reoffer_release_reasons: [already-reported, premise-doubtful, out-of-scope]
 # releases count. 0 or absent turns the rule off.
 # SEC-15: Require 3 distinct people before retiring an unanswered question under already-reported-unlinked.
 already_reported_retire_after: 3
+# Deprioritize open non-sourcing lead-research tasks that one or more contributors have already released as
+# already-reported so fresh untouched questions are offered first instead of cycling known duplicates back-to-back
+# across contributors. Such tasks remain eligible (behind untouched questions) so they can still reach the SEC-15
+# 3-person retirement quorum, and their work packet surfaces prior already-reported counts and prior-work reports.
+deprioritize_already_reported: true
 # Refilling the question pool (ADR 0040, owner direction 2026-12-13, dispatch-5). This block replaces
 # seed_autospawn_when_general_slots_below, which no code ever read. The pool is the question tasks the API could issue
 # now: open lead-research tasks with a free slot, no active holder, no merged answer and no answer waiting in an open
@@ -87,8 +95,14 @@ already_reported_retire_after: 3
 # UTC day. After a contributor fulfills a sourcing lease or releases one as already-reported, the same <part>#sourcing
 # scope on the same baseline is not offered or claimed by them again for per_person_area_cooldown_hours, so they get a
 # fresh part while someone else can claim the next round; a baseline change allows the scope again. 0 turns the
-# cooldown off. priority puts sourcing tasks ahead of the remaining questions (rates.yaml questions.priority 92,
-# implementer_focus.priority 95), so a low pool is refilled before it runs dry. The part is drawn at random among the
+# cooldown off. priority (dispatch-19: 60; 96 before) ranks sourcing tasks under asked questions (rates.yaml
+# questions.priority 92), implementer focus (95) and the seeded waves (70 to 95 open on 2026-12-28), and keeps them
+# at or above directed_priority_min: still directed questions, which review debt does not withhold. Next-task draws
+# among the first random_top_candidates a caller may take, so a caller gets a sourcing task only when fewer than that
+# many open questions rank above it. The refill therefore starts when the questions above it are almost used up, no
+# longer before the pool runs dry; at 96 sourcing tasks went first while more than 5,500 questions of priority 70
+# waited (2026-12-26 to 12-28). A wave seeded at 60 or below ranks level with or under them. review_priority is the
+# same number and never meets it: finding reviews are an earlier class. The part is drawn at random among the
 # area_pool least explored (ties included). A part is a graph node of an area_kinds kind (spec sections and code
 # regions) that pins at least min_area_lines lines of a source file and has no sections of its own. A sourcing task
 # that close_after_declined people released with nothing accepted (already-reported, premise-doubtful, out-of-scope)
@@ -105,7 +119,7 @@ replenish:
   per_person_concurrent: 1
   per_person_tasks_per_day: 10
   per_person_area_cooldown_hours: 24
-  priority: 96
+  priority: 60
   area_pool: 12
   area_kinds: [SPC, COD, IMP, CON]
   min_area_lines: 5
@@ -143,8 +157,10 @@ replenish:
 # The active task window (ADR 0041: docs/adr/0041-active-task-window.md, owner direction 2026-12-13, dispatch-7). Only a bounded number of question tasks is
 # on offer at a time; the rest wait in a backlog that issuing work never reads, so the cost of a next-task call no
 # longer grows with the number of waiting tasks. An open task of a kinds kind is either active (issued as before) or in
-# the backlog (open, not offered by next-task; a claim by name is refused with "task-not-open: backlog; it is offered
-# when the active set has room"). On offer means open, active and with no active or fulfilled lease. When fewer than
+# the backlog (open, not offered by next-task; claiming a backlog task by ID is refused with "task-not-open: backlog;
+# it is offered when the active set has room" only when `allow_backlog_claim` is `false` — when `allow_backlog_claim:
+# true` (`dispatch-13`, below), claiming or confirming by ID atomically promotes that task with reason `claim-by-id`).
+# On offer means open, active and with no active or fulfilled lease. When fewer than
 # refill_below tasks are on offer, backlog tasks are promoted until size are: highest priority first, then oldest,
 # spread over different areas (a task's first target), one audit entry (window.promote) per batch. A new task is active
 # while fewer than size are on offer and enters the backlog otherwise. A task with an active or fulfilled lease or a
@@ -194,3 +210,15 @@ misalignment:
   api_verify_only: true
   require_explicit_verdict: true
   exclude_verification_receipts: true
+# Per-pin excluded non-consensus path prefixes (#146301):
+# New findings pinning these keys under any listed prefix are rejected with `finding.out-of-scope-excluded-path`.
+excluded_pin_path_prefixes:
+  ext-libsecp521r1:
+    - p521/src/modules/musig/
+    - p521/include/secp521r1_musig.h
+    - p521/src/modules/ecdsa
+    - p521/include/secp521r1_ecdsa
+    - p521/src/modules/ellswift/
+    - p521/include/secp521r1_ellswift.h
+    - p521/src/modules/ecdh/
+    - p521/include/secp521r1_ecdh.h

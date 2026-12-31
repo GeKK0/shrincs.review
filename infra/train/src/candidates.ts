@@ -87,13 +87,23 @@ export type Skip =
   | "closed" | "draft" | "base" | "held" | "platform-branch" | "in-github-queue" | "gate-missing" | "gate-pending"
   | "gate-failed" | "check-failed" | "check-pending" | "record-pr-missing" | "check-missing" | "not-record-only" | "conflicting";
 
+export interface MissingGateInfo {
+  readonly number: number;
+  readonly headOid: string;
+  readonly headRef: string;
+  readonly baseRef: string;
+  readonly updatedAt: string;
+}
+
 /**
  * `gateUnverified`: the gate run's App was not visible (an installation without the checks permission reads it as null
  * over GraphQL). The train confirms its source over REST before the PR goes into a batch (Train.confirmGates).
+ * `missingGate`: present when `skip === "gate-missing"` on an open, non-draft, record-eligible PR whose check suites
+ * were read in full and confirmed to lack a bound `shrincs-gate` run (used by the train host's hygiene backstop).
  */
 export type Verdict =
   | { readonly ok: true; readonly number: number; readonly headOid: string; readonly title: string; readonly gateAt: string; readonly gateUnverified?: boolean; readonly recordPrOk?: boolean; readonly fullCheckOk?: boolean }
-  | { readonly ok: false; readonly number: number; readonly skip: Skip; readonly detail?: string };
+  | { readonly ok: false; readonly number: number; readonly skip: Skip; readonly detail?: string; readonly missingGate?: MissingGateInfo };
 
 /** GraphQL check runs in the merge-queue Lambda's REST shape, so its predicates apply unchanged. */
 export function checkRuns(p: GqlPull): CheckRun[] {
@@ -143,7 +153,20 @@ export function evaluate(p: GqlPull, base = "main", opts?: EvaluateOptions): Ver
   const runs = checkRuns(p);
   // The bot's run, or one whose App this token cannot see (confirmed over REST before batching). Never another App's.
   const gate = runs.filter((r) => r.name === GATE_CHECK && (r.app === null || r.app.slug === GATE_APP)).sort((a, b) => b.id - a.id)[0];
-  if (!gate || gate.external_id !== `pr:${p.number}`) return no("gate-missing");
+  if (!gate || gate.external_id !== `pr:${p.number}`) {
+    return {
+      ok: false,
+      number: p.number,
+      skip: "gate-missing",
+      missingGate: {
+        number: p.number,
+        headOid: head,
+        headRef: p.headRefName,
+        baseRef: p.baseRefName,
+        updatedAt: p.updatedAt,
+      },
+    };
+  }
   if (gate.status !== "completed") return no("gate-pending");
   if (gate.conclusion !== "success") return no("gate-failed");
   const failed = failedChecks(runs, head, GATE_CHECK);
@@ -181,6 +204,48 @@ export function evaluate(p: GqlPull, base = "main", opts?: EvaluateOptions): Ver
     ...(recordPrOk ? { recordPrOk: true } : {}),
     ...(fullCheckOk ? { fullCheckOk: true } : {}),
   };
+}
+
+/** Grace window after PR update before the train triggers a missing-gate hygiene backstop. */
+export const MISSING_GATE_GRACE_MS = 5 * 60_000;
+/** Cooldown before re-triggering hygiene backstop for the same `(pr, headOid)`. */
+export const MISSING_GATE_BACKSTOP_COOLDOWN_MS = 15 * 60_000;
+/** Maximum missing-gate PRs triggered per merge-train cycle. */
+export const MISSING_GATE_BACKSTOP_MAX = 25;
+
+/** Cooldown key for a PR head in the missing-gate backstop. */
+export const missingGateKey = (info: Pick<MissingGateInfo, "number" | "headOid">): string =>
+  `${info.number}:${info.headOid}`;
+
+/**
+ * Select a bounded, grace-filtered, cooldown-respecting batch of confirmed `gate-missing` open PRs to trigger via
+ * hygiene, ordered by oldest `updatedAt` first (tie-broken by PR number).
+ */
+export function selectMissingGateBackstop(
+  verdicts: ReadonlyArray<readonly [number, Verdict]>,
+  nowMs: number,
+  recentTriggered: ReadonlyMap<string, number>,
+  opts: {
+    readonly graceMs?: number;
+    readonly cooldownMs?: number;
+    readonly limit?: number;
+  } = {},
+): MissingGateInfo[] {
+  const graceMs = opts.graceMs ?? MISSING_GATE_GRACE_MS;
+  const cooldownMs = opts.cooldownMs ?? MISSING_GATE_BACKSTOP_COOLDOWN_MS;
+  const limit = opts.limit ?? MISSING_GATE_BACKSTOP_MAX;
+  if (limit <= 0) return [];
+  const eligible: { info: MissingGateInfo; updatedMs: number }[] = [];
+  for (const [, v] of verdicts) {
+    if (v.ok || v.skip !== "gate-missing" || !v.missingGate) continue;
+    const updatedMs = Date.parse(v.missingGate.updatedAt);
+    if (!Number.isFinite(updatedMs) || nowMs - updatedMs < graceMs) continue;
+    const lastAt = recentTriggered.get(missingGateKey(v.missingGate));
+    if (cooldownMs > 0 && lastAt !== undefined && nowMs - lastAt < cooldownMs) continue;
+    eligible.push({ info: v.missingGate, updatedMs });
+  }
+  eligible.sort((a, b) => a.updatedMs - b.updatedMs || a.info.number - b.info.number);
+  return eligible.slice(0, limit).map((x) => x.info);
 }
 
 export * as TrainCandidates from "./candidates.ts";

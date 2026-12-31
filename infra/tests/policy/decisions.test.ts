@@ -79,9 +79,9 @@ describe("API host: private, no public ingress, reached only through a CloudFron
     for (const r of resources(code(web), "aws_vpc_security_group_egress_rule")) expect(r.body, r.name).not.toMatch(/0\.0\.0\.0\/0/);
   });
 
-  it("instance: m8g.2xlarge, standard credits on burstable types only, 128 GiB encrypted gp3, IMDSv2 hop 1, no public IP", () => {
+  it("instance: r8g.2xlarge, standard credits on burstable types only, 128 GiB encrypted gp3, IMDSv2 hop 1, no public IP", () => {
     const i = block(web, "aws_instance", "api");
-    expect(variableDefault("modules/web-host/variables.tf", "instance_type")).toBe('"m8g.2xlarge"');
+    expect(variableDefault("modules/web-host/variables.tf", "instance_type")).toBe('"r8g.2xlarge"');
     expect(variableDefault("modules/web-host/variables.tf", "root_volume_gib")).toBe("128");
     // A t* type must still get `standard` credits (T-06: never the account's `unlimited` default).
     expect(i).toMatch(/dynamic\s+"credit_specification"[\s\S]*?startswith\(var\.instance_type,\s*"t"\)[\s\S]*?cpu_credits\s*=\s*"standard"/);
@@ -161,6 +161,14 @@ describe("API host: private, no public ingress, reached only through a CloudFron
     expect(p).toMatch(/"s3:PutObject", "s3:PutObjectRetention"\]\s*\n\s*resources\s*=\s*\["\$\{aws_s3_bucket\.backups\.arn\}\/backups\/web-snapshots\/\*"\]/);
     expect(p).toContain("${aws_s3_bucket.site.arn}/data/api-manifest.json");
     expect(p).not.toMatch(/web-snapshots\/\*"\][^}]*DeleteObject/);
+  });
+
+  it("host role: export GC deletes and lists only data/api/, never the manifest or the train's status", () => {
+    const p = /data "aws_iam_policy_document" "api" \{([\s\S]*?)\n\}/.exec(code(web))?.[1] ?? "";
+    expect(p).toMatch(/sid\s*=\s*"ApiDataExportGc"\s*\n\s*actions\s*=\s*\["s3:DeleteObject"\]\s*\n\s*resources\s*=\s*\["\$\{aws_s3_bucket\.site\.arn\}\/data\/api\/\*\.json"\]/);
+    expect(p).toMatch(/sid\s*=\s*"ApiDataExportList"\s*\n\s*actions\s*=\s*\["s3:ListBucket"\]\s*\n\s*resources\s*=\s*\[aws_s3_bucket\.site\.arn\]\s*\n\s*condition \{\s*test\s*=\s*"StringEquals"\s*variable\s*=\s*"s3:prefix"\s*values\s*=\s*\["data\/api\/"\]/);
+    expect(p).toMatch(/sid\s*=\s*"DenyMergeTrainStatusOverwrite"\s*\n\s*effect\s*=\s*"Deny"\s*\n\s*actions\s*=\s*\["s3:PutObject", "s3:DeleteObject"\]/);
+    expect(p.match(/"s3:DeleteObject"/g)?.length).toBe(3); // WAL, export GC, and the merge-train deny
   });
 
   it("backups: snapshots expire when their Object Lock ends, not before and not never", () => {
@@ -493,7 +501,9 @@ describe("first-boot apt is bounded and skips unneeded indexes without touching 
 
 describe("SQS visibility timeouts, dispatcher ESM batch failures, orchestrator DLQ/kill-switch, and observability queue wiring (#61421, #61531, #61669)", () => {
   it("discussions, mirror feedback, and mirror sync SQS queues enforce 6x Lambda timeout margins", () => {
-    expect(block("modules/github-app-broker/main.tf", "aws_sqs_queue", "discussions")).toMatch(/visibility_timeout_seconds\s*=\s*3600\b/);
+    expect(block("modules/github-app-broker/main.tf", "aws_sqs_queue", "discussions")).toMatch(/visibility_timeout_seconds\s*=\s*5400\b/);
+    // Parity: hygiene reads that queue, so a change to its timeout must move the queue too.
+    expect(6 * Number(/hygiene\s*=\s*\{[^}]*timeout\s*=\s*(\d+)/.exec(code("modules/github-app-broker/main.tf"))?.[1])).toBe(5400);
     expect(block("modules/mirror-bridge/main.tf", "aws_sqs_queue", "feedback")).toMatch(/visibility_timeout_seconds\s*=\s*360\b/);
     expect(block("modules/mirror-bridge/main.tf", "aws_sqs_queue", "sync")).toMatch(/visibility_timeout_seconds\s*=\s*5400\b/);
   });

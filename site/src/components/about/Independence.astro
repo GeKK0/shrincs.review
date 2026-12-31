@@ -34,7 +34,7 @@ const conflicts = repo.governance.conflicts;
   <p class="list-count" data-conflict-count><strong>{plural(conflicts.length, "entry", "entries")}</strong> in <code>governance/conflicts.yaml</code>.</p>
   {conflicts.length === 0 ? <p class="empty">The conflicts register is empty.</p> : (
     <div class="table-scroll" tabindex="0" role="region" aria-label="Conflicts register">
-      <table data-conflicts>
+      <table data-conflicts aria-labelledby="conflicts-register">
         <thead><tr><th scope="col">Person</th><th scope="col">Relationship</th><th scope="col">Source</th><th scope="col">Recorded</th></tr></thead>
         <tbody>{conflicts.map((c) => (
           <tr><th scope="row">{typeof c.id === "number" ? <Person id={c.id} /> : c.login ?? c.name ?? "not named"}</th><td class="pi-wide">{c.relationship}</td><td>{String(c.source ?? "").startsWith("https://") ? <a href={String(c.source)} rel="ugc nofollow noopener">source</a> : String(c.source ?? "")}</td><td><Time iso={String(c.date ?? "")} /></td></tr>

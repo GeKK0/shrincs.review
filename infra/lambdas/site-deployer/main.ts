@@ -13,13 +13,13 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import { CloudFrontCdn } from "../lib/aws/cloudfront.ts";
 import { LambdaInvoker } from "../lib/aws/lambda.ts";
-import { S3ObjectStore } from "../lib/aws/s3.ts";
+import { DeleteObjectsKeyError, S3ObjectStore } from "../lib/aws/s3.ts";
 import { AnonymousTokenSource, BrokerTokenSource } from "../lib/broker-client.ts";
 import { intEnv, makeLogger, readEnv, type Logger } from "../lib/env.ts";
 import { GitHubClient, RateLimitedError } from "../lib/github.ts";
 import type { Cdn, FetchLike, FunctionInvoker, Sleep, TokenSource, VersionedObjectStore } from "../lib/ports.ts";
 import { loadTrustedRoots, type LoadedRoots, type TrustedRoot } from "./attestation.ts";
-import { MAX_POINTER_BYTES, POINTER_ASSET, PUT_CONCURRENCY, deploy, validatePrefix, type CdnPort, type DeployConfig, type DeployDeps, type DeployResult, type DownloadedArchive, type GithubPort, type StorePort } from "./handler.ts";
+import { DELETE_BATCH_KEYS, MAX_POINTER_BYTES, POINTER_ASSET, PUT_CONCURRENCY, deploy, validatePrefix, type CdnPort, type DeployConfig, type DeployDeps, type DeployResult, type DownloadedArchive, type GithubPort, type StorePort } from "./handler.ts";
 import type { SiteFile } from "./untar.ts";
 // Imported (not read from disk) so `bun build` inlines it into index.mjs.
 import trustedRootsFile from "./trusted-roots.json" with { type: "json" };
@@ -358,8 +358,24 @@ export function storePort(store: VersionedObjectStore, bucket: string): StorePor
     async delete(keys) {
       if (keys.length === 0) return;
       if (store.deleteBatch) {
-        await store.deleteBatch(bucket, keys);
-        return;
+        // One DeleteObjects call per slice, so a per-key error names exactly the keys left in place; they are
+        // reported back (the deployer carries them to the next run) instead of failing the deploy.
+        const failed: string[] = [];
+        let reason: string | undefined;
+        for (let i = 0; i < keys.length; i += DELETE_BATCH_KEYS) {
+          const slice = keys.slice(i, i + DELETE_BATCH_KEYS);
+          try {
+            await store.deleteBatch(bucket, slice);
+          } catch (err) {
+            if (!(err instanceof DeleteObjectsKeyError)) throw err;
+            const inSlice = new Set(slice);
+            const named = err.failedKeys.filter((k) => inSlice.has(k));
+            // An error entry that names no key of this slice cannot be matched: carry the whole slice.
+            failed.push(...(named.length < err.errorCount ? slice : named));
+            reason ??= err.message;
+          }
+        }
+        return failed.length > 0 ? { failed, ...(reason !== undefined ? { reason } : {}) } : undefined;
       }
       for (const k of keys) await store.delete(bucket, k);
     },
@@ -502,7 +518,7 @@ export function makeSiteDeployer(cfg: SiteDeployerConfig, ports: SiteDeployerPor
         cdn,
         roots,
         log: (msg: string, fields?: Record<string, unknown>) => (
-          msg === "rejected" || msg === "invalidations-deferred"
+          msg === "rejected" || msg === "invalidations-deferred" || msg === "delete-failed"
             ? log.warn(`site-deployer.${msg}`, { delivery, ...fields })
             : log.info(`site-deployer.${msg.replace(/\s+/g, "-")}`, { delivery, ...fields })
         ),

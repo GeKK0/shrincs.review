@@ -82,8 +82,13 @@ describe("edge WAFv2 and security EventBridge feeds", () => {
     expect(waf?.body).toMatch(/AWSManagedRulesCommonRuleSet/);
     expect(waf?.body).toMatch(/SizeRestrictions_BODY/);
     expect(waf?.body).toMatch(/GenericLFI_BODY[\s\S]*?count\s*\{\s*\}/);
+    expect(waf?.body).toMatch(/CrossSiteScripting_BODY[\s\S]*?count\s*\{\s*\}/);
+    expect(waf?.body).toMatch(/GenericRFI_BODY[\s\S]*?count\s*\{\s*\}/);
     expect(waf?.body).toMatch(
-      /name\s*=\s*"block-generic-lfi-body-non-markdown"[\s\S]*?priority\s*=\s*35[\s\S]*?awswaf:managed:aws:core-rule-set:GenericLFI_Body[\s\S]*?search_string\s*=\s*"POST"[\s\S]*?regex_string\s*=\s*"\^\/api\/v1\/\(\?:mcp\|reports\/\[a-z-\]\+\)\$"/,
+      /name\s*=\s*"block-generic-lfi-body-non-markdown"[\s\S]*?priority\s*=\s*35[\s\S]*?awswaf:managed:aws:core-rule-set:GenericLFI_Body[\s\S]*?search_string\s*=\s*"POST"[\s\S]*?regex_string\s*=\s*"\^\/api\/v1\/\(\?:mcp\|reports\/\[a-z-\]\+\|questions\|leases\/LSE-\[0-9\]\+\/\(\?:notes\|release\)\)\$"/,
+    );
+    expect(waf?.body).toMatch(
+      /name\s*=\s*"block-xss-rfi-body-non-markdown"[\s\S]*?priority\s*=\s*36[\s\S]*?awswaf:managed:aws:core-rule-set:CrossSiteScripting_Body[\s\S]*?awswaf:managed:aws:core-rule-set:GenericRFI_Body[\s\S]*?search_string\s*=\s*"POST"[\s\S]*?regex_string\s*=\s*"\^\/api\/v1\/\(\?:mcp\|reports\/\[a-z-\]\+\|questions\|leases\/LSE-\[0-9\]\+\/\(\?:notes\|release\)\)\$"/,
     );
     expect(waf?.body).toMatch(/search_string\s*=\s*"\/auth\/"/);
     expect(waf?.body).toMatch(/search_string\s*=\s*"\/api\/"/);
@@ -165,9 +170,9 @@ describe("edge WAFv2 and security EventBridge feeds", () => {
     expect(orch).toMatch(/scheduler\.amazonaws\.com[\s\S]*?aws:SourceAccount/);
   });
 
-  it("brokers reserve concurrency by default and hygiene is not capped below its peak; GitHub rulesets enforce CODEOWNERS stale-review dismissal, content-PR queueability, and refs/tags/* (SEC-19, SEC-23)", () => {
+  it("brokers reserve concurrency by default and hygiene has a cost cap; GitHub rulesets enforce CODEOWNERS stale-review dismissal, content-PR queueability, and refs/tags/* (SEC-19, SEC-23)", () => {
     const gabVars = tf.find((t) => t.path === "modules/github-app-broker/variables.tf")?.code ?? "";
-    expect(gabVars).toMatch(/variable "hygiene_reserved_concurrency"[\s\S]*?default\s*=\s*-1\b/);
+    expect(gabVars).toMatch(/variable "hygiene_reserved_concurrency"[\s\S]*?default\s*=\s*50\b/);
     expect(gabVars).toMatch(/variable "broker_reserved_concurrency"[\s\S]*?default\s*=\s*2\b/);
     const gh = tf.find((t) => t.path === "modules/github/main.tf")?.code ?? "";
     const mainRuleset = resources(gh, "github_repository_ruleset").find((r) => r.name === "main")?.body ?? "";

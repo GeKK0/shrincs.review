@@ -19,6 +19,7 @@ export interface PriorAnchorEntry {
   lease: string | null;
   leaseSeq: number | undefined;
   path: string;
+  withdrawn?: boolean;
 }
 
 export function linkTypesKey(policy: Policy): string {
@@ -227,6 +228,7 @@ interface PriorRecordShape {
   data: Record<string, unknown>;
   path: string;
   kind: "finding" | "graveyard" | "coverage";
+  withdrawn?: boolean;
 }
 
 const SPECIFIC_ANCHOR_RE = /^(?:SPC|COD|CON|PRF)-/;
@@ -289,6 +291,7 @@ function makePriorEntry(rec: PriorRecordShape): PriorAnchorEntry {
     lease,
     leaseSeq: citationLeaseSequence(lease),
     path: rec.path,
+    ...(rec.withdrawn ? { withdrawn: true } : {}),
   };
 }
 
@@ -427,11 +430,11 @@ export function buildBaseValidationIndex(repo: RepoContent, policy: Policy): Bas
   const priorAnchorsByPath = new Map<string, string[]>();
   const priorEntryByPath = new Map<string, PriorAnchorEntry>();
   for (const b of repo.findings) {
-    if (b.withdrawal) continue;
     addPriorEntries(priorByAnchor, {
       data: b.finding.data as unknown as Record<string, unknown>,
       path: b.finding.path,
       kind: "finding",
+      withdrawn: Boolean(b.withdrawal),
     }, priorAnchorsByPath, priorEntryByPath);
   }
   for (const g of repo.graveyard) {
@@ -711,11 +714,13 @@ function makeOverlay(base: BaseValidationIndex, repo: RepoContent, rawDeltaPaths
   for (const b of repo.findings) {
     const dirName = b.dir.slice("findings/".length);
     if (!changedFindingDirs.has(dirName)) continue;
-    if (b.withdrawal) continue;
     const data = b.finding.data as unknown as Record<string, unknown>;
     const anchors = allAnchorsForIndex(data);
     if (typeof data.id !== "string" || !data.id) continue;
-    newEntriesByPath.set(b.finding.path, { entry: makePriorEntry({ data, path: b.finding.path, kind: "finding" }), anchors });
+    newEntriesByPath.set(b.finding.path, {
+      entry: makePriorEntry({ data, path: b.finding.path, kind: "finding", withdrawn: Boolean(b.withdrawal) }),
+      anchors,
+    });
   }
   for (const g of repo.graveyard) {
     if (!changedSourcePaths.has(g.path)) continue;
@@ -882,10 +887,13 @@ export function preparePriorOverlay(
   const newEntriesByPath = new Map<string, { entry: PriorAnchorEntry; anchors: string[] }>();
   for (const b of repo.findings) {
     const dirName = b.dir.slice("findings/".length);
-    if (!changedFindingDirs.has(dirName) || b.withdrawal) continue;
+    if (!changedFindingDirs.has(dirName)) continue;
     const data = b.finding.data as unknown as Record<string, unknown>;
     if (typeof data.id !== "string" || !data.id) continue;
-    newEntriesByPath.set(b.finding.path, { entry: makePriorEntry({ data, path: b.finding.path, kind: "finding" }), anchors: allAnchorsForIndex(data) });
+    newEntriesByPath.set(b.finding.path, {
+      entry: makePriorEntry({ data, path: b.finding.path, kind: "finding", withdrawn: Boolean(b.withdrawal) }),
+      anchors: allAnchorsForIndex(data),
+    });
   }
   for (const g of repo.graveyard) {
     if (!changedSourcePaths.has(g.path)) continue;

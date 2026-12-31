@@ -15,15 +15,63 @@ interface SupplementaryCitation {
 
 const SUPPLEMENTARY_CITATIONS: readonly SupplementaryCitation[] = supplementary;
 
+// Nested index preserving `.find` first-match order (key → repo → commit → path → blob).
+const SUPPLEMENTARY_BY_KEY = new Map<string, Map<string, Map<string, Map<string, string>>>>();
+for (const entry of SUPPLEMENTARY_CITATIONS) {
+  let byRepo = SUPPLEMENTARY_BY_KEY.get(entry.key);
+  if (!byRepo) {
+    byRepo = new Map();
+    SUPPLEMENTARY_BY_KEY.set(entry.key, byRepo);
+  }
+  let byCommit = byRepo.get(entry.repo);
+  if (!byCommit) {
+    byCommit = new Map();
+    byRepo.set(entry.repo, byCommit);
+  }
+  let byPath = byCommit.get(entry.commit);
+  if (!byPath) {
+    byPath = new Map();
+    byCommit.set(entry.commit, byPath);
+  }
+  if (!byPath.has(entry.path)) byPath.set(entry.path, entry.blob);
+}
+
 /**
  * Verified blobs omitted from a pin's own maps (issues #40686, #54672, #54673, #39365), matched by exact pin
  * identity and path. May fill an omitted path or replace only a directory-level `unverified` entry; never replaces
  * an explicit listed path or changes whether a pin is treated as a whole-tree reference.
  */
 function supplementaryBlob(pin: PinFrontMatter, path: string): string | undefined {
-  return SUPPLEMENTARY_CITATIONS.find(
-    (entry) => entry.key === pin.key && entry.repo === pin.repo && entry.commit === pin.commit && entry.path === path,
-  )?.blob;
+  return SUPPLEMENTARY_BY_KEY.get(pin.key)?.get(pin.repo)?.get(pin.commit)?.get(path);
+}
+
+const PERMALINK_QUERY = /[?#]/;
+const URL_AUTHORITY = /^https?:\/\/[^/]*/i;
+const REPO_SLUG = /^[^/\s]+\/[^/\s]+$/;
+const VERIFIED_BLOB_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+
+export interface PinCitationOptions {
+  /**
+   * When true (new finding submissions; issues #145906, #145193), require `blob` whenever the baseline pin manifest
+   * records a verified hex blob for the referenced path, and require `permalink` on every pin citation entry.
+   */
+  requireBlobAndPermalink?: boolean;
+}
+
+function hasDotDot(segs: readonly string[]): boolean {
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i]!;
+    if (seg === "..") return true;
+    // Without `%`, decodeURIComponent is the identity and cannot throw.
+    if (seg.includes("%")) {
+      try {
+        if (decodeURIComponent(seg) === "..") return true;
+      } catch {
+        // Malformed escape: not a traversal segment.
+      }
+    }
+  }
+  return false;
 }
 
 export interface IndexedPin {
@@ -67,8 +115,15 @@ export function buildPinMap(pinList: readonly PinFrontMatter[]): Map<string, Ind
 }
 
 /** Check one node's `pins[]` citations against the pre-indexed baseline pin map. */
-export function checkNodePinCitations(path: string, baseline: string | undefined, refs: readonly PinRef[], pins: ReadonlyMap<string, IndexedPin>): Issue[] {
+export function checkNodePinCitations(
+  path: string,
+  baseline: string | undefined,
+  refs: readonly PinRef[],
+  pins: ReadonlyMap<string, IndexedPin>,
+  opts?: PinCitationOptions,
+): Issue[] {
   if (refs.length === 0) return [];
+  const requireMeta = opts?.requireBlobAndPermalink === true;
   const issues: Issue[] = [];
   for (let i = 0; i < refs.length; i++) {
     const ref = refs[i]!;
@@ -112,27 +167,23 @@ export function checkNodePinCitations(path: string, baseline: string | undefined
         }
       } else if (recorded === "unverified") {
         if (ref.blob !== undefined) issues.push(flag(path, "pin.blob-unverified", `${where}: ${ref.pin} records no verified blob for ${ref.path}, so blob ${ref.blob} cannot be checked`));
-      } else if (ref.blob !== undefined && ref.blob !== recorded) {
+      } else if (ref.blob === undefined || (typeof ref.blob === "string" && ref.blob.trim() === "")) {
+        if (requireMeta && VERIFIED_BLOB_RE.test(recorded)) {
+          issues.push(err(path, "pin.blob-required", `${where}: finding pin citation for ${ref.path} must include blob ${recorded} recorded in ${ref.pin} (02 §7.4)`));
+        }
+      } else if (ref.blob !== recorded) {
         issues.push(err(path, "pin.blob-mismatch", `${where}: blob ${ref.blob} does not match ${recorded} recorded in ${ref.pin} (02 §7.4)`));
       }
     }
-    if (typeof ref.permalink === "string") {
+    if (typeof ref.permalink === "string" && ref.permalink.trim() !== "") {
       let url: URL | null = null;
       try {
         url = new URL(ref.permalink);
       } catch {
         url = null;
       }
-      const rawPath = ref.permalink.split(/[?#]/, 1)[0]?.replace(/^https?:\/\/[^/]*/i, "") ?? "";
-      const hasDotDot = (segs: readonly string[]) =>
-        segs.some((seg) => {
-          if (seg === "..") return true;
-          try {
-            return decodeURIComponent(seg) === "..";
-          } catch {
-            return false;
-          }
-        });
+      const first = ref.permalink.split(PERMALINK_QUERY, 1)[0] ?? "";
+      const rawPath = first.replace(URL_AUTHORITY, "");
       if (!url || url.protocol !== "https:" || url.hostname.toLowerCase() !== "github.com" || url.username || url.password || url.port) {
         issues.push(err(path, "pin.permalink-url", `${where}: permalink must be a plain https://github.com/ URL`));
       } else if (hasDotDot(rawPath.split("/")) || hasDotDot(url.pathname.split("/"))) {
@@ -147,13 +198,15 @@ export function checkNodePinCitations(path: string, baseline: string | undefined
           if (typeof pin.commit === "string" && commitSeg !== pin.commit) {
             issues.push(err(path, "pin.permalink-commit", `${where}: permalink must be pinned to commit ${pin.commit}`));
           }
-          if (typeof pin.repo === "string" && /^[^/\s]+\/[^/\s]+$/.test(pin.repo)) {
+          if (typeof pin.repo === "string" && REPO_SLUG.test(pin.repo)) {
             if (`${owner}/${repoName}`.toLowerCase() !== pin.repo.toLowerCase()) {
               issues.push(flag(path, "pin.permalink-repo", `${where}: permalink repository ${owner}/${repoName} does not match ${pin.repo} recorded in ${ref.pin}`));
             }
           }
         }
       }
+    } else if (requireMeta) {
+      issues.push(err(path, "pin.permalink-required", `${where}: finding pin citation must include a pinned https://github.com/ permalink (02 §7.4)`));
     }
   }
   return issues;
@@ -163,14 +216,22 @@ export function checkNodePinCitations(path: string, baseline: string | undefined
  * Every `pins[]` entry must name a pin in the node's own baseline, a path the pin file lists,
  * and (when given) the blob the pin file records for that path. Permalinks must use the pin's commit.
  */
-export function checkPinCitations(repo: RepoContent, index: RepoIndex, onlyPaths?: ReadonlySet<string>): Issue[] {
+export function checkPinCitations(
+  repo: RepoContent,
+  index: RepoIndex,
+  onlyPaths?: ReadonlySet<string>,
+  requireFindingMetadata?: boolean | ReadonlySet<string>,
+): Issue[] {
   const issues: Issue[] = [];
   const pins = buildPinMap(repo.pins.map((p) => p.data));
   for (const n of index.nodes.values()) {
     if (n.type === "baseline-pin") continue;
     if (onlyPaths && !onlyPaths.has(n.path)) continue;
     const baseline = typeof n.data.baseline === "string" ? n.data.baseline : undefined;
-    issues.push(...checkNodePinCitations(n.path, baseline, n.pins, pins));
+    const requireBlobAndPermalink =
+      n.type === "finding" &&
+      (requireFindingMetadata === true || (requireFindingMetadata instanceof Set && requireFindingMetadata.has(n.path)));
+    issues.push(...checkNodePinCitations(n.path, baseline, n.pins, pins, requireBlobAndPermalink ? { requireBlobAndPermalink: true } : undefined));
   }
   return issues;
 }

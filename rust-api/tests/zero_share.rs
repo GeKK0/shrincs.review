@@ -40,10 +40,10 @@ fn finding(i: usize, level: &str, authors: Value, shares: Option<Value>) -> Find
     if let Some(shares) = shares {
         data["co_finder_shares"] = shares;
     }
-    let finding = Arc::new(RecordFile { path: format!("{dir}/finding.md"), body: String::new(), data });
+    let finding = Arc::new(RecordFile { path: format!("{dir}/finding.md"), body: "".into(), data: data.into() });
     let decision = Arc::new(RecordFile {
         path: format!("{dir}/decisions/DEC-90000{i}.md"),
-        body: String::new(),
+        body: "".into(),
         data: json!({
             "id": format!("DEC-90000{i}"),
             "subject": id,
@@ -52,7 +52,7 @@ fn finding(i: usize, level: &str, authors: Value, shares: Option<Value>) -> Find
             "verified_severity": level,
             "authors": [99],
             "created": "2026-12-05"
-        }),
+        }).into(),
     });
     FindingBundle { dir, finding, decisions: vec![decision], reviews: vec![], withdrawal: None, evidence: vec![] }
 }

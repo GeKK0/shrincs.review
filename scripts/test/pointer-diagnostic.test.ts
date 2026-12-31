@@ -51,10 +51,30 @@ if [ "$cmd" = "release" ] && [ "$sub" = "download" ]; then
   exit 1
 fi
 if [ "$cmd" = "api" ]; then
+  # GH_COMPARE_SEQ: one answer per call, space-separated; "fail" is GitHub's HTTP 500 with an empty body, "empty"
+  # is a success with no output.
+  if [ -n "\${GH_COMPARE_SEQ:-}" ]; then
+    read -r -a answers <<< "$GH_COMPARE_SEQ"
+    n="$(cat "$GH_LOG.api" 2>/dev/null || echo 0)"
+    echo $((n + 1)) > "$GH_LOG.api"
+    answer="\${answers[$n]:-fail}"
+    if [ "$answer" = fail ]; then
+      echo "unexpected end of JSON input" >&2
+      exit 1
+    fi
+    [ "$answer" = empty ] && exit 0
+    printf '%s\\n' "$answer"
+    exit 0
+  fi
   printf '%s\\n' "\${GH_COMPARE_STATUS:-ahead}"
   exit 0
 fi
 exit 0
+`;
+
+// The retry waits between compare attempts; the stub logs them instead of sleeping.
+const SLEEP_STUB = `#!/usr/bin/env bash
+printf 'sleep %s\\n' "$*" >> "$GH_LOG"
 `;
 
 function run(overrides: Record<string, string> = {}) {
@@ -66,6 +86,8 @@ function run(overrides: Record<string, string> = {}) {
     spawnSync("mkdir", ["-p", bin]);
     writeFileSync(gh, GH_STUB);
     chmodSync(gh, 0o755);
+    writeFileSync(join(bin, "sleep"), SLEEP_STUB);
+    chmodSync(join(bin, "sleep"), 0o755);
     writeFileSync(join(dir, "bundle"), "bundle");
     writeFileSync(join(dir, "step.sh"), SCRIPT);
     const env = {
@@ -148,6 +170,60 @@ describe("site.yml pointer diagnostic", () => {
     expect(same.status, same.stderr).toBe(0);
     expect(same.stdout).toContain("is unchanged; not publishing");
     expect(same.calls.some((call) => call.startsWith("release upload"))).toBe(false);
+  });
+
+  describe("compare API retry", () => {
+    const populated = JSON.stringify({ assets: [{ name: "site-current.json" }, { name: "site.tgz" }] });
+    const retry = (seq: string) => run({ GH_ASSETS_JSON: populated, GH_POINTER_JSON: pointer(), GH_COMPARE_SEQ: seq });
+    const compares = (calls: string[]) => calls.filter((call) => call.startsWith("api "));
+    const sleeps = (calls: string[]) => calls.filter((call) => call.startsWith("sleep "));
+    const uploads = (calls: string[]) => calls.filter((call) => call.startsWith("release upload"));
+
+    it("publishes when the compare API answers ahead after failing (HTTP 500 with an empty body, as seen on 2026-12-28)", () => {
+      const r = retry("fail fail ahead");
+      expect(r.status, r.stderr).toBe(0);
+      expect(compares(r.calls)).toEqual(Array(3).fill(`api repos/shrincsnet/shrincs.review/compare/${PREV_SHA}...${SHA} --jq .status`));
+      expect(sleeps(r.calls)).toEqual(["sleep 15", "sleep 30"]);
+      expect(r.stdout).toContain("::warning::GitHub compare API attempt 1 for");
+      expect(r.stdout).toContain("failed (gh api exited 1); retrying in 15s");
+      // The pointer still goes last.
+      expect(uploads(r.calls)).toEqual([
+        "release upload site-current site.tgz site.tgz.sigstore.json --repo shrincsnet/shrincs.review --clobber",
+        "release upload site-current site-current.json --repo shrincsnet/shrincs.review --clobber",
+      ]);
+    });
+
+    it("does not publish when a retry answers behind, diverged or identical", () => {
+      for (const status of ["behind", "diverged", "identical"]) {
+        const r = retry(`fail ${status}`);
+        expect(r.status, r.stderr).toBe(0);
+        expect(r.stdout).toContain(`${SHA} is ${status} relative to published ${PREV_SHA}; not publishing`);
+        expect(compares(r.calls)).toHaveLength(2);
+        expect(uploads(r.calls)).toEqual([]);
+      }
+    });
+
+    it("fails without publishing after 5 attempts with no answer", () => {
+      const r = retry("fail fail fail fail fail");
+      expect(r.status).toBe(1);
+      expect(compares(r.calls)).toHaveLength(5);
+      expect(sleeps(r.calls)).toEqual(["sleep 15", "sleep 30", "sleep 60", "sleep 90"]);
+      expect(r.stdout).toContain(`::error::cannot tell whether ${SHA} is ahead of published ${PREV_SHA}: the GitHub compare API gave no answer in 5 attempts (last: gh api exited 1); not publishing`);
+      expect(uploads(r.calls)).toEqual([]);
+    });
+
+    it("counts a status GitHub does not document as no answer", () => {
+      const r = retry("empty weird null null null");
+      expect(r.status).toBe(1);
+      expect(compares(r.calls)).toHaveLength(5);
+      expect(r.stdout).toContain("failed (unexpected status ''); retrying in 15s");
+      expect(r.stdout).toContain("failed (unexpected status 'weird'); retrying in 30s");
+      expect(r.stdout).toContain("(last: unexpected status 'null'); not publishing");
+      expect(uploads(r.calls)).toEqual([]);
+      const late = retry("null ahead");
+      expect(late.status, late.stderr).toBe(0);
+      expect(uploads(late.calls)).toHaveLength(2);
+    });
   });
 
   it("publishes a newer run whose commit is ahead", () => {

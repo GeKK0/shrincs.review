@@ -21,29 +21,41 @@ import { checkRequest, MAX_CHECKER_REQUEST_BYTES, serve } from "../src/checker-m
 import { TrainDynamoState } from "../src/dynamo-state.ts";
 import {
   askChecker,
+  beginStatusCycle,
   CheckerSocketError,
   daemonExitLine,
   drainEvents,
+  failStatusCycle,
   HOLD_RECHECK_MS,
   holdBackoffMs,
   hygieneVerdictLayer,
+  initialStatusFreshness,
   LOCK_RENEW_EVERY,
   LockLost,
   makeDaemonPass,
+  makeMissingGateBackstop,
   makeStatusContext,
   MAX_CHECKER_RESPONSE_BYTES,
   MAX_RECEIVES,
   MAX_STALE_RECEIVES,
+  MISSING_GATE_BACKSTOP_CONCURRENCY,
   prsFromEvents,
   pruneStatusBook,
+  publishFreshCycle,
   readHostConfig,
+  releaseLockOnExit,
+  runMonitoredCycle,
   STALE_MARGIN_MS,
+  STATUS_STALLED_AFTER_MS,
+  statusFreshnessFields,
   syncStatusBookVerdicts,
+  trainPrGateEvent,
   VERDICT_CONCURRENCY,
   withEventCoalescer,
   withLockHeartbeat,
   writeContextFileAtomic,
 } from "../src/host.ts";
+import { GitVersionError, MIN_GIT_VERSION, TrainGit, isGitVersionSupported, parseGitVersion } from "../src/git.ts";
 import { StatusBook } from "../src/publish.ts";
 import {
   batchLogEvents,
@@ -176,6 +188,79 @@ describe("host helpers (ADR 5098)", () => {
     expect(second).toBe(false);
   });
 
+  it("the lock release is a conditional delete that only frees our own lease", async () => {
+    const calls: [string, unknown][] = [];
+    let fail = false;
+    const awsLayer = TrainAws.testLayer({
+      ddb: (op, p) =>
+        Effect.gen(function* () {
+          calls.push([op, p]);
+          if (fail) {
+            return yield* new AwsConditionalCheckFailed({ target: "DynamoDB_20120810.DeleteItem", body: "not ours" });
+          }
+          return {} as never;
+        }),
+    });
+    const { first, second } = await Effect.runPromise(
+      Effect.gen(function* () {
+        const st = yield* TrainDynamoState.Service;
+        const first = yield* st.release("host-1-100");
+        fail = true;
+        const second = yield* st.release("host-1-100");
+        return { first, second };
+      }).pipe(Effect.provide(TrainDynamoState.layer("tbl").pipe(Layer.provide(awsLayer)))),
+    );
+    expect(first).toBe(true);
+    expect(second).toBe(false);
+    expect(calls[0]).toEqual([
+      "DeleteItem",
+      {
+        TableName: "tbl",
+        Key: { pk: { S: "lock" }, sk: { S: "writer" } },
+        ConditionExpression: "#o = :me",
+        ExpressionAttributeNames: { "#o": "owner" },
+        ExpressionAttributeValues: { ":me": { S: "host-1-100" } },
+      },
+    ]);
+  });
+
+  describe("releasing the writer lock on shutdown", () => {
+    // 2026-12-24: every restart left the old process's lease standing, and the new one waited about 4.5 minutes.
+    it("releases our lock after the interrupted loop has stopped", async () => {
+      const events: string[] = [];
+      const state = {
+        release: (owner: string) => Effect.sync(() => (events.push(`release:${owner}`), true)),
+      };
+      const exit = await Effect.runPromise(
+        Effect.gen(function* () {
+          const loop = Effect.never.pipe(Effect.ensuring(Effect.sync(() => void events.push("loop-stopped"))));
+          const fiber = yield* Effect.forkChild(releaseLockOnExit(state, "host-1-100", loop));
+          yield* Effect.yieldNow;
+          expect(events).toEqual([]);
+          yield* Fiber.interrupt(fiber);
+          return yield* Fiber.await(fiber);
+        }),
+      );
+      expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+      expect(events).toEqual(["loop-stopped", "release:host-1-100"]);
+    });
+
+    it("a failed release is logged, not a startup failure", async () => {
+      const exit = await Effect.runPromise(
+        Effect.gen(function* () {
+          const state = {
+            release: () => Effect.fail(new TrainStateError({ operation: "dynamo.release", cause: "timeout" })),
+          };
+          const fiber = yield* Effect.forkChild(releaseLockOnExit(state, "me", Effect.never));
+          yield* Effect.yieldNow;
+          yield* Fiber.interrupt(fiber);
+          return yield* Fiber.await(fiber);
+        }),
+      );
+      expect(daemonExitLine(exit)).toBeUndefined();
+    });
+  });
+
   it("asks hygiene 10 PRs at a time and treats a failed chunk as unavailable (absent)", async () => {
     const sent: number[][] = [];
     const awsLayer = TrainAws.testLayer({
@@ -185,7 +270,7 @@ describe("host helpers (ADR 5098)", () => {
           const nums = req.train.prs.map((p) => p.number);
           sent.push(nums);
           if (nums.includes(21)) {
-            return yield* new AwsRequestError({ service: "lambda", target: "invoke:h", status: 429, body: "throttled" });
+            return yield* new AwsRequestError({ service: "lambda", target: "invoke:h", status: 500, body: "ServiceException" });
           }
           return { verdicts: nums.map((n) => ({ number: n, conclusion: "success", reasons: ["ok"] })) } as never;
         }),
@@ -1117,6 +1202,31 @@ describe("host helpers (ADR 5098)", () => {
     expect(v.size).toBe(250);
   });
 
+  it("hygieneVerdictLayer waits out a throttled invoke instead of leaving its chunk unavailable (2026-12-24)", async () => {
+    let calls = 0;
+    const awsLayer = TrainAws.testLayer({
+      invoke: (_fn, payload) =>
+        Effect.gen(function* () {
+          calls++;
+          if (calls <= 2) {
+            return yield* new AwsRequestError({ service: "lambda", target: "invoke:h", status: 429, body: "TooManyRequestsException" });
+          }
+          const nums = (payload as { train: { prs: { number: number }[] } }).train.prs.map((p) => p.number);
+          return { verdicts: nums.map((num) => ({ number: num, conclusion: "success", reasons: ["ok"] })) } as never;
+        }),
+    });
+    const v = await Effect.runPromise(
+      Effect.gen(function* () {
+        const provider = yield* VerdictProvider;
+        const fiber = yield* Effect.forkChild(provider.evaluate([{ number: 1, head_sha: "a".repeat(40) }], "train-throttled"));
+        for (let i = 0; i < 20; i++) yield* TestClock.adjust(Duration.seconds(1));
+        return yield* Fiber.join(fiber);
+      }).pipe(Effect.provide(Layer.mergeAll(TestClock.layer(), hygieneVerdictLayer("h", "o/r").pipe(Layer.provide(awsLayer))))),
+    );
+    expect(calls).toBe(3);
+    expect(v.get(1)?.conclusion).toBe("success");
+  });
+
   it("pruneStatusBook drops closed open-PR entries, expired final states, and entries above maxEntries", () => {
     const book = new StatusBook();
     const now = Date.parse("2026-12-17T12:00:00Z");
@@ -1180,6 +1290,337 @@ describe("host helpers (ADR 5098)", () => {
       state: "merged",
       tip: "d".repeat(40),
       at: "2026-12-19T16:40:00.000Z",
+    });
+  });
+
+  describe("status stall threshold and retry-cycle failure clarity (2026-12-25)", () => {
+    it("waits 30 minutes before reporting stalled and reports cycle_elapsed_ms while running", () => {
+      expect(STATUS_STALLED_AFTER_MS).toBe(30 * 60_000);
+      const t0 = Date.parse("2026-12-25T17:21:49.000Z");
+      const running = beginStatusCycle(initialStatusFreshness(), t0);
+
+      // At 28 minutes (the 17:50Z report window on 2026-12-25), an active large-batch cycle is not stalled.
+      const at28m = statusFreshnessFields(running, t0 + 28 * 60_000);
+      expect(at28m).toMatchObject({
+        cycle_in_progress: true,
+        cycle_elapsed_ms: 28 * 60_000,
+        stalled: false,
+        last_failure: null,
+        previous_failure: null,
+      });
+
+      // Genuine hangs past 30 minutes are still flagged as stalled.
+      const at30m = statusFreshnessFields(running, t0 + 30 * 60_000);
+      expect(at30m).toMatchObject({
+        cycle_in_progress: true,
+        cycle_elapsed_ms: 30 * 60_000,
+        stalled: true,
+      });
+    });
+
+    it("clears sticky last_failure into previous_failure when a retry cycle starts, and clears both on success", async () => {
+      const tSuccess = Date.parse("2026-12-25T16:45:41.000Z");
+      const tFailStart = Date.parse("2026-12-25T17:20:40.000Z");
+      const tFailEnd = Date.parse("2026-12-25T17:20:49.000Z");
+      const tRetryStart = Date.parse("2026-12-25T17:21:49.000Z");
+      const tRetryEnd = tRetryStart + 25 * 60_000;
+
+      const published: Record<string, Record<string, unknown>>[] = [];
+      const book = new StatusBook();
+      const fields = { mode: "live", eligible: 50, skips: {}, graphqlRemaining: 4000 };
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(tSuccess);
+          const ctx = yield* makeStatusContext({
+            book,
+            mode: "live",
+            publishDocs: (docs) =>
+              Effect.sync(() => void published.push(JSON.parse(JSON.stringify(docs)) as Record<string, Record<string, unknown>>)),
+          });
+
+          // 1. Healthy baseline cycle succeeds.
+          expect(yield* publishFreshCycle(ctx, tSuccess - 60_000, tSuccess, fields)).toBe(true);
+
+          // 2. Subsequent cycle fails (e.g. transient GraphQL error at 17:20:49Z).
+          yield* TestClock.setTime(tFailStart);
+          const failExit = yield* runMonitoredCycle(
+            ctx,
+            tFailStart,
+            Effect.gen(function* () {
+              yield* TestClock.adjust(Duration.millis(tFailEnd - tFailStart));
+              return yield* Effect.fail(new Error("transient graphql"));
+            }),
+          );
+          expect(Exit.isFailure(failExit)).toBe(true);
+          const failedDoc = published.at(-1)!["status.json"]!;
+          expect(failedDoc).toMatchObject({
+            cycle_in_progress: false,
+            cycle_elapsed_ms: null,
+            stalled: false,
+            stale: true,
+            last_failure: {
+              at: new Date(tFailEnd).toISOString(),
+              started_at: new Date(tFailStart).toISOString(),
+              error: "cycle_error",
+            },
+            previous_failure: null,
+          });
+
+          // 3. New retry cycle starts at 17:21:49Z and runs for 25 minutes: last_failure clears immediately,
+          //    previous_failure preserves the earlier failure context, and stalled stays false.
+          yield* TestClock.setTime(tRetryStart);
+          const retryFiber = yield* Effect.forkChild(
+            runMonitoredCycle(ctx, tRetryStart, Effect.sleep(Duration.minutes(25)).pipe(Effect.as("ok"))),
+          );
+          yield* Effect.yieldNow;
+          const retryStartDoc = published.at(-1)!["status.json"]!;
+          expect(retryStartDoc).toMatchObject({
+            cycle_in_progress: true,
+            cycle_elapsed_ms: 0,
+            stalled: false,
+            stale: true,
+            last_failure: null,
+            previous_failure: {
+              at: new Date(tFailEnd).toISOString(),
+              started_at: new Date(tFailStart).toISOString(),
+              error: "cycle_error",
+            },
+          });
+
+          yield* TestClock.adjust(Duration.minutes(20));
+          const midRetryDoc = published.at(-1)!["status.json"]!;
+          expect(midRetryDoc).toMatchObject({
+            cycle_in_progress: true,
+            cycle_elapsed_ms: 20 * 60_000,
+            stalled: false,
+            stale: true,
+            last_failure: null,
+            previous_failure: {
+              at: new Date(tFailEnd).toISOString(),
+              started_at: new Date(tFailStart).toISOString(),
+              error: "cycle_error",
+            },
+          });
+
+          yield* TestClock.adjust(Duration.minutes(5));
+          const retryExit = yield* Fiber.join(retryFiber);
+          expect(Exit.isSuccess(retryExit)).toBe(true);
+
+          // 4. Fresh publish after the retry succeeds clears both last_failure and previous_failure.
+          yield* TestClock.setTime(tRetryEnd);
+          expect(yield* publishFreshCycle(ctx, tRetryStart, tRetryEnd, fields)).toBe(true);
+          const freshDoc = published.at(-1)!["status.json"]!;
+          expect(freshDoc).toMatchObject({
+            cycle_in_progress: false,
+            cycle_elapsed_ms: null,
+            stalled: false,
+            stale: false,
+            last_success_at: new Date(tRetryEnd).toISOString(),
+            last_failure: null,
+            previous_failure: null,
+            last_publish_failure: null,
+          });
+        }).pipe(Effect.provide(Layer.mergeAll(TestClock.layer(), Logger.layer([Logger.make(() => {})])))),
+      );
+    });
+
+    it("preserves previous_failure across an unfailed restart of beginStatusCycle and replaces it on a new failure", () => {
+      const t0 = Date.parse("2026-12-25T17:20:40.000Z");
+      const t1 = t0 + 9_000;
+      const t2 = t1 + 60_000;
+      const t3 = t2 + 120_000;
+      const t4 = t3 + 15_000;
+
+      const failed1 = failStatusCycle(initialStatusFreshness(), t0, t1, "cycle_error");
+      const retry1 = beginStatusCycle(failed1, t2);
+      const retry2 = beginStatusCycle(retry1, t3);
+      expect(statusFreshnessFields(retry2, t3 + 5_000)).toMatchObject({
+        last_failure: null,
+        previous_failure: {
+          at: new Date(t1).toISOString(),
+          started_at: new Date(t0).toISOString(),
+          error: "cycle_error",
+        },
+      });
+
+      const failed2 = failStatusCycle(retry2, t3, t4, "state_error");
+      expect(statusFreshnessFields(failed2, t4)).toMatchObject({
+        last_failure: {
+          at: new Date(t4).toISOString(),
+          started_at: new Date(t3).toISOString(),
+          error: "state_error",
+        },
+        previous_failure: null,
+      });
+    });
+  });
+
+  describe("startup Git >= 2.38 version probe (#165953)", () => {
+    it("parses standard, Apple, Windows, and prerelease git --version strings and compares against 2.38", () => {
+      expect(MIN_GIT_VERSION).toEqual({ major: 2, minor: 38 });
+      expect(parseGitVersion("git version 2.43.0\n")).toEqual({ major: 2, minor: 43, patch: 0, raw: "git version 2.43.0" });
+      expect(parseGitVersion("git version 2.39.5 (Apple Git-154)")).toEqual({
+        major: 2,
+        minor: 39,
+        patch: 5,
+        raw: "git version 2.39.5 (Apple Git-154)",
+      });
+      expect(parseGitVersion("git version 2.38.0-rc0")).toMatchObject({ major: 2, minor: 38, patch: 0 });
+      expect(parseGitVersion("git version 3.0")).toMatchObject({ major: 3, minor: 0, patch: 0 });
+      expect(parseGitVersion("not git at all")).toBeUndefined();
+
+      expect(isGitVersionSupported({ major: 2, minor: 38 })).toBe(true);
+      expect(isGitVersionSupported({ major: 2, minor: 43 })).toBe(true);
+      expect(isGitVersionSupported({ major: 3, minor: 0 })).toBe(true);
+      expect(isGitVersionSupported({ major: 2, minor: 37 })).toBe(false);
+      expect(isGitVersionSupported({ major: 1, minor: 99 })).toBe(false);
+    });
+
+    it("checkGitVersion succeeds on git >= 2.38 and fails fast with a clear diagnostic naming detected & 2.38 when older or unparseable", async () => {
+      const withGitOutput = (stdout: string) =>
+        Layer.succeed(
+          TrainGit.Service,
+          TrainGit.Service.of({
+            run: (args) => {
+              expect(args).toEqual(["--version"]);
+              return Effect.succeed({ code: 0, stdout, stderr: "" });
+            },
+          }),
+        );
+
+      const ok = await Effect.runPromise(TrainGit.checkGitVersion().pipe(Effect.provide(withGitOutput("git version 2.43.0\n"))));
+      expect(ok).toMatchObject({ major: 2, minor: 43, patch: 0 });
+
+      const oldExit = await Effect.runPromiseExit(
+        TrainGit.checkGitVersion().pipe(Effect.provide(withGitOutput("git version 2.34.1\n"))),
+      );
+      expect(Exit.isFailure(oldExit)).toBe(true);
+      if (Exit.isFailure(oldExit)) {
+        const err = Result.getOrUndefined(Cause.findError(oldExit.cause));
+        expect(err).toBeInstanceOf(GitVersionError);
+        expect(err?.message).toContain("2.34.1");
+        expect(err?.message).toContain("2.38");
+        expect(daemonExitLine(oldExit)).toMatchObject({
+          level: "error",
+          msg: "train.startup-failed",
+          cause: expect.stringMatching(/2\.34\.1.*2\.38/),
+        });
+      }
+
+      const badExit = await Effect.runPromiseExit(
+        TrainGit.checkGitVersion().pipe(Effect.provide(withGitOutput("weird output\n"))),
+      );
+      expect(Exit.isFailure(badExit)).toBe(true);
+      if (Exit.isFailure(badExit)) {
+        const err = Result.getOrUndefined(Cause.findError(badExit.cause));
+        expect(err).toBeInstanceOf(GitVersionError);
+        expect(err?.message).toContain("2.38");
+      }
+    });
+  });
+
+  describe("train host missing-gate hygiene backstop", () => {
+    it("invokes hygiene asynchronously with bounded concurrency, respects GraphQL headroom & cooldowns, and stops on 429", async () => {
+      const sent: { headers: Record<string, string>; body: ReturnType<typeof trainPrGateEvent> }[] = [];
+      let active = 0;
+      let peak = 0;
+      let throttleAt = Infinity;
+      const aws = TrainAws.make({
+        region: "us-east-1",
+        request: (_svc, _url, _method, headers, body) =>
+          Effect.gen(function* () {
+            active++;
+            peak = Math.max(peak, active);
+            try {
+              yield* Effect.sleep(Duration.millis(5));
+              const parsed = JSON.parse(body) as ReturnType<typeof trainPrGateEvent>;
+              if (sent.length >= throttleAt) return { status: 429, text: "TooManyRequestsException" };
+              sent.push({ headers, body: parsed });
+              return { status: 202, text: "" };
+            } finally {
+              active--;
+            }
+          }),
+      });
+
+      const trigger = makeMissingGateBackstop({
+        aws,
+        hygieneFunctionName: "shrincs-review-hygiene",
+        contentRepo: "example/review",
+        minGraphqlRemaining: 3000,
+        limit: 10,
+      });
+
+      const nowMs = Date.parse("2026-12-20T12:20:00Z");
+      const oldAt = "2026-12-20T12:00:00Z";
+      const makeVerdict = (n: number) =>
+        [
+          n,
+          {
+            ok: false as const,
+            number: n,
+            skip: "gate-missing" as const,
+            missingGate: {
+              number: n,
+              headOid: String(n).padStart(40, "a"),
+              headRef: `t/TASK-1/${n}`,
+              baseRef: "main",
+              updatedAt: oldAt,
+            },
+          },
+        ] as const;
+
+      const verdicts = Array.from({ length: 6 }, (_, i) => makeVerdict(i + 1));
+
+      // Below GraphQL headroom floor: triggers nothing.
+      const skippedLowBudget = await Effect.runPromise(
+        trigger(verdicts, nowMs, 2500).pipe(Effect.provide(Logger.layer([Logger.make(() => {})]))),
+      );
+      expect(skippedLowBudget).toBe(0);
+      expect(sent).toHaveLength(0);
+
+      // Healthy GraphQL budget: triggers all 6 with async InvocationType=Event and bounded concurrency.
+      const triggered = await Effect.runPromise(
+        Effect.gen(function* () {
+          const fiber = yield* Effect.forkChild(trigger(verdicts, nowMs, 4000));
+          for (let i = 0; i < 10; i++) yield* TestClock.adjust(Duration.millis(5));
+          return yield* Fiber.join(fiber);
+        }).pipe(Effect.provide(Layer.mergeAll(TestClock.layer(), Logger.layer([Logger.make(() => {})])))),
+      );
+      expect(triggered).toBe(6);
+      expect(peak).toBeLessThanOrEqual(MISSING_GATE_BACKSTOP_CONCURRENCY);
+      expect(sent[0]!.headers["x-amz-invocation-type"]).toBe("Event");
+      expect(sent[0]!.body).toMatchObject({
+        kind: "pull_request.synchronize",
+        repo: "example/review",
+        pr: { number: 1, head_sha: String(1).padStart(40, "a"), state: "open" },
+      });
+
+      // Immediately repeating the same heads stays inside cooldown (0 triggers).
+      const repeated = await Effect.runPromise(
+        trigger(verdicts, nowMs + 60_000, 4000).pipe(Effect.provide(Logger.layer([Logger.make(() => {})]))),
+      );
+      expect(repeated).toBe(0);
+
+      // On HTTP 429 throttling, stops dispatching new items cleanly without failing.
+      sent.length = 0;
+      throttleAt = 1;
+      const moreVerdicts = [makeVerdict(10), makeVerdict(11), makeVerdict(12), makeVerdict(13)];
+      const throttledTrigger = makeMissingGateBackstop({
+        aws,
+        hygieneFunctionName: "shrincs-review-hygiene",
+        contentRepo: "example/review",
+        concurrency: 1,
+      });
+      const triggeredBeforeThrottle = await Effect.runPromise(
+        Effect.gen(function* () {
+          const fiber = yield* Effect.forkChild(throttledTrigger(moreVerdicts, nowMs, 4000));
+          for (let i = 0; i < 10; i++) yield* TestClock.adjust(Duration.millis(5));
+          return yield* Fiber.join(fiber);
+        }).pipe(Effect.provide(Layer.mergeAll(TestClock.layer(), Logger.layer([Logger.make(() => {})])))),
+      );
+      expect(triggeredBeforeThrottle).toBe(1);
     });
   });
 });

@@ -1,5 +1,6 @@
 //! Descriptive projections of merged evidence. Nothing here grants acceptance, changes credit or executes attachments.
 //! Mirrors checker/src/research-evidence.ts.
+use crate::checker::packed_json::Json;
 use super::{
     derive::{DeriveContext, FindingOutcome, NodeAssessment, by_subject, derive_node_assessment, is_amnesty_promoted_graveyard, review_round},
     model::{EVIDENCE_METHODS, FindingBundle, RecordFile, RepoContent}, schema::GRAVEYARD_REASONS, text::locale_cmp,
@@ -7,10 +8,9 @@ use super::{
 use crate::{js, util::Res};
 use indexmap::IndexMap;
 use serde::Serialize;
-use serde_json::Value;
 use std::{collections::{HashMap, HashSet}, sync::Arc};
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NarrowerClaim {
     pub review_id: String,
     /// Reviewer text. Envelope before sending to an agent.
@@ -26,7 +26,7 @@ pub struct MethodResultCounts {
 }
 
 /// An absent field is left out. The order of the fields is that of the JSON.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ResearchEvidence {
     /// "accepted" | "pending" | "closed" | "reported" | "verified" | "disputed" | "superseded"
     pub group: &'static str,
@@ -90,10 +90,10 @@ pub fn finding_evidence(bundle: &FindingBundle, outcome: Option<&FindingOutcome>
             continue;
         }
         attempts.insert(r.str("reproduction"));
-        for receipt in r.get("evidence_receipts").and_then(Value::as_array).into_iter().flatten() {
-            let Some(method) = receipt.get("method").and_then(Value::as_str) else { continue };
+        for receipt in r.get("evidence_receipts").and_then(Json::as_array).into_iter().flatten() {
+            let Some(method) = receipt.get("method").and_then(Json::as_str) else { continue };
             methods.insert(method);
-            let Some(result) = receipt.get("result").and_then(Value::as_str) else { continue };
+            let Some(result) = receipt.get("result").and_then(Json::as_str) else { continue };
             let Some(method_index) = EVIDENCE_METHODS.iter().position(|m| *m == method) else { continue };
             let result_index = match result {
                 "supports" => 0,
@@ -175,18 +175,18 @@ mod tests {
     use super::*;
     use crate::checker::derive::CountedReview;
 
-    fn receipts(items: &[(&str, &str)]) -> Value {
-        Value::Array(items.iter().map(|(method, result)| serde_json::json!({ "method": method, "result": result })).collect())
+    fn receipts(items: &[(&str, &str)]) -> serde_json::Value {
+        serde_json::Value::Array(items.iter().map(|(method, result)| serde_json::json!({ "method": method, "result": result })).collect())
     }
 
-    fn review(id: &str, round: i64, reproduction: &str, evidence_receipts: Value) -> Arc<RecordFile> {
+    fn review(id: &str, round: i64, reproduction: &str, evidence_receipts: serde_json::Value) -> Arc<RecordFile> {
         Arc::new(RecordFile {
             path: format!("findings/FND-000001/reviews/{id}.md"),
-            body: String::new(),
+            body: "".into(),
             data: serde_json::json!({
                 "id": id, "type": "review", "subject": "FND-000001", "review_round": round,
                 "reproduction": reproduction, "verdict": "valid", "evidence_receipts": evidence_receipts,
-            }),
+            }).into(),
         })
     }
 
@@ -195,8 +195,8 @@ mod tests {
             dir: "findings/FND-000001".into(),
             finding: Arc::new(RecordFile {
                 path: "findings/FND-000001/finding.md".into(),
-                body: String::new(),
-                data: serde_json::json!({ "id": "FND-000001", "type": "finding" }),
+                body: "".into(),
+                data: serde_json::json!({ "id": "FND-000001", "type": "finding" }).into(),
             }),
             reviews,
             decisions: vec![],
@@ -268,11 +268,11 @@ mod tests {
         let repo = RepoContent::default();
         let entry = RecordFile {
             path: "graveyard/GRV-000001.md".into(),
-            body: String::new(),
+            body: "".into(),
             data: serde_json::json!({
                 "id": "GRV-000001", "type": "graveyard", "kind": "null-result", "subject": "SPC-root", "reason_code": "claim-survived",
                 "evidence_receipts": [{ "method": "source", "result": "supports" }],
-            }),
+            }).into(),
         };
         let evidence = GraveyardEvidence::of(&repo, None, None).evidence(&entry, Some("accepted")).unwrap();
         let value = serde_json::to_value(&evidence).unwrap();

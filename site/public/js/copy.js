@@ -16,6 +16,11 @@
       var target = document.getElementById(btn.getAttribute("data-copy-target"));
       var status = document.getElementById(btn.getAttribute("data-copy-status"));
       if (!target) return;
+      if (!btn.getAttribute("aria-label")) {
+        var idle = btn.querySelector(".label-idle");
+        var idleText = idle && idle.textContent ? idle.textContent.trim() : "";
+        if (idleText) btn.setAttribute("aria-label", idleText);
+      }
       btn.hidden = false;
       btn.addEventListener("click", function () {
         var text = target.textContent.trim();

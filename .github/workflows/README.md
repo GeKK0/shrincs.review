@@ -9,6 +9,7 @@ All hosted workflows use only the read-only `GITHUB_TOKEN`. There are no Actions
 | `site.yml` | `push` to `main` touching site templates, builder, policy/config, or dependencies (`site/**`, `policy/**`, `config/**`, `checker/**`, `package.json`, `bun.lock`, `scripts/site/**`, snapshot/archive limit scripts, `site.yml`); `workflow_dispatch`; every 4 hours (`23 */4 * * *`) when enabled (both jobs require `main`). Records reach the static site with the scheduled build while `/board/` and `/leaderboards/` hydrate live from the API | `build` (read-only, uploads `site.tgz` with 1-day retention), `site-publish` (runs no repo code; attests `site.tgz` and updates the rolling `site-current` release) |
 | `site-freshness.yml` | Every 30 minutes (`15,45 * * * *`) when enabled; `workflow_dispatch` on `main` | Single job checking live `/api/v1/board`, `/api/v1/leaderboards`, and `/api/v1/leaderboards/overall/all` freshness (<=15 minutes) and published `/board/` and `/leaderboards/` static fallback HTML (<=4.5 hours, hydration markers, and live API `ledger_max_seq` not behind static HTML); no checkout or token permissions. |
 | `issue-hygiene-guard.yml` | Hourly (`0 * * * *`); `workflow_dispatch` on `main` | `enforce` (sparse checkout on free `ubuntu-24.04`, `issues: write` only) backstops issue and comment hygiene. |
+| `limits.yml` | Daily (`47 5 * * *`); `workflow_dispatch` on `main`. Never a pull request, merge-group or push check | `report` (sparse checkout on free `ubuntu-24.04`; `actions: read` only, to list runs and read site build logs) measures use against the limits in `scripts/ops/limits-register.json` and fails when one is at 70% used or under 14 days from its cap and not acknowledged. See [Limits register](#limits-register). |
 
 ## Record-only PRs
 
@@ -200,3 +201,96 @@ attested run before dispatching again. An empty release is accepted for bootstra
 **Private repo:** Artifact Attestations on a private repository need GitHub Enterprise Cloud. Without it
 `site-publish` fails before the public flip; use the operator-only fallback `scripts/site/deploy-manual.sh` (it skips
 attestation) until then.
+
+## Limits register
+
+`scripts/ops/limits-register.json` lists the fixed size, count and time limits that the corpus grows toward: the site
+archive, the repository tarball as the Lambdas and content sync read it, the time content sync allows for its
+download, and the Task API's memory. Each entry names the file and the exact text of the constant, what stops when
+the limit is reached, and whether the number can simply be raised. Between 2026-12-13 and 2026-12-27 limits of this
+kind were reached six times in production before anyone knew they were close: nothing listed them or said how far
+away the next one was.
+
+`limits.yml` runs `scripts/ops/limits-report.ts` once a day. The report:
+
+- measures use from public data only: GitHub's tarball of `main` (counted as it streams, never stored), the
+  `site.tgz limits check:` line in the newest `site.yml` build log that has one, and one GET of
+  `/api/v1/status/live`;
+- takes growth a day from a second measurement about three days older, so it keeps nothing between runs. For the
+  tarball that is the tip `main` had then: the head of the newest `ci.yml` push run from before that time. (It is
+  not the newest commit by date. That is usually a pull request commit, and its tree is an older `main`.) For the
+  site archive it is the newest build log from before that time that has the line. A build that failed before its
+  limit check has no line; the report sees that in the run's list of steps and does not open its log;
+- gives straight-line estimates, not promises. A burst inside the three days (a seeding wave, a backlog merged at
+  once) raises growth and brings the dates forward. A one-time drop (a better compression level, pages no longer
+  built) makes growth negative, and for the next three days the row says "not growing". That is the drop, not the
+  end of growth: read the row again once both measurements are from after the change;
+- prints one table to the log and the job summary: cap, use, percent used, growth a day, days to the cap with its
+  date, and the current `file:line` of the constant;
+- fails when a limit is at 70% used or more, or under 14 days from its cap, or when something could not be measured.
+  An acknowledged limit (below) is reported and does not fail the run.
+  The two thresholds and the three days are the `flag` values in the register.
+
+**A failed `limits` run is the warning, not a broken job.** The "Flagged" list in the job summary says what stops at
+each flagged limit and whether its constant can be raised. The run passes again once use is under both thresholds.
+A run also fails when a source could not be measured; the heading "Could not be measured today" then names the
+source and the reason. It can run late if the Actions scheduler is delayed.
+
+**Acknowledging a flag.** A limit that is known to be close would otherwise fail every run, and a run that always fails
+cannot show a new flag. Add `acknowledged` to its entry in the register, by pull request:
+
+```json
+"acknowledged": { "up_to_percent": 80, "until": "2027-01-12", "reason": "What is being done about it." }
+```
+
+The limit stays flagged in the table, moves to "Flagged and acknowledged" in the summary, and is annotated as a warning
+instead of an error. The run fails for it again when use goes above `up_to_percent`, when the day `until` (UTC) is over,
+or when the limit is past its cap; the flag then says which. Set `up_to_percent` a little above today's use, so faster
+growth than expected is heard. An acknowledgement covers one limit and never a source that could not be measured. When
+the limit is no longer flagged, a note under the table says the acknowledgement can be removed.
+
+**Who hears about a failed run.** GitHub sends the notifications of a scheduled workflow to one account only: the one
+that created it or last changed its `cron` line, or, if the workflow was disabled and enabled again since, the one
+that enabled it. That account's notification settings decide whether it gets mail and whether for failed runs only.
+Everyone else sees the failure in the Actions tab, under `limits`. A maintainer who wants the notifications disables
+and re-enables the workflow there.
+
+When the newest site builds failed or were cancelled before their limit check, the site rows show the last figures
+that exist and a note says from when. A build cut by `timeout-minutes` ends as cancelled; the report counts every
+cancelled build this way and opens none of their logs. A skipped run is not a build and does not count. After more
+than a day of that, the run fails with the site under "Could not be measured today". The same heading names the site
+when older builds exist and none has the line, so a missing growth figure is never silent.
+
+It is not a pull request check, on purpose: use follows the size of the corpus, so as a merge check it would fail
+after a productive day and block the change that fixes it.
+
+What it does not measure: Lambda memory and the host disks are registered with their caps, but their use is not
+public and the job holds no cloud credentials, so the report lists them under "Registered, not measured by this job".
+The Task API's memory is one sample a day, so it has a percent used and no growth figure. The row uses the process's
+peak since it started, which a restart resets; `MemoryMax` applies to the cgroup, whose peak also counts page cache,
+and the note under the table prints both. The content-sync download time is an estimate: the tarball's size divided
+by one observed download speed (the entry's `estimate` says which).
+The row for the bytes the gate keeps counts every file in the tarball. The gate skips files over 20 MiB, so it keeps
+at most that much.
+
+`actions: read` is the job's only permission beyond `contents: read`. It lists runs of `site.yml` and `ci.yml` and
+downloads site build logs. The compressed size of the published archive is also public as the `site-current` release
+file, but only the log has the unpacked bytes, the file count, the size three days earlier, and the size of a build
+that failed its limit check and was never published.
+
+**Changing a registered constant.** `scripts/test/limits-register.test.ts` fails when a constant named in the
+register changes, moves to another file or is removed. Update the entry's `text`, `value` and `cap` in the same pull
+request. The register stores no line numbers, because a line number changes with every edit above it;
+`bun scripts/ops/limits-report.ts --list` prints the current `file:line` of every cap and uses no network.
+
+**Changing `site.yml` or `ci.yml`.** The report finds the site build by its job name, `build`, and opens a log only
+when the step `verify site.tgz fits site-deployer limits` ran. It finds the older tip of `main` among the push runs
+of `ci.yml`. The same test fails when that job gets a `name:` or a matrix, when the step is renamed, or when `ci.yml`
+no longer runs on every push to `main`.
+
+**Adding a limit.** Add an entry to the register. If it names a file the register did not name before, add that file
+to the sparse checkout in `limits.yml`; the same test checks that the two lists match. The script imports Node
+built-ins only, so the job installs nothing.
+
+To run the report by hand: `bun scripts/ops/limits-report.ts`. Reading the site build log needs a token with Actions
+read access in `GITHUB_TOKEN`; without one the site archive rows are reported as not measured.

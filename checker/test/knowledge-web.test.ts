@@ -434,7 +434,12 @@ describe("Graveyard upgrade guardrail amnesty & Merkle staleness", () => {
     expect(kctx.total_holds).toBe(1);
 
     // Uncovered target must fall back to atlas_map instead of blind topic_synthesis (#37199).
-    const uncoveredCtx = buildLeaseKnowledgeContext(atlas, {
+    const uncoveredNode = spcRec("uncovered-target", { id: "SPC-uncovered-target", baseline: "R1" });
+    const atlasWithUncovered = buildKnowledgeAtlas(
+      minimalRepo({ findings: [fCore], graveyard: [grvLib, grvCore], nodes: [...minimalRepo().nodes, uncoveredNode] }),
+      { policy },
+    );
+    const uncoveredCtx = buildLeaseKnowledgeContext(atlasWithUncovered, {
       taskId: "TASK-000099",
       targets: ["SPC-uncovered-target"],
       pins: ["PIN-R1-bip"],
@@ -929,5 +934,258 @@ describe("Graveyard upgrade guardrail amnesty & Merkle staleness", () => {
       "PRF-fxmss-bound",
     ]);
     expect(kctx.graph_nodes.map((n) => n.id)).not.toContain("SPC-two-hop");
+  });
+
+  it("aggregates multi-target open tasks across every matching topic while counting each task once per stratum (#183138)", () => {
+    const impWallet = rec("graph/implementations/IMP-impl-flockroot.md", common("IMP-impl-flockroot", "implementation", {
+      baseline: "R1",
+      pins: [{ pin: "PIN-R1-impl-flockroot", path: "src/signer.rs", blob: BLOB }],
+    }) as never);
+    const existingOnCod = makeGraveyard("GRV-010001", {
+      subject: "COD-flockroot-signer",
+      pins: [{ pin: "PIN-R1-impl-flockroot", path: "src/signer.rs", blob: BLOB }],
+    });
+    const multiTargetTask = rec("tasks/TASK-010001.md", {
+      ...(common("TASK-010001", "task") as unknown as CommonFrontMatter),
+      type: "task",
+      kind: "lead-research",
+      targets: ["IMP-impl-flockroot", "COD-flockroot-signer"],
+      skill_track: "engineering",
+      min_tier: "T1",
+      tools_needed: ["none"],
+      slots: 1,
+      priority: 10,
+      points_basis: "by-outcome",
+      scope: "Check flockroot signer state.",
+      deliverable: "PR",
+      source: "maintainer",
+      created_by_pr: "seed",
+      scope_author_maintainer: false,
+    });
+    const repo = minimalRepo({
+      nodes: [...minimalRepo().nodes, impWallet],
+      graveyard: [existingOnCod],
+      tasks: [multiTargetTask as never],
+    });
+    const atlas = buildKnowledgeAtlas(repo, { policy });
+    const impTopic = atlas.topics.get("TOP-auto-auxiliary-apps-imp-impl-flockroot")!;
+    const codTopic = atlas.topics.get("TOP-auto-auxiliary-apps-cod-flockroot-signer")!;
+    expect(impTopic).toBeDefined();
+    expect(codTopic).toBeDefined();
+    expect(impTopic.open_task_ids).toEqual(["TASK-010001"]);
+    expect(impTopic.counts.tasks_open).toBe(1);
+    expect(codTopic.open_task_ids).toEqual(["TASK-010001"]);
+    expect(codTopic.counts.tasks_open).toBe(1);
+    expect(codTopic.task_ids).toEqual(["TASK-010001"]);
+    expect(codTopic.counts.tasks).toBe(1);
+    // Stratum-level count stays deduplicated (1 task, not 2).
+    expect(atlas.strata["auxiliary-apps"].counts.tasks).toBe(1);
+  });
+
+  it("filters unindexed ASK-* subjects out of recommended_mcp_calls and mcp_curl_example (#172749)", () => {
+    const atlas = buildKnowledgeAtlas(minimalRepo(), { policy });
+    const kctx = buildLeaseKnowledgeContext(atlas, {
+      taskId: "TASK-900501",
+      targets: [],
+      pins: [],
+      subject: "ASK-016503#question",
+      siteOrigin: "https://shrincs.review",
+    }, "BND") as {
+      mcp_curl_example: string;
+      recommended_mcp_calls: { tool: string; args: Record<string, unknown> }[];
+    };
+    const calls = kctx.recommended_mcp_calls;
+    expect(calls.some((c) => c.tool === "context_pack")).toBe(false);
+    expect(calls.find((c) => c.tool === "lineage_tree")).toEqual({
+      tool: "lineage_tree",
+      args: { id: "TASK-900501" },
+    });
+    expect(JSON.stringify(calls)).not.toContain("ASK-016503");
+    expect(kctx.mcp_curl_example).not.toContain("ASK-016503");
+    expect(kctx.mcp_curl_example).toContain('"question":"core-protocol"');
+  });
+
+  it("recognizes additive PIN-EXT-* campaign pins on numbered-baseline records and deduplicates pin_comparison with lines/symbol", () => {
+    const extPin = pinRec("ext-openssl-ecc", {
+      id: "PIN-EXT-ext-openssl-ecc",
+      key: "ext-openssl-ecc",
+      baseline: "EXT",
+      repo: "openssl/openssl",
+      commit: "a".repeat(40),
+      paths: { "crypto/ec/ec_mult.c": BLOB },
+    });
+    const extFinding = makeBundle("FND-000501", {
+      baseline: "R1",
+      targets: ["SPC-fxmss"],
+      pins: [
+        { pin: "PIN-EXT-ext-openssl-ecc", path: "crypto/ec/ec_mult.c", blob: BLOB, lines: "10-20", symbol: "ec_wNAF_mul" },
+        { pin: "PIN-EXT-ext-openssl-ecc", path: "crypto/ec/ec_mult.c", blob: BLOB, lines: "10-20", symbol: "ec_wNAF_mul" },
+        { pin: "PIN-EXT-ext-openssl-ecc", path: "crypto/ec/ec_mult.c", blob: BLOB, lines: "40-55" },
+      ],
+    });
+    const repo = minimalRepo({ pins: [...minimalRepo().pins, extPin], findings: [extFinding] });
+    const atlas = buildKnowledgeAtlas(repo, { policy });
+
+    const cmp = compareSourcePin(atlas, { pin: "PIN-EXT-ext-openssl-ecc", path: "crypto/ec/ec_mult.c", blob: BLOB, lines: "10-20" }, "R1");
+    expect(cmp).toEqual({
+      pin: "PIN-EXT-ext-openssl-ecc",
+      path: "crypto/ec/ec_mult.c",
+      current_pin: "PIN-EXT-ext-openssl-ecc",
+      compatibility: "exact",
+      lines: "10-20",
+    });
+
+    const kctx = buildLeaseKnowledgeContext(atlas, {
+      taskId: "TASK-900601",
+      targets: ["SPC-fxmss"],
+      pins: ["PIN-EXT-ext-openssl-ecc"],
+      siteOrigin: "https://shrincs.review",
+    }, "BND") as {
+      prior_breaks: {
+        id: string;
+        pins_total: number;
+        pin_comparison: { pin: string; current_pin: string | null; compatibility: string; lines?: string; symbol?: unknown }[];
+      }[];
+    };
+    const fBreak = kctx.prior_breaks.find((b) => b.id === "FND-000501")!;
+    expect(fBreak.pins_total).toBe(3);
+    expect(fBreak.pin_comparison).toHaveLength(2);
+    expect(fBreak.pin_comparison[0]).toMatchObject({
+      pin: "PIN-EXT-ext-openssl-ecc",
+      current_pin: "PIN-EXT-ext-openssl-ecc",
+      compatibility: "exact",
+      lines: "10-20",
+    });
+    expect(isEnvelope(fBreak.pin_comparison[0]!.symbol)).toBe(true);
+    expect(fBreak.pin_comparison[1]).toMatchObject({
+      pin: "PIN-EXT-ext-openssl-ecc",
+      current_pin: "PIN-EXT-ext-openssl-ecc",
+      compatibility: "exact",
+      lines: "40-55",
+    });
+  });
+
+  it("resolves synthetic-task stratum from target metadata, retains multi-stratum topics, uses taskTitle/taskScope relevance, ranks prior_breaks, and surfaces synthetic upstream lineage", () => {
+    const impNode = rec("graph/implementations/IMP-net-node.md", common("IMP-net-node", "implementation", {
+      baseline: "R1",
+      pins: [{ pin: "PIN-R1-net-node", path: "src/script/interpreter.cpp", blob: BLOB }],
+    }) as never);
+    const parentTask = rec("tasks/TASK-000700.md", {
+      ...(common("TASK-000700", "task") as unknown as CommonFrontMatter),
+      type: "task",
+      kind: "area-review",
+      targets: ["COD-net-node-p2mr-witness"],
+      skill_track: "engineering",
+      min_tier: "T1",
+      tools_needed: ["none"],
+      slots: 1,
+      priority: 10,
+      points_basis: "by-outcome",
+      scope: "Parent task scope",
+      deliverable: "PR",
+      source: "maintainer",
+      created_by_pr: "seed",
+      scope_author_maintainer: false,
+    });
+    const fAcceptedSpecific: FindingBundle = {
+      ...makeBundle("FND-000701", {
+        title: "EvalChecksigP2MR fails witness size check",
+        summary: "Witness budget mismatch.",
+        claimed_severity: "high",
+        targets: ["COD-net-node-p2mr-witness"],
+        pins: [{ pin: "PIN-R1-net-node", path: "src/script/interpreter.cpp", blob: BLOB }],
+      }),
+      decisions: [
+        rec("findings/FND-000701/decisions/DEC-000701.md", {
+          ...common("DEC-000701", "decision", { authors: [1] }),
+          subject: "FND-000701",
+          kind: "acceptance",
+          outcome: "accepted",
+          verified_severity: "high",
+          reason: "Accepted.",
+        } as never),
+      ],
+    };
+    const fPendingSpecific = makeBundle("FND-000702", {
+      title: "Unrelated witness check",
+      summary: "Pending.",
+      claimed_severity: "critical",
+      targets: ["COD-net-node-p2mr-witness"],
+      pins: [{ pin: "PIN-R1-net-node", path: "src/script/interpreter.cpp", blob: BLOB }],
+    });
+    const fBroadImp: FindingBundle = {
+      ...makeBundle("FND-000703", {
+        title: "Broad IMP-net-node note",
+        summary: "Only on umbrella IMP.",
+        claimed_severity: "critical",
+        targets: ["IMP-net-node"],
+        pins: [{ pin: "PIN-R1-net-node", path: "src/script/interpreter.cpp", blob: BLOB }],
+      }),
+      decisions: [
+        rec("findings/FND-000703/decisions/DEC-000703.md", {
+          ...common("DEC-000703", "decision", { authors: [1] }),
+          subject: "FND-000703",
+          kind: "acceptance",
+          outcome: "accepted",
+          verified_severity: "critical",
+          reason: "Accepted.",
+        } as never),
+      ],
+    };
+    const gUnrelated = makeGraveyard("GRV-000701", {
+      title: "Unrelated check on witness",
+      subject: "COD-net-node-p2mr-witness",
+      pins: [{ pin: "PIN-R1-net-node", path: "src/script/interpreter.cpp", blob: BLOB }],
+      created: "2026-12-16",
+    });
+    const gRelevant = makeGraveyard("GRV-000702", {
+      title: "Verified EvalChecksigP2MR sighash invariant",
+      subject: "COD-net-node-p2mr-witness",
+      pins: [{ pin: "PIN-R1-net-node", path: "src/script/interpreter.cpp", blob: BLOB }],
+      created: "2026-12-10",
+    });
+    const gSpec = makeGraveyard("GRV-000703", {
+      title: "FXMSS leaf check",
+      subject: "SPC-fxmss",
+      created: "2026-12-15",
+    });
+    const repo = minimalRepo({
+      nodes: [...minimalRepo().nodes, impNode],
+      tasks: [parentTask as never],
+      findings: [fAcceptedSpecific, fPendingSpecific, fBroadImp],
+      graveyard: [gUnrelated, gRelevant, gSpec],
+    });
+    const atlas = buildKnowledgeAtlas(repo, { policy });
+    const kctx = buildLeaseKnowledgeContext(atlas, {
+      taskId: "TASK-900777",
+      targets: ["COD-net-node-p2mr-witness", "IMP-net-node", "SPC-fxmss"],
+      pins: [],
+      subject: "FND-000701#follow-up",
+      parentTask: "TASK-000700",
+      taskTitle: "Verify EvalChecksigP2MR witness budget",
+      taskScope: "Check EvalChecksigP2MR sighash invariant against spec.",
+      siteOrigin: "https://shrincs.review",
+    }, "BND") as {
+      stratum: string;
+      topics: { id: string }[];
+      prior_breaks: { id: string }[];
+      prior_holds: { id: string }[];
+      upstream_lineage: { from: string; relation: string }[];
+    };
+
+    // Synthetic task resolves stratum from known COD-net-node-p2mr-witness node metadata (not default core-protocol).
+    expect(kctx.stratum).toBe("core-consensus");
+    // Retains valid topics across strata (both core-consensus and core-protocol SPC-fxmss topic).
+    expect(kctx.topics.some((t) => atlas.topics.get(t.id)?.stratum === "core-consensus" && t.id.startsWith("TOP-auto-core-consensus-"))).toBe(true);
+    expect(kctx.topics.some((t) => atlas.topics.get(t.id)?.stratum === "core-protocol" && t.id.startsWith("TOP-auto-core-protocol-"))).toBe(true);
+    // prior_breaks ranks linked/specific accepted FND-000701 ahead of pending FND-000702 ahead of broad IMP-only FND-000703.
+    expect(kctx.prior_breaks.map((b) => b.id).slice(0, 3)).toEqual(["FND-000701", "FND-000702", "FND-000703"]);
+    // prior_holds uses taskTitle/taskScope identifier relevance so GRV-000702 beats newer unrelated GRV-000701.
+    expect(kctx.prior_holds[0]?.id).toBe("GRV-000702");
+    // Synthetic task upstream_lineage includes parentTask and subject provenance.
+    expect(kctx.upstream_lineage).toEqual([
+      { from: "TASK-000700", relation: "parent-task" },
+      { from: "FND-000701", relation: "related-ticket" },
+    ]);
   });
 });

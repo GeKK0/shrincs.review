@@ -169,7 +169,7 @@ describe("verifyLeasePatientlyEffect (TestClock)", () => {
 });
 
 describe("queue-attempt Effect workflows (TestClock)", () => {
-  it("enforces exact 660 s lease expiry via TestClock and fences the expired owner's release", async () => {
+  it("enforces exact 960 s lease expiry via TestClock and fences the expired owner's release", async () => {
     const cp = checkpoint();
 
     await runWithTestClock(Effect.gen(function* () {
@@ -178,7 +178,7 @@ describe("queue-attempt Effect workflows (TestClock)", () => {
       expect(lease).toBeDefined();
 
       // 1 ms before expiry: lease is still owned and blocks replacement
-      yield* TestClock.adjust(659_999);
+      yield* TestClock.adjust(959_999);
       expect(yield* Effect.promise(() => lease!.current())).toBe(true);
       const blocked = yield* Effect.exit(reserveQueueAttemptEffect(cp, sha, first));
       expect(Exit.isFailure(blocked)).toBe(true);
@@ -186,7 +186,7 @@ describe("queue-attempt Effect workflows (TestClock)", () => {
         expect((Cause.squash(blocked.cause) as Error).message).toContain("already being verified");
       }
 
-      // At exact 660_000 ms: expired, replacement succeeds, old owner's release is fenced
+      // At exact 960_000 ms: expired, replacement succeeds, old owner's release is fenced
       yield* TestClock.adjust(1);
       expect(yield* Effect.promise(() => lease!.current())).toBe(false);
       const replacement = yield* reserveQueueAttemptEffect(cp, sha, first);

@@ -14,6 +14,13 @@ leaves `/dev/shm` on the admin box except into KMS.**
 | E. Prove the bypass push | scratch repo, admin box | owner | no |
 | F. Cutover | admin box, GitHub | owner | yes |
 
+## Host prerequisites
+
+- **Git >= 2.38** is required on the merge-train host because batch construction uses
+  `git merge-tree --write-tree --no-messages` (introduced in Git 2.38). At startup, `shrincs-merge-train` runs
+  `git --version` and fails fast with `train.startup-failed` (`TrainGit.VersionError`) naming the detected version
+  and minimum required version (`2.38`) if an older Git binary is installed.
+
 ## First run with the queue App (owner decision 2026-12-14)
 
 For the first run the train may use the existing **`shrincs-review-queue`** App instead of registering
@@ -121,6 +128,7 @@ merge queue like any platform PR.
 I=$(tofu -chdir=infra/envs/prod output -raw merge_train_instance_id)
 aws ssm start-session --target $I
 sudo systemctl status shrincs-merge-train shrincs-train-checker shrincs-train-firewall
+git --version # must be >= 2.38 for git merge-tree --write-tree --no-messages
 journalctl -u shrincs-merge-train -n 50 -o cat | jq -c 'select(.msg=="train.cycle")'
 sudo nft list table inet shrincs_train
 sudo -u shrincs-validate curl -m 3 https://github.com/ ; echo "exit $? (must fail)"
@@ -222,3 +230,39 @@ scope) and `shred -u /dev/shm/*`.
 **Kill switch**, fastest first: `sudo systemctl stop shrincs-merge-train` over SSM; set `TRAIN_MODE=dry-run` and
 restart; apply `merge_train_handoff = false` (record PRs go back to GitHub's queue); remove the bypass actor from
 `M-main`.
+
+## The no-push alarm
+
+`shrincs-review-merge-train-no-push` (`infra/modules/merge-train/push-alarm.tf`) mails the alerts address when the
+train has pushed nothing for 45 minutes: no `train.cycle` line with `pushed` above 0 in nine five-minute windows in a
+row. A silent log group counts as no push and alarms somewhat later, because CloudWatch first reads its older
+datapoints. It mails once and stays in ALARM until the next push. In the 48 hours to 2026-12-28 18:40Z it would have
+fired five times, on gaps of 51 to 141 minutes, and perhaps for a minute or two on two gaps of just over 45 minutes:
+each time the cycles kept failing or the train was yielding to GitHub's queue, never because nothing was waiting.
+
+Read the status document first:
+
+```sh
+curl -s https://shrincs.review/data/api/merge-train/status.json | jq '{mode, eligible, skipped, last_cycle, heartbeat_at, last_failure}'
+```
+
+- `heartbeat_at` is old: the daemon or the host is down. `systemctl status shrincs-merge-train` over SSM.
+- `last_failure` is recent: cycles are failing. The causes are the `train.cycle-failed` lines (field `cause`) in the
+  log group `/shrincs-review/merge-train`: `git fetch` killed at its limit, HTTP 502, GraphQL errors.
+- `last_cycle.held` is set: the train is yielding to GitHub's merge queue, or its GraphQL budget is low.
+- `eligible` is 0 while record PRs are open: nothing reaches the train. `skipped` says why (`gate-missing`,
+  `record-pr-missing`); then look at the gate (`shrincs-review-hygiene-timeouts`, the hygiene error alarms) and at
+  `record-pr`.
+- `eligible` is 0 and no record PR is open: a lull. The alarm returns to OK with the next push.
+
+If `main` is moving and the alarm stays in ALARM, the daemon is not shipping its log
+(`train.cloudwatch-logs-failed` in `journalctl -u shrincs-merge-train`), the filter no longer matches the line, or
+the cycles push and then fail in the steps after `git push`: such a cycle ends as `train.cycle-failed` with no
+`train.cycle` line, so its push is not counted.
+
+The alarm counts what the daemon logs as pushed. With the kill switch `TRAIN_MODE=dry-run` set on the host, the daemon
+still logs `pushed` above 0 for the batches it would have merged, so the alarm stays OK although nothing is pushed.
+`mode` in the status document says which of the two it is. The alarm itself exists only while the module's `mode` is
+`live`. Stopping the service silences the log, so the alarm mails once and stays in ALARM until the train pushes
+again. The same can follow `merge_train_handoff = false` while `mode` stays `live`: GitHub's queue then merges the
+record PRs, and the train may push little or nothing.

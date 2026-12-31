@@ -1063,3 +1063,68 @@ describe("finding mission-scope gate — Rule B2 core-library pin guard and amen
     ]);
   });
 });
+
+describe("finding mission-scope gate — Rule C2 per-pin excluded path prefixes (#146301)", () => {
+  it("rejects ext-libsecp521r1 non-consensus modules in pins[].path and title/claim/evidence while allowing core p521 paths and amendments", () => {
+    const musigPin = {
+      title: "MuSig nonce handling in secp521r1",
+      summary: "Non-consensus module issue.",
+      claim: "MuSig nonce derivation in p521 skips check.",
+      evidence: "Inspected module.",
+      targets: ["IMP-ext-libsecp521r1"],
+      pins: [{ pin: "PIN-R4-ext-libsecp521r1", path: "p521/src/modules/musig/main_impl.h", blob: "a".repeat(40) }],
+    };
+    expect(runScope(musigPin).map((i) => i.rule)).toEqual(["finding.out-of-scope-excluded-path"]);
+
+    const ecdhHeaderPin = {
+      title: "ECDH header prototype nit",
+      summary: "Non-consensus header.",
+      claim: "Prototype mismatch.",
+      evidence: "Checked header.",
+      targets: ["IMP-ext-libsecp521r1"],
+      pins: [{ pin: "PIN-R4-ext-libsecp521r1", path: "p521/include/secp521r1_ecdh.h", blob: "a".repeat(40) }],
+    };
+    expect(runScope(ecdhHeaderPin).map((i) => i.rule)).toEqual(["finding.out-of-scope-excluded-path"]);
+
+    const ecdsaTokenInEvidence = {
+      title: "ECDSA wrapper edge case",
+      summary: "Mentions excluded module in evidence.",
+      claim: "Wrapper behavior differs.",
+      evidence: "See `p521/src/modules/ecdsa_s2c/main_impl.h` lines 10-30.",
+      targets: ["IMP-ext-libsecp521r1"],
+      pins: [{ pin: "PIN-R4-ext-libsecp521r1", path: "p521/src/secp521r1.c", blob: "a".repeat(40) }],
+    };
+    expect(runScope(ecdsaTokenInEvidence).map((i) => i.rule)).toEqual(["finding.out-of-scope-excluded-path"]);
+
+    // Core consensus p521 path remains in scope.
+    const coreP521 = {
+      title: "P-521 scalar reduction boundary",
+      summary: "Core scalar arithmetic.",
+      claim: "Scalar reduction in p521/src/scalar_impl.h overflows carry.",
+      evidence: "Checked p521/src/scalar_impl.h.",
+      targets: ["IMP-ext-libsecp521r1"],
+      pins: [{ pin: "PIN-R4-ext-libsecp521r1", path: "p521/src/scalar_impl.h", blob: "a".repeat(40) }],
+    };
+    expect(runScope(coreP521)).toEqual([]);
+
+    // Amendments to pre-existing merged records stay exempt; newly introduced excluded paths are caught.
+    const musigMd = findingMd(musigPin);
+    const coreMd = findingMd(coreP521);
+    expect(
+      checkFindingMissionScope(
+        { [FND_PATH]: musigMd },
+        [{ path: FND_PATH, status: "modified", bytes: musigMd.length }],
+        policy,
+        { branch: parseBranch("a/FND-090001"), baseContents: { [FND_PATH]: musigMd } },
+      ),
+    ).toEqual([]);
+    expect(
+      checkFindingMissionScope(
+        { [FND_PATH]: musigMd },
+        [{ path: FND_PATH, status: "modified", bytes: musigMd.length }],
+        policy,
+        { branch: parseBranch("a/FND-090001"), baseContents: { [FND_PATH]: coreMd } },
+      ).map((i) => i.rule),
+    ).toEqual(["finding.out-of-scope-excluded-path"]);
+  });
+});

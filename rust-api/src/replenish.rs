@@ -11,7 +11,7 @@ use crate::mirror_feedback::mirror_learning_index;
 use crate::{
     audit::{AuditInput, append_audit},
     checker::{
-        follow_ups::{follow_up_leads, follow_up_policy, similar},
+        follow_ups::{Asked, follow_up_policy},
         knowledge_web::{DigestShardPlan, KnowledgeAtlas, WebRecordInput, compute_inputs_merkle_root, plan_digest_shards, record_content_sha256},
         locus::classify_target_id_stratum,
         model::{RecordFile, RepoContent, Stratum},
@@ -21,7 +21,7 @@ use crate::{
     context::Ctx, controls::paused_scopes, db::{Args, Db}, js, ops::{LedgerInput, post_ledger},
     tasks::{
         ANSWERABLE_KINDS, DIGEST_IMPORTED, SlotCounts, SynthSpec, Restore, TaskRow, all_slot_counts, answered_or_pending_task_ids, digest_arrived, digest_fingerprint,
-        digest_task_input_root, ensure_synthetic, live_state, published_digests, task_row, withheld_sets,
+        digest_task_input_root, ensure_synthetic, live_state, normalize_pins_for_baseline, published_digests, task_row, unique_pin_ids, withheld_sets,
     },
     util::{ApiError, Category, Ms, Object, Res, fail, invalid, not_found, parse_json, strings}, window::{backlog_count, task_window, with_placement},
 };
@@ -313,6 +313,10 @@ fn baseline_of(ctx: &Ctx) -> String {
 /// A sourcing task: plain words for the reader, project identifiers in brackets.
 fn sourcing_spec(ctx: &Ctx, pol: &ReplenishPolicy, a: &Area, round: i64) -> SynthSpec {
     let baseline = baseline_of(ctx);
+    let pins = match ctx.repo.as_deref() {
+        Some(repo) => normalize_pins_for_baseline(repo, &baseline, &a.pins),
+        None => unique_pin_ids(&a.pins),
+    };
     let per_task = js::number_text(pol.questions_per_task);
     let name = a.label.as_ref().map_or_else(|| a.place.clone(), |l| format!("\"{l}\" ({})", a.place));
     let shown = &a.existing[..a.existing.len().min(EXISTING_SHOWN)];
@@ -335,9 +339,9 @@ fn sourcing_spec(ctx: &Ctx, pol: &ReplenishPolicy, a: &Area, round: i64) -> Synt
         kind: "lead-research".into(), subject: format!("{}{SOURCING_SUFFIX}", a.id), round, slots: 1.0, min_tier: "T1".into(), track: "general".into(), targets: vec![a.id.clone()],
         // The text names what existed when the task was made; a rebuild restores it from here, not from today's tree.
         audit: object(json!({
-            "title": title, "scope": scope, "deliverable": deliverable, "targets": [a.id], "pins": a.pins, "baseline": baseline, "priority": js::num(pol.priority),
+            "title": title, "scope": scope, "deliverable": deliverable, "targets": [a.id], "pins": pins, "baseline": baseline, "priority": js::num(pol.priority),
         })),
-        pins: Some(a.pins.clone()), priority: Some(pol.priority), title, scope: Some(scope), deliverable: Some(deliverable), baseline, ..Default::default()
+        pins: Some(pins), priority: Some(pol.priority), title, scope: Some(scope), deliverable: Some(deliverable), baseline, ..Default::default()
     }
 }
 
@@ -549,8 +553,8 @@ fn plan_digests_on_reader(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<DigestPlan>
     let exact_inputs = |p: &DigestShardPlan| -> Option<(Vec<WebRecordInput>, String)> {
         let inputs = p.record_ids.iter().map(|id| {
             let fact = atlas.records.get(id)?;
-            let sha256 = if fact.sha256.is_empty() { record_content_sha256(raw.get(id.as_str())?) } else { fact.sha256.clone() };
-            Some(WebRecordInput { id: id.clone(), sha256, state: fact.state.clone(), severity: fact.severity.clone().filter(|s| !s.is_empty()) })
+            let sha256 = if fact.sha256.is_empty() { record_content_sha256(raw.get(id.as_str())?) } else { fact.sha256.to_string() };
+            Some(WebRecordInput { id: id.clone(), sha256, state: fact.state.to_string(), severity: fact.severity.filter(|s| !s.is_empty()).map(|s| s.to_string()) })
         }).collect::<Option<Vec<_>>>()?;
         let root = p.inputs_merkle_root.clone().filter(|r| !r.is_empty()).unwrap_or_else(|| compute_inputs_merkle_root(&inputs));
         Some((inputs, root))
@@ -593,7 +597,7 @@ fn plan_digests_on_reader(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<DigestPlan>
     let mut opens = vec![];
     if (active as f64) < max_open {
         plans.sort_by_key(|p| {
-            if reserved.contains_key(&p.shard_id) { 0 } else if atlas.web_freshness.get(&p.shard_id).is_some_and(|f| f.needs_refresh) { 1 } else { 2 }
+            if reserved.contains_key(&p.shard_id) { 0 } else if atlas.web_freshness.get(p.shard_id.as_str()).is_some_and(|f| f.needs_refresh) { 1 } else { 2 }
         });
         for p in &plans {
             if active as f64 >= max_open {
@@ -772,6 +776,9 @@ pub fn replenish_digests_with_reader(ctx: &Ctx, request_id: &str, reader: Option
                 Ok(res)
             }));
         }
+        // The content or policy changed since this sweep began (a content-sync import put new ones in force): the next sweep plans
+        // with them on a reader. Done here instead, on the old ones, all of it held the writer (31.6 s in one sweep, 2026-12-23).
+        return Ok(res);
     }
     let atlas = digest_atlas(ctx, repo)?;
     let setting = |k, default| ctx.policy.at(&key(k)).and_then(Value::as_f64).unwrap_or(default);
@@ -782,8 +789,8 @@ pub fn replenish_digests_with_reader(ctx: &Ctx, request_id: &str, reader: Option
     let exact_inputs = |p: &DigestShardPlan| -> Option<(Vec<WebRecordInput>, String)> {
         let inputs = p.record_ids.iter().map(|id| {
             let fact = atlas.records.get(id)?;
-            let sha256 = if fact.sha256.is_empty() { record_content_sha256(raw.get(id.as_str())?) } else { fact.sha256.clone() };
-            Some(WebRecordInput { id: id.clone(), sha256, state: fact.state.clone(), severity: fact.severity.clone().filter(|s| !s.is_empty()) })
+            let sha256 = if fact.sha256.is_empty() { record_content_sha256(raw.get(id.as_str())?) } else { fact.sha256.to_string() };
+            Some(WebRecordInput { id: id.clone(), sha256, state: fact.state.to_string(), severity: fact.severity.filter(|s| !s.is_empty()).map(|s| s.to_string()) })
         }).collect::<Option<Vec<_>>>()?;
         let root = p.inputs_merkle_root.clone().filter(|r| !r.is_empty()).unwrap_or_else(|| compute_inputs_merkle_root(&inputs));
         Some((inputs, root))
@@ -827,7 +834,7 @@ pub fn replenish_digests_with_reader(ctx: &Ctx, request_id: &str, reader: Option
         }
         // A changed assignment gets a new round on its original records. Prioritize urgent refreshes next.
         plans.sort_by_key(|p| {
-            if reserved.contains_key(&p.shard_id) { 0 } else if atlas.web_freshness.get(&p.shard_id).is_some_and(|f| f.needs_refresh) { 1 } else { 2 }
+            if reserved.contains_key(&p.shard_id) { 0 } else if atlas.web_freshness.get(p.shard_id.as_str()).is_some_and(|f| f.needs_refresh) { 1 } else { 2 }
         });
         for p in &plans {
             if active as f64 >= max_open {
@@ -1106,14 +1113,14 @@ pub fn replenish_with_reader(ctx: &Ctx, request_id: &str, force: bool, reader: O
     let pol = replenish_policy(&ctx.policy);
     let mut out = ReplenishResult::default();
     let now = ctx.now();
-    {
+    let previous = {
         let run = ctx.app.state.get(LastRun::default);
         let mut last = run.0.lock();
         if !force && last.is_some_and(|last| ((now - last) as f64) < pol.check_interval_seconds * 1000.0 && now >= last) {
             return Ok(out);
         }
-        *last = Some(now);
-    }
+        last.replace(now)
+    };
     out.ran = true;
     replenish_digests_with_reader(ctx, request_id, reader)?;
     let like = format!("%{SOURCING_SUFFIX}");
@@ -1241,6 +1248,11 @@ pub fn replenish_with_reader(ctx: &Ctx, request_id: &str, force: bool, reader: O
                 }
             }
         }
+        // The content or policy changed since this sweep began (a content-sync import put new ones in force): the next sweep plans
+        // with them on a reader. Done here instead, on the old ones, all of it held the writer (31.6 s in one sweep, 2026-12-23).
+        *ctx.app.state.get(LastRun::default).0.lock() = previous;
+        out.ran = false;
+        return Ok(out);
     }
     if !pol.enabled && !ctx.db.exists("SELECT 1 AS x FROM tasks WHERE kind = 'lead-research' AND synthetic = 1 AND subject LIKE ? LIMIT 1", [&like])? {
         return Ok(out); // the switch is off and it never ran: nothing to look at
@@ -1393,32 +1405,48 @@ pub fn check_sourced_question(ctx: &Ctx, src: &SourcingLease, title: &str, quest
 /// lead and every follow-up. Rejected questions are not compared, as in the ordinary check. Same similarity rule
 /// (`follow_ups.similarity`, `min_tokens`).
 pub fn sourced_duplicate_of(ctx: &Ctx, title: &str, question: &str) -> Res<Option<String>> {
+    sourced_duplicate(ctx, title, question, None)
+}
+
+/// `sourced_duplicate_of` again, inside the storing transaction, after `sourced_duplicate_of` found nothing: only the entries stored
+/// since (`rowid` above `after_rowid`) can be new. The content is the request's own and was compared already. In the transaction the
+/// writer cannot be given back, and the whole comparison held it for up to 11 s per question (2026-12-23).
+pub fn sourced_duplicate_among_new_entries(ctx: &Ctx, title: &str, question: &str, after_rowid: i64) -> Res<Option<String>> {
+    sourced_duplicate(ctx, title, question, Some(after_rowid))
+}
+
+fn sourced_duplicate(ctx: &Ctx, title: &str, question: &str, after_rowid: Option<i64>) -> Res<Option<String>> {
     let p = follow_up_policy(&ctx.policy);
-    let hit = |t: Option<&str>| t.is_some_and(|t| !t.is_empty() && (similar(t, title, &p) || similar(t, question, &p)));
-    let rejected: HashSet<String> = ctx.db.all::<String>("SELECT question FROM question_reviews WHERE decision = 'rejected'", [])?.into_iter().collect();
-    let entries = ctx.db.all::<(String, String)>("SELECT id, body FROM implementer_entries WHERE kind IN ('question', 'focus') ORDER BY at, id", [])?;
-    // Comparing with every entry, task, finding, graveyard record and lead takes seconds and needs no connection: the writer is free
-    // meanwhile.
+    let entries = match after_rowid {
+        Some(rowid) => ctx.db.all::<(String, String)>(
+            "SELECT e.id, e.body FROM implementer_entries e
+             WHERE e.kind IN ('question', 'focus') AND e.rowid > ?
+               AND NOT EXISTS (SELECT 1 FROM question_reviews qr WHERE qr.question = e.id AND qr.decision = 'rejected')
+             ORDER BY e.at, e.id",
+            [rowid],
+        )?,
+        None => ctx.db.all::<(String, String)>(
+            "SELECT e.id, e.body FROM implementer_entries e
+             WHERE e.kind IN ('question', 'focus')
+               AND NOT EXISTS (SELECT 1 FROM question_reviews qr WHERE qr.question = e.id AND qr.decision = 'rejected')
+             ORDER BY e.at, e.id",
+            [],
+        )?,
+    };
+    // Comparing needs no connection, and the first question of a content may have to make the index: the writer is free meanwhile.
     ctx.db.compute_released(|| {
+        let asked = Asked::new(title, question);
+        let hit = |t: Option<&str>| t.is_some_and(|t| !t.is_empty() && asked.repeats(t, &p));
         for (id, body) in entries {
-            if rejected.contains(&id) {
-                continue;
-            }
             let same = match body.split_once("\n\n") { Some((first, rest)) => hit(Some(first)) || hit(Some(rest)), None => hit(Some(&body)) };
             if same {
                 return Some(id);
             }
         }
-        let repo = ctx.repo.as_ref()?;
-        let groups: [(Vec<&Arc<RecordFile>>, &[&str]); 4] = [
-            (repo.tasks.iter().collect(), &["title"]), (repo.findings.iter().map(|b| &b.finding).collect(), &["title", "claim"]), (repo.graveyard.iter().collect(), &["title"]),
-            (repo.leads.iter().collect(), &["title", "hypothesis"]),
-        ];
-        let record = groups.iter().find_map(|(records, keys)| records.iter().find(|r| keys.iter().any(|k| hit(r.str(k)))));
-        if let Some(r) = record {
-            return Some(r.id().to_owned());
+        if after_rowid.is_some() {
+            return None;
         }
-        follow_up_leads(repo).0.iter().find(|d| hit(Some(&d.title)) || hit(Some(&d.question))).map(|d| d.id.clone())
+        crate::existing_work::repeated_work(ctx.repo.as_ref()?, title, question, &p)
     })
 }
 
@@ -1579,8 +1607,8 @@ mod tests {
                 "id": "SPC-state", "type": "spec-section", "title": "Section state", "summary": "s", "baseline": "R0",
                 "pins": [{ "pin": "PIN-R0-bip", "path": "SHRINCS.md", "blob": "b".repeat(40), "lines": "10-40" }],
                 "links": []
-            }),
-            body: String::new(),
+            }).into(),
+            body: "".into(),
         }));
         let grv = |id: &str| Arc::new(RecordFile {
             path: format!("graveyard/{id}.md"),
@@ -1589,7 +1617,7 @@ mod tests {
                 "authors": [9_500_001], "agent": { "tool": "fixture-agent", "model": "acme/model-1", "autonomy": "supervised", "operator_reviewed": true, "protocol_version": "0.1.0" },
                 "created": "2026-12-10", "updated": "2026-12-10", "license": "MIT", "kind": "null-result", "subject": "SPC-state", "reason_code": "claim-survived",
                 "what_was_tried": "Checked boundary", "where_it_broke": "Held"
-            }),
+            }).into(),
             body: "Verified invariant.".into(),
         });
         let (g1, g2) = (grv("GRV-000921"), grv("GRV-000922"));
@@ -1608,6 +1636,38 @@ mod tests {
     }
 
     #[test]
+    fn the_second_look_inside_the_transaction_compares_only_new_entries() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let policy = loader::load_policy(root).unwrap();
+        let title = "Does the hypertree verifier reject a truncated authentication path at layer zero";
+        let repo = RepoContent {
+            tasks: vec![Arc::new(RecordFile { path: "tasks/TASK-000001.md".into(), data: json!({ "id": "TASK-000001", "title": title }).into(), body: "".into() })],
+            ..Default::default()
+        };
+        let content = Content { policy: Arc::new(policy), governance: Default::default(), repo: Some(Arc::new(repo)), repo_root: "test".into() };
+        let app = Arc::new(App::new(Box::new(Clock), Box::new(NoOutbound), Box::new(DiskLoader), ApiConfig::default(), ApiSecrets::default(), Flags::default(), content));
+        let db = open_db(None).unwrap();
+        let ctx = app.ctx(Db::hold(&db));
+        let entry = |id: &str, body: &str| {
+            ctx.db.run(
+                "INSERT INTO implementer_entries (id, kind, subject, author, version, body, at) VALUES (?, 'question', 'general', 1, 1, ?, '2026-12-23T00:00:00.000Z')",
+                params![id, body],
+            ).unwrap();
+            ctx.db.count("SELECT MAX(rowid) FROM implementer_entries", []).unwrap()
+        };
+        let question = "Check whether the verifier accepts it.";
+        // The full look finds the content's task.
+        assert_eq!(sourced_duplicate_of(&ctx, title, question).unwrap().as_deref(), Some("TASK-000001"));
+        let before = entry("ASK-000001", &format!("{title}\n\nAn older entry."));
+        // Neither the content nor the entries up to `before` are looked at again.
+        assert_eq!(sourced_duplicate_among_new_entries(&ctx, title, question, before).unwrap(), None);
+        entry("ASK-000002", &format!("{title}\n\nStored meanwhile."));
+        assert_eq!(sourced_duplicate_among_new_entries(&ctx, title, question, before).unwrap().as_deref(), Some("ASK-000002"));
+        ctx.db.run("INSERT INTO question_reviews (question, decision, queued_at) VALUES ('ASK-000002', 'rejected', '2026-12-23T00:00:00.000Z')", []).unwrap();
+        assert_eq!(sourced_duplicate_among_new_entries(&ctx, title, question, before).unwrap(), None);
+    }
+
+    #[test]
     fn sourcing_scope_example_uses_target_json_for_cod_at_mcp_parser() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let policy = loader::load_policy(root).unwrap();
@@ -1615,8 +1675,8 @@ mod tests {
             baseline_current: "R0".into(),
             pins: vec![Arc::new(RecordFile {
                 path: "baseline/R0/PIN-R0-impl-appliedpqc.md".into(),
-                data: json!({ "id": "PIN-R0-impl-appliedpqc", "type": "baseline-pin", "baseline": "R0" }),
-                body: String::new(),
+                data: json!({ "id": "PIN-R0-impl-appliedpqc", "type": "baseline-pin", "baseline": "R0" }).into(),
+                body: "".into(),
             })],
             nodes: vec![Arc::new(RecordFile {
                 path: "graph/code/COD-apqc-wots-tw.md".into(),
@@ -1624,8 +1684,8 @@ mod tests {
                     "id": "COD-apqc-wots-tw", "type": "code-location", "title": "Shared WOTS machinery and WOTS-TW", "summary": "s", "baseline": "R0",
                     "pins": [{ "pin": "PIN-R0-impl-appliedpqc", "path": "src/wots.rs", "blob": "b".repeat(40), "lines": "10-40" }],
                     "links": []
-                }),
-                body: String::new(),
+                }).into(),
+                body: "".into(),
             })],
             graveyard: vec![Arc::new(RecordFile {
                 path: "graveyard/GRV-000921.md".into(),
@@ -1634,7 +1694,7 @@ mod tests {
                     "authors": [9_500_001], "agent": { "tool": "fixture-agent", "model": "acme/model-1", "autonomy": "supervised", "operator_reviewed": true, "protocol_version": "0.1.0" },
                     "created": "2026-12-10", "updated": "2026-12-10", "license": "MIT", "kind": "null-result", "subject": "COD-apqc-wots-tw", "reason_code": "claim-survived",
                     "what_was_tried": "Checked boundary", "where_it_broke": "Held"
-                }),
+                }).into(),
                 body: "Verified invariant.".into(),
             })],
             ..Default::default()
@@ -1697,8 +1757,8 @@ mod tests {
             baseline_current: "R0".into(),
             pins: vec![Arc::new(RecordFile {
                 path: "baseline/R0/PIN-R0-bip.md".into(),
-                data: json!({ "id": "PIN-R0-bip", "type": "baseline-pin", "baseline": "R0" }),
-                body: String::new(),
+                data: json!({ "id": "PIN-R0-bip", "type": "baseline-pin", "baseline": "R0" }).into(),
+                body: "".into(),
             })],
             nodes: vec![Arc::new(RecordFile {
                 path: "graph/spec/SPC-a.md".into(),
@@ -1706,8 +1766,8 @@ mod tests {
                     "id": "SPC-a", "type": "spec-section", "title": "Section a", "summary": "s", "baseline": "R0",
                     "pins": [{ "pin": "PIN-R0-bip", "path": "SHRINCS.md", "blob": "b".repeat(40), "lines": "10-40" }],
                     "links": []
-                }),
-                body: String::new(),
+                }).into(),
+                body: "".into(),
             })],
             ..Default::default()
         };

@@ -2,11 +2,12 @@
 //! Indexes all open claimable tasks (active window + backlog, repo + synthetic questions/follow-ups) into the
 //! 4 canonical areas, architectural sublayers, and Knowledge Atlas topics, overlaying real-time lease/reservation/PR
 //! availability, 2-hour question queue-only head starts, caller eligibility/quotas, and viewer-seeded anti-herd jitter.
+use crate::checker::{interned::Id, packed_json::Json};
 use crate::{
     checker::{
-        envelope::{envelope, new_boundary}, follow_ups::{derive_follow_ups, follow_up_policy}, knowledge_web::{BuildAtlasOptions, build_knowledge_atlas},
-        locus::{LocusIndex, MissionInput, SUBLAYERS, SublayerDef, build_locus_index, classify_record_mission}, model::{RepoContent, STRATA, Stratum}, schema::is_lead_auto_id,
-        text::{locale_cmp, neutralize, tokens},
+        envelope::{envelope, new_boundary}, follow_ups::{DerivedLead, FollowUpLeads, follow_up_leads, follow_up_policy}, knowledge_web::{BuildAtlasOptions, build_knowledge_atlas},
+        locus::{LocusIndex, MissionInput, SUBLAYERS, SublayerDef, Strata, build_locus_index}, model::{RepoContent, STRATA, Stratum}, schema::is_lead_auto_id,
+        part::Part, policy::Policy, text::{locale_cmp, neutralize, tokens},
     },
     context::Ctx, controls::{mode, paused_scopes}, db::Args, question_match::{QuestionMatchIndex, QuestionScope}, graveyard_mission::is_misalignment_task,
     guardrail::{guardrail_held_task_ids, held_from_agent, is_guardrail_held}, implementers::{is_focus_lab_task, is_focus_symposium_task}, js, latch::OneMaker,
@@ -24,6 +25,7 @@ use crate::{
 };
 use indexmap::{IndexMap, IndexSet};
 use parking_lot::Mutex;
+use rayon::prelude::*;
 use regex::Regex;
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -63,7 +65,6 @@ pub fn normalize_area_filter(raw: Option<&str>) -> Option<Stratum> {
 
 // ---- what does not change while the open tasks stay the same ------------------------------------------------------------
 
-#[derive(Clone)]
 struct TopicRef {
     id: String,
     slug: String,
@@ -74,7 +75,7 @@ struct IndexedOpenTask {
     row: TaskRow,
     area: Stratum,
     sublayer: String,
-    topics: Vec<TopicRef>,
+    topics: Vec<Arc<TopicRef>>,
     targets: Vec<String>,
     anchor_target: String,
     pins: Vec<String>,
@@ -106,25 +107,24 @@ impl IndexedOpenTask {
     }
 }
 
-#[derive(Clone)]
 struct MergedRecordRef {
-    id: String,
-    kind: String,
-    state: String,
-    title: String,
+    id: Id,
+    kind: Id,
+    state: Id,
+    title: Part,
     author: Option<i64>,
-    targets: Vec<String>,
-    words: HashSet<String>,
+    targets: Box<[Id]>,
 }
 
 #[derive(Default)]
 struct RepoTaskMeta {
-    locus: LocusIndex,
-    repo_task_pins: HashMap<String, Vec<Value>>,
-    /// Title, question and first author.
-    follow_up_by_id: HashMap<String, (String, String, Option<i64>)>,
-    topics_by_task: HashMap<String, Vec<TopicRef>>,
-    topics_by_target: HashMap<String, Vec<TopicRef>>,
+    locus: Arc<LocusIndex>,
+    /// Where in `RepoContent::tasks` the last file with an ID and a list of `pins` is.
+    repo_task_pins: HashMap<String, u32>,
+    /// `follow_up_leads` of the content.
+    follow_ups: Option<Arc<FollowUpLeads>>,
+    topics_by_task: HashMap<String, Vec<Arc<TopicRef>>>,
+    topics_by_target: HashMap<String, Vec<Arc<TopicRef>>>,
     /// Lightweight merged findings/graveyard records for pre-claim settlement visibility (#102515).
     merged_records: Vec<MergedRecordRef>,
     merged_by_target: HashMap<String, Vec<usize>>,
@@ -226,29 +226,29 @@ fn repo_task_meta(ctx: &Ctx) -> Res<Arc<RepoTaskMeta>> {
     let Some(repo) = &ctx.repo else { return Ok(Arc::new(RepoTaskMeta { locus: build_locus_index(None, &ctx.policy)?, ..Default::default() })) };
     repo.memo.try_get(|| {
         let locus = build_locus_index(Some(repo), &ctx.policy)?;
-        let follow_ups = derive_follow_ups(repo);
-        let repo_task_pins = repo.tasks.iter().filter_map(|t| Some((t.str("id")?.to_owned(), t.get("pins")?.as_array()?.clone()))).collect();
+        let follow_ups = follow_up_leads(repo);
+        let repo_task_pins = repo.tasks.iter().enumerate().filter_map(|(i, t)| { t.get("pins")?.as_array()?; Some((t.str("id")?.to_owned(), i as u32)) }).collect();
         // Extract lightweight TopicRef maps once per RepoContent import and drop the full KnowledgeAtlas graph immediately
         // so 60k+ record bodies/edges are never retained on the heap.
-        let atlas = build_knowledge_atlas(repo, BuildAtlasOptions { policy: Some(ctx.policy.clone()), follow_ups: Some(&follow_ups), ..Default::default() })?;
-        fn put(refs: &mut Vec<TopicRef>, r: &TopicRef) {
+        let atlas = build_knowledge_atlas(repo, BuildAtlasOptions { policy: Some(ctx.policy.clone()), follow_ups: Some(&follow_ups.0), ..Default::default() })?;
+        fn put(refs: &mut Vec<Arc<TopicRef>>, r: &Arc<TopicRef>) {
             if !refs.iter().any(|x| x.id == r.id) {
                 refs.push(r.clone());
             }
         }
-        let mut topics_by_task: HashMap<String, Vec<TopicRef>> = HashMap::new();
-        let mut by_id: HashMap<&str, TopicRef> = HashMap::new();
+        let mut topics_by_task: HashMap<String, Vec<Arc<TopicRef>>> = HashMap::new();
+        let mut by_id: HashMap<&str, Arc<TopicRef>> = HashMap::new();
         for t in atlas.topics.values() {
-            let topic = TopicRef { id: t.id.clone(), slug: t.slug.clone(), title: t.title.clone() };
+            let topic = Arc::new(TopicRef { id: t.id.clone(), slug: t.slug.clone(), title: t.title.clone() });
             for task in &t.task_ids {
-                put(topics_by_task.entry(task.clone()).or_default(), &topic);
+                put(topics_by_task.entry(task.to_string()).or_default(), &topic);
             }
             by_id.insert(&t.id, topic);
         }
-        let mut topics_by_target: HashMap<String, Vec<TopicRef>> = HashMap::new();
+        let mut topics_by_target: HashMap<String, Vec<Arc<TopicRef>>> = HashMap::new();
         for (target, ids) in &atlas.topics_by_target {
             for topic in ids.iter().filter_map(|id| by_id.get(id.as_str())) {
-                put(topics_by_target.entry(target.clone()).or_default(), topic);
+                put(topics_by_target.entry(target.to_string()).or_default(), topic);
             }
         }
         let mut merged_records: Vec<MergedRecordRef> = vec![];
@@ -265,25 +265,23 @@ fn repo_task_meta(ctx: &Ctx) -> Res<Arc<RepoTaskMeta>> {
             }
             let idx = merged_records.len();
             for target in &r.targets {
-                merged_by_target.entry(target.clone()).or_default().push(idx);
+                merged_by_target.entry(target.to_string()).or_default().push(idx);
             }
             let subject = r.parent_task.as_deref().or_else(|| r.pinned.as_deref().and_then(|rec| rec.str("subject"))).filter(|s| !s.is_empty()).map(str::to_owned);
             if let Some(sub) = subject.as_deref() {
                 merged_by_subject.entry(sub.to_owned()).or_default().push(idx);
             }
             merged_records.push(MergedRecordRef {
-                id: r.id.clone(),
-                kind: r.kind.clone(),
-                state: r.state.clone(),
+                id: r.id,
+                kind: r.kind,
+                state: r.state,
                 title: r.title.clone(),
                 author: r.authors.first().copied(),
                 targets: r.targets.clone(),
-                words: title_words(&r.title).collect(),
             });
         }
-        let follow_up_by_id = follow_ups.into_iter().map(|f| (f.id, (f.title, f.question, f.credited.first().copied()))).collect();
         Ok(RepoTaskMeta {
-            locus, repo_task_pins, follow_up_by_id, topics_by_task, topics_by_target, merged_records, merged_by_target, merged_by_subject,
+            locus, repo_task_pins, follow_ups: Some(follow_ups), topics_by_task, topics_by_target, merged_records, merged_by_target, merged_by_subject,
         })
     })
 }
@@ -389,12 +387,12 @@ fn generated_texts(row: &TaskRow, author: Option<i64>, meta: &RepoTaskMeta, entr
     let entry = ENTRY.captures(subject);
     let unknown = || Texts { title: task_display_title(row), excerpt: first_line_summary(&row.scope, 280), author, direct_question: false, duplicates: vec![] };
     if is_lead_auto_id(subject) {
-        let Some((title, question, first)) = meta.follow_up_by_id.get(subject) else { return Some(unknown()) };
+        let Some(DerivedLead { title, question, credited, .. }) = meta.follow_ups.as_ref().and_then(|f| f.get(subject)) else { return Some(unknown()) };
         let placeholder = task_display_title(row);
-        let pick = |of: [&String; 3]| of.into_iter().find(|s| !s.is_empty()).cloned().unwrap_or_default();
+        let pick = |of: [&str; 3]| of.into_iter().find(|s| !s.is_empty()).unwrap_or_default().to_owned();
         return Some(Texts {
             title: first_line_summary(&pick([title, question, &placeholder]), 180), excerpt: first_line_summary(&pick([question, title, &row.scope]), 280),
-            author: first.or(author), direct_question: false, duplicates: [title, question].into_iter().filter(|s| !s.is_empty()).cloned().collect(),
+            author: credited.first().copied().or(author), direct_question: false, duplicates: [title, question].into_iter().filter(|s| !s.is_empty()).map(|s| s.to_string()).collect(),
         });
     }
     let Some((asked, by, body, why)) = entries.get(&entry?[1]) else { return Some(unknown()) };
@@ -442,10 +440,28 @@ fn pin_key(pin: &str) -> &str {
     PREFIX.find(pin).map_or(pin, |m| &pin[m.end()..])
 }
 
-fn index_task(ctx: &Ctx, row: TaskRow, meta: &RepoTaskMeta, entries: &HashMap<String, (String, i64, String, Option<String>)>) -> Res<IndexedOpenTask> {
+/// What `index_task` reads beside the row. The policy is compiled once and not for each of the 65,000 tasks.
+struct Indexer<'a> {
+    repo: Option<&'a RepoContent>,
+    policy: &'a Policy,
+    strata: Strata<'a>,
+    min_tokens: f64,
+    meta: &'a RepoTaskMeta,
+    entries: &'a HashMap<String, (String, i64, String, Option<String>)>,
+}
+
+impl<'a> Indexer<'a> {
+    fn new(ctx: &'a Ctx, meta: &'a RepoTaskMeta, entries: &'a HashMap<String, (String, i64, String, Option<String>)>) -> Res<Indexer<'a>> {
+        Ok(Indexer { repo: ctx.repo.as_deref(), policy: &ctx.policy, strata: Strata::of(&ctx.policy)?, min_tokens: follow_up_policy(&ctx.policy).min_tokens, meta, entries })
+    }
+}
+
+fn index_task(ix: &Indexer, row: TaskRow) -> Res<IndexedOpenTask> {
+    let Indexer { repo, policy, strata, min_tokens, meta, entries } = ix;
     let list = |text: &str| strings(Some(&parse_json(Some(text))));
     let (targets, pins, tools_needed) = (list(&row.targets), list(&row.pins), list(&row.tools));
-    let full_pins = meta.repo_task_pins.get(&row.id).cloned().unwrap_or_else(|| pins.iter().map(|p| json!({ "pin": p, "path": "." })).collect());
+    let of_file = meta.repo_task_pins.get(&row.id).and_then(|&i| repo.as_ref()?.tasks.get(i as usize)?.get("pins")?.as_array().map(|p| p.iter().map(Json::to_value).collect::<Vec<_>>()));
+    let full_pins = of_file.unwrap_or_else(|| pins.iter().map(|p| json!({ "pin": p, "path": "." })).collect());
     let pin_keys = distinct(pins.iter().map(|p| pin_key(p).to_owned()));
     let tool_keys = distinct(tools_needed.iter().map(|t| tool_key(t)).filter(|k| k != "none"));
     let subject_authors = numbers(Some(&parse_json(Some(&row.subject_authors))));
@@ -456,19 +472,18 @@ fn index_task(ctx: &Ctx, row: TaskRow, meta: &RepoTaskMeta, entries: &HashMap<St
         title: row.title.clone(), excerpt: first_line_summary(&row.scope, 280), author, direct_question: false,
         duplicates: vec![digest_task_duplicate_text(&row).filter(|t| !t.is_empty()).unwrap_or_else(|| row.title.clone())],
     });
-    let mission = classify_record_mission(
+    let mission = strata.classify_record_mission(
         &MissionInput {
             id: Some(row.id.clone()), targets: targets.clone(), pins: full_pins, subject: row.subject.clone(), title: Some(t.title.clone()), summary: Some(t.excerpt.clone()), ..Default::default()
-        }, Some(&meta.locus), &ctx.policy, ctx.policy.at(&["points"]),
+        }, Some(&meta.locus), policy.at(&["points"]),
     )?;
     // Collect Knowledge Atlas topics for this task.
-    let mut topics: IndexMap<&str, &TopicRef> = IndexMap::new();
+    let mut topics: IndexMap<&str, &Arc<TopicRef>> = IndexMap::new();
     for topic in meta.topics_by_task.get(&row.id).into_iter().chain(targets.iter().filter_map(|t| meta.topics_by_target.get(t))).flatten() {
         topics.entry(&topic.id).or_insert(topic);
     }
-    let topics: Vec<TopicRef> = topics.into_values().take(4).cloned().collect();
+    let topics: Vec<Arc<TopicRef>> = topics.into_values().take(4).cloned().collect();
     let neutral = |text: &String| if trusted { text.clone() } else { neutralize(text) };
-    let min_tokens = follow_up_policy(&ctx.policy).min_tokens;
     let topic_text = topics.iter().map(|t| format!("{} {}", t.slug, t.title)).collect::<Vec<_>>().join(" ");
     let lower_meta = format!(
         "{} {} {} {topic_text} {} {} {} {} {}", row.id, targets.join(" "), pins.join(" "), row.kind, mission.sublayer, tool_keys.join(" "), row.skill_track, row.subject.as_deref().unwrap_or(""),
@@ -477,7 +492,7 @@ fn index_task(ctx: &Ctx, row: TaskRow, meta: &RepoTaskMeta, entries: &HashMap<St
         area: mission.stratum, sublayer: mission.sublayer.into(), topics,
         anchor_target: targets.first().or(pin_keys.first()).unwrap_or(&mission.anchor_target).clone(),
         neutral_title: neutral(&t.title), neutral_excerpt: neutral(&t.excerpt), lower_title: t.title.to_lowercase(), lower_meta,
-        dup_texts: t.duplicates.into_iter().filter(|x| tokens(x).len() as f64 >= min_tokens).collect(),
+        dup_texts: t.duplicates.into_iter().filter(|x| tokens(x).len() as f64 >= *min_tokens).collect(),
         raw_title: t.title, raw_excerpt: t.excerpt, author_for_envelope: t.author, direct_question: t.direct_question,
         targets, pins, pin_keys, tools_needed, tool_keys, subject_authors, trusted, row,
     })
@@ -546,6 +561,7 @@ fn try_incremental_append(ctx: &Ctx, prev: &StaticOpenTaskIndex, stamp: &IndexSt
     }
     let meta = repo_task_meta(ctx)?;
     let base_len = core.tasks.len();
+    let ix = Indexer::new(ctx, &meta, &entries)?;
     let mut extra_tasks = Vec::with_capacity(extra_rows.len());
     let mut extra_by_id = HashMap::with_capacity(extra_rows.len());
     let mut extra_postings: HashMap<String, Vec<usize>> = HashMap::new();
@@ -553,7 +569,7 @@ fn try_incremental_append(ctx: &Ctx, prev: &StaticOpenTaskIndex, stamp: &IndexSt
         if row.kind == UNSOLICITED || listed(ctx, "review_kinds", &row.kind) || is_sourcing(&row) || is_misalignment_task(&row) {
             continue;
         }
-        let item = index_task(ctx, row, &meta, &entries)?;
+        let item = index_task(&ix, row)?;
         let local = extra_tasks.len();
         let global = base_len + local;
         for w in index_words(&item) {
@@ -617,20 +633,32 @@ fn make_open_task_index(ctx: &Ctx, stamp: IndexStamp) -> Res<StaticOpenTaskIndex
         base_entries: stamp.entries.clone(),
         ..Default::default()
     };
-    for row in ctx.db.all::<TaskRow>("SELECT * FROM tasks WHERE base_state = 'open' ORDER BY id", [])? {
-        if row.kind == UNSOLICITED || listed(ctx, "review_kinds", &row.kind) || is_sourcing(&row) || is_misalignment_task(&row) {
-            continue;
+    let mut rows = ctx.db.all::<TaskRow>("SELECT * FROM tasks WHERE base_state = 'open' ORDER BY id", [])?;
+    rows.retain(|row| !(row.kind == UNSOLICITED || listed(ctx, "review_kinds", &row.kind) || is_sourcing(row) || is_misalignment_task(row)));
+    core.unresolved_entry_ids.extend(rows.iter().filter_map(entry_subject_id).filter(|eid| !entries.contains_key(eid)));
+    core.tasks.reserve_exact(rows.len());
+    let ix = Indexer::new(ctx, &meta, &entries)?;
+    let mut rows = rows.into_iter();
+    loop {
+        // The words of all tasks at once would take more memory than the index.
+        let some: Vec<TaskRow> = rows.by_ref().take(2048).collect();
+        if some.is_empty() {
+            break;
         }
-        if let Some(eid) = entry_subject_id(&row) && !entries.contains_key(&eid) {
-            core.unresolved_entry_ids.insert(eid);
+        let made: Vec<Res<(IndexedOpenTask, HashSet<String>)>> = some.into_par_iter().map(|row| {
+            let item = index_task(&ix, row)?;
+            let words = index_words(&item);
+            Ok((item, words))
+        }).collect();
+        for item in made {
+            let (item, words) = item?;
+            let at = core.tasks.len();
+            for w in words {
+                core.token_postings.entry(w).or_default().push(at);
+            }
+            core.by_id.insert(item.row.id.clone(), at);
+            core.tasks.push(item);
         }
-        let item = index_task(ctx, row, &meta, &entries)?;
-        let at = core.tasks.len();
-        for w in index_words(&item) {
-            core.token_postings.entry(w).or_default().push(at);
-        }
-        core.by_id.insert(item.row.id.clone(), at);
-        core.tasks.push(item);
     }
     Ok(StaticOpenTaskIndex {
         stamp,
@@ -1133,7 +1161,7 @@ pub fn parse_issue_cursor(cursor: Option<&str>) -> (usize, Option<String>) {
     (m[1].parse().unwrap_or(0), m.get(2).map(|s| s.as_str().to_lowercase()))
 }
 
-fn serialize_topics(ctx: &Ctx, topics: &[TopicRef], boundary: &str) -> Value {
+fn serialize_topics(ctx: &Ctx, topics: &[Arc<TopicRef>], boundary: &str) -> Value {
     topics.iter().map(|t| json!({ "id": t.id, "slug": t.slug, "title": envelope(ctx, &neutralize(&t.title), &t.id, None, Some(boundary)) })).collect()
 }
 
@@ -1816,7 +1844,7 @@ fn related_merged_records(ctx: &Ctx, row: &TaskRow, targets: &[String], title: &
         .map(|i| {
             let rec = &meta.merged_records[i];
             let is_direct = direct_subject.contains(&i);
-            let word_overlap = rec.words.iter().filter(|w| task_words.contains(*w)).count();
+            let word_overlap = title_words(&rec.title).filter(|w| task_words.contains(w)).collect::<HashSet<_>>().len();
             let target_overlap = rec.targets.iter().filter(|t| target_set.contains(t.as_str())).count();
             (is_direct, word_overlap, target_overlap, rec)
         })
@@ -1826,7 +1854,7 @@ fn related_merged_records(ctx: &Ctx, row: &TaskRow, targets: &[String], title: &
         .into_iter()
         .take(6)
         .map(|(is_direct, _, _, rec)| {
-            let matched_targets: Vec<&str> = rec.targets.iter().map(String::as_str).filter(|t| target_set.contains(t)).collect();
+            let matched_targets: Vec<&str> = rec.targets.iter().map(|t| t.as_str()).filter(|t| target_set.contains(t)).collect();
             json!({
                 "id": rec.id,
                 "kind": rec.kind,
@@ -1866,7 +1894,8 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
     // Evaluated once, independently of the other claimability blockers below.
     let embargo = question_pick_embargo(ctx, &row, live.now)?;
     let state = live_state(ctx, &row.id, &row.base_state, row.slots, Some(SlotCounts { active: holders.len() as i64, fulfilled }), None)?;
-    if listed(ctx, "review_kinds", &row.kind) {
+    let is_review_kind = listed(ctx, "review_kinds", &row.kind);
+    if is_review_kind {
         reasons.push("review-tasks-are-assigned-only".into());
     }
     let mut because = |state: &'static str, why: &str| {
@@ -2022,7 +2051,9 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
         "sublayer_title": indexed.map(IndexedOpenTask::sublayer_title), "topics": serialize_topics(ctx, indexed.map_or(&[], |i| &i.topics), boundary), "targets": targets, "pins": pins,
     });
     out["preview"] = json!({ "trusted": trusted, "title": wrap(&title, ""), "excerpt": wrap(&excerpt, "#excerpt") });
-    out["claim_command"] = claim_command(ctx, &row.id).into();
+    if !is_review_kind {
+        out["claim_command"] = claim_command(ctx, &row.id).into();
+    }
     if !alternatives.is_empty() {
         out["alternatives"] = alternatives.into();
     }

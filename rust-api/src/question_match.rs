@@ -1,7 +1,8 @@
 //! Exact duplicate-question identity for dispatch: the same question text, baseline and target set within one kind.
 //! Record prose and title similarity are never consulted here; explicit task/lease provenance is handled separately.
 //! The key preserves operators, punctuation and letter case, folding only leading question labels and whitespace.
-use crate::{checker::{follow_ups::follow_up_policy, model::RecordFile, policy::Policy, text::tokens}, js, tasks::TaskRow, util::{parse_json, strings}};
+use crate::{checker::{follow_ups::follow_up_policy, interned::Id, model::RecordFile, policy::Policy, text::tokens}, js, tasks::TaskRow, util::{parse_json, strings}};
+use sha2::{Digest, Sha256};
 use serde_json::json;
 use std::{collections::{HashMap, HashSet}, sync::LazyLock};
 
@@ -62,7 +63,13 @@ fn strip_label(text: &str) -> Option<&str> {
 pub struct QuestionMatchIndex {
     min_tokens: f64,
     /// The IDs of the tasks that ask it, in the order they were added.
-    by_key: HashMap<(String, String), Vec<String>>,
+    /// The key is the hash of scope and text: the texts themselves took 200 MB (2026-12-28).
+    by_key: HashMap<[u8; 32], Vec<Id>>,
+}
+
+/// SHA-256 of both, with the length of the first so that no two pairs give the same bytes.
+fn place(scope: &str, text: &str) -> [u8; 32] {
+    Sha256::new().chain_update((scope.len() as u64).to_le_bytes()).chain_update(scope).chain_update(text).finalize().into()
 }
 
 impl QuestionMatchIndex {
@@ -80,7 +87,7 @@ impl QuestionMatchIndex {
         let scope = scope.key();
         let mut added = false;
         for key in texts.iter().filter_map(|t| self.text_key(t)).collect::<Vec<_>>() {
-            self.by_key.entry((scope.clone(), key)).or_default().push(id.to_owned());
+            self.by_key.entry(place(&scope, &key)).or_default().push(id.into());
             added = true;
         }
         added
@@ -94,7 +101,7 @@ impl QuestionMatchIndex {
             if !seen.insert(key.clone()) {
                 return None;
             }
-            self.by_key.get(&(scope.clone(), key))?.iter().map(String::as_str).find(|id| exclude != Some(*id))
+            self.by_key.get(&place(&scope, &key))?.iter().map(|id| id.as_str()).find(|id| exclude != Some(*id))
         })
     }
 }

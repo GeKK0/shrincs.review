@@ -56,7 +56,7 @@ fn make_record(id: &str, extra: Value) -> RecordFile {
         _ => serde_json::Map::new(),
     };
     data.insert("id".into(), id.into());
-    RecordFile { path: format!("proofs/{id}.md"), data: Value::Object(data), body: String::new() }
+    RecordFile { path: format!("proofs/{id}.md"), data: Value::Object(data).into(), body: "".into() }
 }
 
 fn sign_minisig(secret: &SigningKey, id: &[u8; 8], msg: &[u8], trusted: &str) -> (String, String) {

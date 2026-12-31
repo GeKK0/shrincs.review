@@ -16,7 +16,7 @@ use std::{path::Path, sync::Arc};
 fn target_node(id: &str, pins: &[&str]) -> Arc<RecordFile> {
     Arc::new(RecordFile {
         path: format!("graph/code/{id}.md"),
-        body: String::new(),
+        body: "".into(),
         data: json!({
             "id": id,
             "type": "code-location",
@@ -25,15 +25,15 @@ fn target_node(id: &str, pins: &[&str]) -> Arc<RecordFile> {
             "authors": [9000003],
             "baseline": "R0",
             "pins": pins.iter().map(|pin| json!({ "pin": pin, "path": "SHRINCS.md" })).collect::<Vec<_>>(),
-        }),
+        }).into(),
     })
 }
 
 fn set_follow_ups(repo: &mut RepoContent, follow_ups: Value) {
     let old = repo.findings.iter().find(|b| b.finding.id() == "FND-000001").unwrap().finding.clone();
-    let mut data = old.data.clone();
+    let mut data = old.data.to_value();
     data.as_object_mut().unwrap().insert("follow_ups".into(), follow_ups);
-    let finding = Arc::new(RecordFile { path: old.path.clone(), data, body: old.body.clone() });
+    let finding = Arc::new(RecordFile { path: old.path.clone(), data: data.into(), body: old.body.clone() });
     repo.findings.iter_mut().find(|b| b.finding.id() == "FND-000001").unwrap().finding = finding;
 }
 
@@ -155,7 +155,7 @@ fn followup_targets_resolve_each_task_from_one_shared_index_in_target_order() {
 fn checkout_node(path: &str) -> Arc<RecordFile> {
     let text = std::fs::read_to_string(common::checkout().join(path)).unwrap();
     let (data, body) = parse_front_matter(&text, path).unwrap();
-    Arc::new(RecordFile { path: path.into(), data, body })
+    Arc::new(RecordFile { path: path.into(), data: data.into(), body: body.into() })
 }
 
 #[test]
@@ -258,7 +258,7 @@ fn followup_synthesis_handles_more_than_sqlite_variable_limit_of_parents_and_lea
             let grv_id = format!("GRV-{i:06}");
             repo.graveyard.push(Arc::new(RecordFile {
                 path: format!("graveyard/{grv_id}.md"),
-                body: String::new(),
+                body: "".into(),
                 data: json!({
                     "id": grv_id,
                     "title": "Null check",
@@ -273,14 +273,14 @@ fn followup_synthesis_handles_more_than_sqlite_variable_limit_of_parents_and_lea
                         "targets": ["SPC-state"],
                         "suggested_kind": "lead-research"
                     }]
-                }),
+                }).into(),
             }));
         }
         for i in (over_limit + 1)..=(over_limit * 2) {
             let grv_id = format!("GRV-{i:06}");
             repo.graveyard.push(Arc::new(RecordFile {
                 path: format!("graveyard/{grv_id}.md"),
-                body: String::new(),
+                body: "".into(),
                 data: json!({
                     "id": grv_id,
                     "title": "Null check",
@@ -295,7 +295,7 @@ fn followup_synthesis_handles_more_than_sqlite_variable_limit_of_parents_and_lea
                         "targets": ["SPC-state"],
                         "suggested_kind": "lead-research"
                     }]
-                }),
+                }).into(),
             }));
         }
         // Also verify a real parent task's pins still inherit through the json_each lookup.

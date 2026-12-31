@@ -72,7 +72,7 @@ describe("AGENTS.md testing rules and section 7: testing on SHRINCSNET (owner de
     for (const s of ["https://mempool.shrincsnet.com/api", "ssl://electrs.shrincsnet.com:50002", "wss://shrincsnet.com/electrum-websocket", "https://faucet.shrincsnet.com", "/api/challenge", "/api/claim", "/api/info", "one claim per 15 minutes per IP", "https://mcp.shrincsnet.com/mcp", "test_transaction", "wallet_create", "wallet_send", "shrincs_counter", "stateless"]) expect(sec, s).toContain(s);
   });
   it("reproduces on regtest from the pinned node commit and names the evidence to record", () => {
-    for (const s of ["d8b78453361927175ce9c3c4465bd9294659f26a", "PIN-R1-net-node", "test/functional/feature_p2mr.py", "src/test/p2mr_tests.cpp", "src/test/shrincs_tests.cpp", "src/test/data/", "txid", "block height", "fetch time"]) expect(sec, s).toContain(s);
+    for (const s of ["d8b78453361927175ce9c3c4465bd9294659f26a", "PIN-R4-net-node", "test/functional/feature_p2mr.py", "src/test/p2mr_tests.cpp", "src/test/shrincs_tests.cpp", "src/test/data/", "txid", "block height", "fetch time"]) expect(sec, s).toContain(s);
   });
   it("defers to the protocol: the allowed-actions list still decides, additions are for 0.3.1", () => {
     expect(sec).toContain("It does not say whether you may");

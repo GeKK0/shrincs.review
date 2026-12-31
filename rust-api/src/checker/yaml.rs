@@ -139,7 +139,8 @@ impl<'a> Parser<'a> {
                 unsafe_yaml::YAML_ALIAS_EVENT => Event::Alias,
                 unsafe_yaml::YAML_SCALAR_EVENT => {
                     let s = &e.data.scalar;
-                    let text = String::from_utf8_lossy(std::slice::from_raw_parts(s.value, s.length as usize)).into_owned();
+                    let raw = std::slice::from_raw_parts(s.value, s.length as usize);
+                    let text = match std::str::from_utf8(raw) { Ok(text) => text.to_owned(), Err(_) => String::from_utf8_lossy(raw).into_owned() };
                     let style = match s.style { unsafe_yaml::YAML_PLAIN_SCALAR_STYLE => Style::Plain, unsafe_yaml::YAML_DOUBLE_QUOTED_SCALAR_STYLE => Style::Double, unsafe_yaml::YAML_SINGLE_QUOTED_SCALAR_STYLE => Style::Single, _ => Style::Block };
                     Event::Scalar { text: self.disguise.remove(text, style), style, tag: owned(s.tag) }
                 }
@@ -250,13 +251,14 @@ impl<'a> Parser<'a> {
                     };
                     // `1` and `"1"` are two keys of one name: no error, and the later value counts.
                     // Two `.nan` are two keys too.
-                    if out.contains_key(&name) && number.is_none_or(|n| !n.is_nan()) && keys.contains(&(key.clone(), number)) {
+                    let repeated = out.contains_key(&name);
+                    if repeated && number.is_none_or(|n| !n.is_nan()) && keys.contains(&(key.clone(), number)) {
                         return Err(format!("Map keys must be unique at line {}, column {}:\n\n{}\n", at.line, self.column(&at) + 1, self.source(&at)));
                     }
                     keys.push((key, number));
                     let (event, at) = self.next()?;
                     self.path.push(Step::Key(name.clone()));
-                    if out.contains_key(&name) {
+                    if repeated {
                         self.non_finite.0.retain(|(path, _)| !path.starts_with(&self.path));
                     }
                     let value = self.value(event, &at, indent, depth + 1)?;
@@ -319,16 +321,20 @@ impl Disguise {
             r"|\\U(0010[fF][89a-fA-F][0-9a-fA-F]{2})",
         )).unwrap());
         let (mut text, mut d) = (Cow::Borrowed(text), Disguise::default());
+        let has_backslash = text.as_bytes().contains(&b'\\');
+        let non_ascii = text.bytes().any(|b| b >= 0x80);
         // Code points written as escapes decode into the stand-in ranges too, so they are not free.
-        let escaped = if text.contains('\\') { escaped_stand_ins(&text) } else { HashSet::new() };
+        let escaped = if has_backslash { escaped_stand_ins(&text) } else { HashSet::new() };
         let mut free = '\u{e000}'..='\u{f8ff}';
-        for c in ['\u{85}', '\u{2028}', '\u{2029}'] {
-            if text.contains(c) && let Some(stand_in) = free.find(|f| !text.contains(*f) && !escaped.contains(&u32::from(*f))) {
-                text = Cow::Owned(text.replace(c, &stand_in.to_string()));
-                d.breaks.push((stand_in, c));
+        if non_ascii {
+            for c in ['\u{85}', '\u{2028}', '\u{2029}'] {
+                if text.contains(c) && let Some(stand_in) = free.find(|f| !text.contains(*f) && !escaped.contains(&u32::from(*f))) {
+                    text = Cow::Owned(text.replace(c, &stand_in.to_string()));
+                    d.breaks.push((stand_in, c));
+                }
             }
         }
-        if (text.contains("\\u") || text.contains("\\U")) && PAIR.is_match(&text) {
+        if has_backslash && (text.contains("\\u") || text.contains("\\U")) && PAIR.is_match(&text) {
             let used: HashSet<char> = text.chars().filter(|c| *c >= '\u{f0000}').collect();
             let mut free = ('\u{f0000}'..='\u{ffffd}').filter(|c| !used.contains(c) && !escaped.contains(&u32::from(*c)));
             let mut known: HashMap<String, char> = HashMap::new();

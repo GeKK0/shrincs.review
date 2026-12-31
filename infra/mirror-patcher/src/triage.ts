@@ -372,6 +372,15 @@ export async function runMirrorTriage(opts: {
     allScreened.push(...normalized.screened);
   }
 
+  const bucketRank: Record<TriageBucket, number> = { draft_pr: 0, decision_issue: 1, dossier_only: 2 };
+  allProposals.sort(
+    (a, b) =>
+      bucketRank[a.bucket] - bucketRank[b.bucket] ||
+      (SEV_RANK[a.severity] ?? 9) - (SEV_RANK[b.severity] ?? 9) ||
+      a.slug.localeCompare(b.slug),
+  );
+  allScreened.sort((a, b) => a.findingId.localeCompare(b.findingId));
+
   return {
     mirrorKey: opts.mirror.key,
     mirrorRepo: opts.mirror.mirror_repo,

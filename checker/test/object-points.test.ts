@@ -47,7 +47,7 @@ const withDesignations = (m: Record<string, Designation>) => ctx({}, { designati
 const links = (n: number) => Array.from({ length: n }, (_, i) => ({ type: "depends-on", target: `CON-t${i}` }));
 const node = (path: string, id: string, type: string, extra: Record<string, unknown> = {}) => rec(path, common(id, type, extra) as unknown as CommonFrontMatter);
 const grv = (id: string, kind: string, extra: Record<string, unknown> = {}) =>
-  rec(`graveyard/${id}.md`, { ...common(id, "graveyard", extra), kind, subject: "TASK-000001", reason_code: "other", what_was_tried: "x", where_it_broke: "y" } as unknown as GraveyardFrontMatter);
+  rec(`graveyard/${id}.md`, { subject: "TASK-000001", ...common(id, "graveyard", extra), kind, reason_code: "other", what_was_tried: "x", where_it_broke: "y" } as unknown as GraveyardFrontMatter);
 
 describe("graph points (§9.2, REQ-1108)", () => {
   it("pays the node and each declared link to the author once the node is accepted, and nothing before", () => {
@@ -299,5 +299,25 @@ describe("deliverables (REQ-908)", () => {
     // Deprecated proof earns nothing.
     const depPrf = node("proofs/registry/PRF-000002.md", "PRF-000002", "proof", { deprecated: true });
     expect(objectPoints(emptyRepo({ nodes: [depPrf], decisions: [decisionRec("PRF-000002", { outcome: "accepted" })] }), ctx(), pp, { pointsLocked: () => 800 })).toEqual([]);
+  });
+
+  it("downgrades failed-refutation graveyard payouts on non-refute-attempt tasks to null-result-accepted (#123416)", () => {
+    const taskLead = rec("tasks/TASK-000010.md", { ...common("TASK-000010", "task"), kind: "lead-research" });
+    const taskRefute = rec("tasks/TASK-000011.md", { ...common("TASK-000011", "task"), kind: "refute-attempt" });
+    const grvLoophole = grv("GRV-000010", "failed-refutation", { authors: [10], task: "TASK-000010", subject: "SPC-root" });
+    const grvLegit = grv("GRV-000011", "failed-refutation", { authors: [11], task: "TASK-000011", subject: "SPC-root" });
+    const grvStandalone = grv("GRV-000012", "failed-refutation", { authors: [12], task: "TASK-000999", subject: "SPC-root" });
+    const repo = emptyRepo({
+      tasks: [taskLead, taskRefute] as never,
+      nodes: [spcRec("root")],
+      graveyard: [grvLoophole, grvLegit, grvStandalone],
+      reviews: [...two("GRV-000010"), ...two("GRV-000011"), ...two("GRV-000012")],
+    });
+    const paid = objectPoints(repo, ctx(), pp, {});
+    expect(of(paid)).toEqual([
+      [10, "null-result-accepted", "GRV-000010", 100],
+      [11, "failed-refutation-accepted", "GRV-000011", 200],
+      [12, "failed-refutation-accepted", "GRV-000012", 200],
+    ]);
   });
 });

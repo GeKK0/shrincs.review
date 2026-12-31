@@ -1,6 +1,6 @@
 //! Sign-in result and one next action (ADR 0019). Shared by GET /me and the device-flow poll success body.
 use crate::{
-    context::Ctx, js, leases::peek_first_task, people::{PersonRow, effective_tier, missing_requirements, tier_source}, util::{DAY, Object, Res, iso, tier_rank, utc_day},
+    context::Ctx, js, leases::peek_first_task, people::{PersonRow, effective_tier, missing_requirements, new_account_allowance, tier_source}, util::{DAY, Object, Res, iso, tier_rank, utc_day},
 };
 use serde_json::{Value, json};
 
@@ -38,6 +38,17 @@ pub fn standing(ctx: &Ctx, p: &PersonRow) -> Res<Object> {
     let site = ctx.config.site_origin.strip_suffix('/').unwrap_or(&ctx.config.site_origin);
     let next_action = if !eligible {
         json!({ "code": "request-exception", "url": exception_issue_url(ctx), "questions_url": format!("{site}/questions/") })
+    } else if let Some(a) = new_account_allowance(ctx, p, None)?.filter(|a| a.used >= a.total) {
+        let remaining = (a.total - a.used).max(0.0);
+        json!({
+            "code": "new-account-lease-cap",
+            "url": exception_issue_url(ctx),
+            "questions_url": format!("{site}/questions/"),
+            "used": js::num(a.used),
+            "total": js::num(a.total),
+            "remaining": js::num(remaining),
+            "under_days": js::num(a.under_days),
+        })
     } else {
         // Repo tasks have a page at /node/<id>/; synthetic review tasks don't, so they point at the board.
         match peek_first_task(ctx, p)?.filter(|t| t.synthetic == 0) {

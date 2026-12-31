@@ -32,7 +32,7 @@ describe("sharded site route merge contract", () => {
     const shardedPages = collectFiles(PAGES_ROOT).filter((file) =>
       /\bpartitionShardedRoute\s*\(/.test(readFileSync(file, "utf8")),
     );
-    expect(shardedPages.length).toBeGreaterThanOrEqual(6);
+    expect(shardedPages.length).toBeGreaterThanOrEqual(5);
 
     const shardedDirs = [...new Set(shardedPages.map(routeOutputDir))].sort();
     const mergedDirs = SHARD_MERGE_DIRS.map((d) => d.split(sep).join("/")).sort();
@@ -46,7 +46,7 @@ describe("sharded site route merge contract", () => {
     expect([...SHARD_WORKER_PAGES].sort()).toEqual(shardedRelPages);
   });
 
-  it("ensures none of the 6 worker shard pages import atlas.ts, atlas-pages.ts, export.ts, or graph-data.ts", () => {
+  it("ensures none of the 5 worker shard pages import atlas.ts, atlas-pages.ts, export.ts, or graph-data.ts", () => {
     for (const rel of SHARD_WORKER_PAGES) {
       const src = readFileSync(join(PAGES_ROOT, rel), "utf8");
       expect(src, rel).not.toMatch(/\/(?:atlas|atlas-pages|export|graph-data)\.ts/);

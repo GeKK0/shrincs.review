@@ -118,10 +118,16 @@ interface Source {
   strictHttpStart: boolean;
 }
 
+// Each source is loaded once for the whole file: the agent context example spawns Bun, and five `it.each` cases read it.
+function lazy(load: () => ReportExample): () => ReportExample {
+  let value: ReportExample | undefined;
+  return () => (value ??= load());
+}
+
 const sources: Source[] = [
-  { name: "MCP listing report_bug example", load: listingExample, exactEndpoint: true, strictHttpStart: true },
-  { name: "generated agent context example", load: agentContextExample, exactEndpoint: true, strictHttpStart: true },
-  { name: "platform report template", load: templateExample, exactEndpoint: false, strictHttpStart: false },
+  { name: "MCP listing report_bug example", load: lazy(listingExample), exactEndpoint: true, strictHttpStart: true },
+  { name: "generated agent context example", load: lazy(agentContextExample), exactEndpoint: true, strictHttpStart: true },
+  { name: "platform report template", load: lazy(templateExample), exactEndpoint: false, strictHttpStart: false },
 ];
 
 // Keep the example checks tied to the Task API route and protocol claim contract they illustrate.

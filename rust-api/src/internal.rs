@@ -267,7 +267,7 @@ pub fn release_fulfilled_leases_for_closed_prs(ctx: &Ctx, pr: Option<i64>, reque
                AND NOT EXISTS (
                  SELECT 1 FROM prs p3 WHERE p3.lease = l.id AND p3.pr <> s.pr AND p3.state = 'merged'
                )
-             ORDER BY l.id, s.pr",
+             ORDER BY l.id, s.pr DESC",
             [pr],
         )?;
         let mut released = vec![];
@@ -275,6 +275,11 @@ pub fn release_fulfilled_leases_for_closed_prs(ctx: &Ctx, pr: Option<i64>, reque
             if ctx.db.run("UPDATE leases SET state = 'released', release_reason = 'no-progress', ended_at = ? WHERE id = ? AND state = 'fulfilled'", [&now, &lease])? == 0 {
                 continue;
             }
+            let closed_unmerged_count = ctx.db.count(
+                "SELECT COUNT(*) AS n FROM audit
+                 WHERE object = ? AND op = 'lease.release' AND json_extract(data, '$.closed_pr_unmerged') = 1",
+                [&lease],
+            )? + 1;
             // Issue #75056: ensure a closed `prs` row exists even if `pr.opened` was missed so
             // `has_open_answer` / `open_answer_prs` do not leave the task trapped in `answer-in-review`.
             ctx.db.run(
@@ -289,6 +294,7 @@ pub fn release_fulfilled_leases_for_closed_prs(ctx: &Ctx, pr: Option<i64>, reque
                 reason: Some("no-progress".into()), request_id: request_id.into(),
                 data: json!({
                     "ended_at": now, "release_reason": "no-progress", "pr": pr, "closed_pr_unmerged": true,
+                    "closed_unmerged_count": closed_unmerged_count,
                 }),
             })?;
             released.push(ReleasedClosedPrLease { lease, task, pr });

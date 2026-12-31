@@ -464,6 +464,24 @@ pub fn check_pr_title_and_form(
     out
 }
 
+/// Issue #123416: new graveyard records with `kind: failed-refutation` are only allowed for `refute-attempt` tasks.
+pub fn check_graveyard_failed_refutation_task_kind(path: &str, data: &Value, task_kind: Option<&str>) -> Vec<Issue> {
+    if !path.starts_with("graveyard/GRV-") || !path.ends_with(".md") {
+        return vec![];
+    }
+    let Some(tk) = task_kind.filter(|k| !k.is_empty() && *k != "refute-attempt") else {
+        return vec![];
+    };
+    if data.get("kind").and_then(Value::as_str) != Some("failed-refutation") {
+        return vec![];
+    }
+    vec![err(
+        path,
+        "graveyard.failed-refutation-task-kind",
+        format!("graveyard records with kind: failed-refutation are only allowed for refute-attempt tasks (this task has kind {tk}; use kind: null-result)"),
+    )]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -557,5 +575,16 @@ mod tests {
             "findings/coverage/COV-LSE-000456.md",
             &json!({ "id": "COV-LSE-000456", "task": "TASK-000789", "lease": "LSE-000789" }),
         ).is_empty());
+    }
+
+    #[test]
+    fn failed_refutation_graveyard_requires_refute_attempt_task_kind() {
+        let grv = json!({ "id": "GRV-090001", "kind": "failed-refutation", "task": "TASK-000100" });
+        let bad = check_graveyard_failed_refutation_task_kind("graveyard/GRV-090001.md", &grv, Some("lead-research"));
+        assert_eq!(bad.iter().map(|i| i.rule.as_str()).collect::<Vec<_>>(), vec!["graveyard.failed-refutation-task-kind"]);
+        assert!(check_graveyard_failed_refutation_task_kind("graveyard/GRV-090001.md", &grv, Some("refute-attempt")).is_empty());
+        assert!(check_graveyard_failed_refutation_task_kind("graveyard/GRV-090001.md", &grv, None).is_empty());
+        let null_res = json!({ "id": "GRV-090002", "kind": "null-result", "task": "TASK-000100" });
+        assert!(check_graveyard_failed_refutation_task_kind("graveyard/GRV-090002.md", &null_res, Some("lead-research")).is_empty());
     }
 }

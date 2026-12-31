@@ -2,11 +2,15 @@
 //! Not ported: prompts (`AUTO_REVIEW_SYSTEM`, including `third-party-zero-days` CVD exclusion vs in-scope exploratory
 //! campaign pins `PIN-EXT-ext-libsecp521r1` and `PIN-EXT-ext-schnorr448`, #61824) and the panel's vote, which only the
 //! Lambda uses.
+use crate::checker::packed_json::Json;
 use super::model::{RecordFile, SEVERITIES};
 use crate::{js, util::{Error, Res, strings}};
+use parking_lot::RwLock;
 use regex::Regex;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{borrow::Cow, collections::HashMap, sync::LazyLock};
 
 pub const AUTO_REVIEW_VERDICTS: [&str; 6] = ["valid", "invalid", "duplicate", "needs-info", "out-of-scope", "trivial"];
@@ -166,7 +170,20 @@ pub fn has_unverified_execution_caveat(reasoning: &str) -> bool {
         r"(?i-u)\b(could not (be )?verif|cannot (be )?verif|can't (be )?verif|unable to (verif|execut|run)|not independently (verif|execut)",
         r"|without (running|executing|verifying) (the )?(harness|vectors|adapter|tests?)|harness( output)? (could|can) ?not be|(test )?vectors (could|can) ?not be)\b",
     )).unwrap());
-    CAVEAT.is_match(reasoning)
+    // By SHA-256 of the text: every list of the designations asks this of all of them again.
+    static KNOWN: LazyLock<RwLock<FxHashMap<[u8; 32], bool>>> = LazyLock::new(Default::default);
+    const MAX: usize = 200_000;
+    let key: [u8; 32] = Sha256::digest(reasoning).into();
+    if let Some(known) = KNOWN.read().get(&key) {
+        return *known;
+    }
+    let found = CAVEAT.is_match(reasoning);
+    let mut all = KNOWN.write();
+    if all.len() >= MAX {
+        all.clear();
+    }
+    all.insert(key, found);
+    found
 }
 
 /// Whether `object` is a cross-test vector set (`TVS-*`) or adapter (`ADP-*`) whose execution requires verification.
@@ -223,8 +240,8 @@ pub fn is_proof_related(record: &RecordFile) -> bool {
     static PROOF_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u)(^|/)(proofs?|lean|rocq|coq|theories)(/|$)|\.(v|lean)$").unwrap());
     static SA_LEAN_PIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^PIN-[A-Za-z0-9]+-sa-lean-").unwrap());
     static LIBSHRINCS_PIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^PIN-[A-Za-z0-9]+-libshrincs(?-u:\b)").unwrap());
-    let items = |key: &str| record.get(key).and_then(Value::as_array).into_iter().flatten();
-    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_owned);
+    let items = |key: &str| record.get(key).and_then(Json::as_array).into_iter().flatten();
+    let text = |v: &Json, key: &str| v.get(key).and_then(Json::as_str).map(str::to_owned);
     let mut ids = strings(record.get("targets")).into_iter().chain(items("links").filter_map(|l| text(l, "target")));
     ids.any(|id| id.starts_with("PRF-") || SA_LEAN_PIN.is_match(&id)) || items("pins").any(|p| text(p, "pin").is_some_and(|pin| {
         SA_LEAN_PIN.is_match(&pin) || (LIBSHRINCS_PIN.is_match(&pin) && text(p, "path").is_some_and(|path| PROOF_PATH.is_match(&path)))

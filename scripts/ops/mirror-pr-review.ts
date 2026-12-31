@@ -40,6 +40,8 @@ import {
 import { loadRepo } from "../../checker/src/loader.ts";
 import type { FindingBundle } from "../../checker/src/model.ts";
 import { buildZeroSecretSandboxEnv } from "../../infra/mirror-patcher/src/sandbox.ts";
+import { makeLogger } from "../../infra/lambdas/lib/env.ts";
+import { fetchMirrorSnapshot } from "../../infra/lambdas/mirror-sync/snapshot-source.ts";
 import {
   collectAcceptedFindingsFromSnapshot,
   isMirrorBotAuthor,
@@ -47,9 +49,10 @@ import {
 } from "../../infra/mirror-worker/src/runtime.ts";
 
 const DEFAULT_REGION = process.env.AWS_REGION ?? "us-east-1";
-const DEFAULT_BROKER_FN = process.env.BROKER_FUNCTION_NAME ?? "shrincs-review-broker-mirror";
+const DEFAULT_BROKER_FN = process.env.BROKER_FUNCTION_NAME ?? "shrincs-review-broker-mirror-sync";
 const DEFAULT_SITE_ORIGIN = process.env.SITE_ORIGIN ?? "https://shrincs.review";
 const DEFAULT_API_BASE = process.env.TASK_API_BASE ?? "https://shrincs.review";
+const DEFAULT_HMAC_SECRET_ID = process.env.INTERNAL_HMAC_SECRET_ARN ?? "shrincs-review/internal-hmac-mirror";
 
 const HARDENED_GIT_ARGS = [
   "-c",
@@ -323,7 +326,10 @@ async function onboardStackedMirror(mirror: MirrorEntryConfig, dryRun: boolean):
     const token = requestBrokerToken(mirror.mirror_repo);
     const pushSpecs = [...builtShas.entries()].map(([branch, sha]) => `+${sha}:refs/heads/${branch}`);
     runGit(["push", "--quiet", `https://github.com/${mirror.mirror_repo}.git`, ...pushSpecs], scratch, gitHubAuthEnv(token));
-    await ghApi(token, "PATCH", `/repos/${mirror.mirror_repo}`, { default_branch: "main" });
+    const repoMeta = await ghApi<{ default_branch?: string }>(token, "GET", `/repos/${mirror.mirror_repo}`);
+    if (repoMeta.default_branch !== "main") {
+      await ghApi(token, "PATCH", `/repos/${mirror.mirror_repo}`, { default_branch: "main" });
+    }
     console.log(`  [ok] pushed stacked branches: ${[...builtShas.keys()].join(" -> ")}`);
 
     const prLabels: MirrorLabelSpec[] = stack
@@ -428,8 +434,34 @@ async function publishIsolatedReviews(repoRoot: string, mirror: MirrorEntryConfi
   const cfg = loadMirrorsConfig(repoRoot);
   if (!cfg) throw new Error(`Missing config/mirrors.yaml in ${repoRoot}`);
 
-  const snapRes = await fetch(`${DEFAULT_API_BASE.replace(/\/$/, "")}/api/v1/snapshot`);
-  const snapshot = snapRes.ok ? ((await snapRes.json()) as PublicSnapshotData) : {};
+  let snapshot: PublicSnapshotData = {};
+  try {
+    const hmacSecret = execFileSync(
+      "aws",
+      [
+        "secretsmanager",
+        "get-secret-value",
+        "--region",
+        DEFAULT_REGION,
+        "--secret-id",
+        DEFAULT_HMAC_SECRET_ID,
+        "--query",
+        "SecretString",
+        "--output",
+        "text",
+      ],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    ).trim();
+    const fetched = await fetchMirrorSnapshot(
+      { taskApiBase: DEFAULT_API_BASE, internalHmacSecretArn: DEFAULT_HMAC_SECRET_ID },
+      { fetchFn: fetch, secrets: { getString: async () => hmacSecret }, log: makeLogger({ lambda: "mirror-pr-review" }) },
+      `pr-review-${Date.now().toString(36)}`,
+    );
+    snapshot = fetched.snapshot;
+  } catch {
+    const snapRes = await fetch(`${DEFAULT_API_BASE.replace(/\/$/, "")}/api/v1/snapshot`);
+    snapshot = snapRes.ok ? ((await snapRes.json()) as PublicSnapshotData) : {};
+  }
   const enabledMirrorCfg = {
     ...cfg,
     mirrors: [{ ...mirror, enabled: true }],

@@ -173,23 +173,23 @@ fn stress_repo(root: &Path, extra_tasks: usize, changed: bool) -> RepoContent {
     let template = repo.tasks[0].clone();
     for i in 0..extra_tasks {
         let id = format!("TASK-{:06}", 10_000 + i);
-        let mut data = template.data.clone();
+        let mut data = template.data.to_value();
         let title = if changed && i == 0 { "Changed stress task".to_string() } else { format!("Stress task {i}") };
         data["id"] = json!(id);
         data["title"] = json!(title);
         data["scope"] = json!(format!("Stress scope for task {i} with enough text to compile fields."));
         data["targets"] = json!(["SPC-state"]);
         data["pins"] = json!([{ "pin": "PIN-R0-bip", "path": "SHRINCS.md" }]);
-        repo.tasks.push(Arc::new(RecordFile { path: format!("tasks/{id}.md"), data, body: String::new() }));
+        repo.tasks.push(Arc::new(RecordFile { path: format!("tasks/{id}.md"), data: data.into(), body: "".into() }));
     }
     if changed {
         let id = format!("TASK-{:06}", 10_000 + extra_tasks);
-        let mut data = template.data.clone();
+        let mut data = template.data.to_value();
         data["id"] = json!(id);
         data["title"] = json!("Added stress task");
         data["targets"] = json!(["SPC-state"]);
         data["pins"] = json!([{ "pin": "PIN-R0-bip", "path": "SHRINCS.md" }]);
-        repo.tasks.push(Arc::new(RecordFile { path: format!("tasks/{id}.md"), data, body: String::new() }));
+        repo.tasks.push(Arc::new(RecordFile { path: format!("tasks/{id}.md"), data: data.into(), body: "".into() }));
     }
     repo
 }
@@ -414,42 +414,42 @@ fn profile_unchanged_import_at_scale() {
     let mut repo = base;
     for i in 0..tasks_n {
         let id = format!("TASK-{:06}", 100_000 + i);
-        let mut data = template_task.data.clone();
+        let mut data = template_task.data.to_value();
         data["id"] = json!(id);
         data["title"] = json!(format!("Stress task {i}"));
         data["scope"] = json!("Stress scope for a task with enough text to compile fields.");
         data["targets"] = json!(["SPC-state"]);
         data["pins"] = json!([{ "pin": "PIN-R0-bip", "path": "SHRINCS.md" }]);
-        repo.tasks.push(Arc::new(RecordFile { path: format!("tasks/{id}.md"), data, body: String::new() }));
+        repo.tasks.push(Arc::new(RecordFile { path: format!("tasks/{id}.md"), data: data.into(), body: "".into() }));
     }
     for i in 0..findings_n {
         let n = 100_000 + i;
         let id = format!("FND-{n:06}");
-        let mut fdata = template_finding.finding.data.clone();
+        let mut fdata = template_finding.finding.data.to_value();
         fdata["id"] = json!(id);
         fdata["title"] = json!(format!("Stress finding {i}"));
         if let Some(o) = fdata.as_object_mut() { o.remove("task"); o.remove("lease"); }
-        let finding = Arc::new(RecordFile { path: format!("findings/{id}/finding.md"), data: fdata, body: "Body.".into() });
+        let finding = Arc::new(RecordFile { path: format!("findings/{id}/finding.md"), data: fdata.into(), body: "Body.".into() });
         let mut reviews = Vec::new();
         for (j, r) in template_finding.reviews.iter().enumerate() {
             let rid = format!("REV-{:06}", 200_000 + i * 2 + j);
-            let mut rdata = r.data.clone();
+            let mut rdata = r.data.to_value();
             rdata["id"] = json!(rid);
             rdata["subject"] = json!(id);
             rdata["authors"] = json!([9100 + (i as i64 * 2 + j as i64) % 50]);
-            reviews.push(Arc::new(RecordFile { path: format!("findings/{id}/reviews/{rid}.md"), data: rdata, body: r.body.clone() }));
+            reviews.push(Arc::new(RecordFile { path: format!("findings/{id}/reviews/{rid}.md"), data: rdata.into(), body: r.body.clone() }));
         }
         repo.findings.push(shrincs_api::checker::model::FindingBundle { dir: format!("findings/{id}"), finding, reviews, decisions: vec![], withdrawal: None, evidence: vec![] });
     }
     for i in 0..nodes_n {
         let id = format!("SPC-{i:06}");
         let data = json!({ "id": id, "type": "spec", "title": format!("Node {i}"), "baseline": "R0", "created": "2026-12-01", "authors": [1] });
-        repo.nodes.push(Arc::new(RecordFile { path: format!("graph/spec/{id}.md"), data, body: String::new() }));
+        repo.nodes.push(Arc::new(RecordFile { path: format!("graph/spec/{id}.md"), data: data.into(), body: "".into() }));
     }
     for i in 0..graveyard_n {
         let id = format!("GRV-{:06}", 100_000 + i);
         let data = json!({ "id": id, "type": "graveyard", "kind": "null-result", "title": format!("Null {i}"), "baseline": "R0", "created": "2026-12-01", "authors": [1] });
-        repo.graveyard.push(Arc::new(RecordFile { path: format!("graveyard/{id}.md"), data, body: String::new() }));
+        repo.graveyard.push(Arc::new(RecordFile { path: format!("graveyard/{id}.md"), data: data.into(), body: "".into() }));
     }
     // Initialize a fresh app-facing env but replace content with synthetic repo.
     let env = Env::new();
@@ -749,4 +749,27 @@ fn shared_atlas_cache_is_single_flight_zero_pin_policy_aware_and_lazy_built_at()
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert_eq!(weak_v1.strong_count(), 0, "shared atlas cache must hold zero strong RepoContent pins after publish + drop_stale_atlas");
+
+    // 6. Each build is counted under what made it necessary, for the live status: the four above, then the new content, a promoted
+    //    misalignment, and a designation and a promotion at once.
+    {
+        let ctx = env.app.ctx(Db::hold(&writer));
+        let _ = prepare_lease_atlas(&ctx).unwrap().unwrap();
+        let promote = |n: u8| ctx.db.run(
+            "INSERT INTO misalignments (id, grv_id, mission_lease, proposer, title, proposal, task_id, state, created_at, promoted_at)
+             VALUES (?1, ?2, 'MLS-000001', 88001, 't', 'p', 'TASK-999999', 'promoted', ?3, ?3)",
+            [format!("MIS-00000{n}"), format!("GRV-99999{n}"), ctx.now_iso()],
+        ).unwrap();
+        promote(1);
+        assert!(!lease_atlas_ready(&ctx).unwrap(), "a promoted misalignment must invalidate the atlas");
+        let _ = prepare_lease_atlas(&ctx).unwrap().unwrap();
+        promote(2);
+        ctx.db.run("UPDATE designations SET verdict = 'accept' WHERE object = 'FND-000001'", []).unwrap();
+        let _ = prepare_lease_atlas(&ctx).unwrap().unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 7);
+    }
+    let counted = env.app.atlas_build_stats();
+    let causes: Vec<(&str, u64)> = counted["24h"].as_array().unwrap().iter().map(|b| (b["cause"].as_str().unwrap(), b["count"].as_u64().unwrap())).collect();
+    assert_eq!(causes, [("designation", 2), ("designation+promotion", 1), ("import", 1), ("policy", 1), ("promotion", 1), ("start", 1)], "{counted}");
+    assert_eq!(counted["1h"], counted["24h"]);
 }

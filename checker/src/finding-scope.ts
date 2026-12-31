@@ -7,7 +7,7 @@ import { parseFrontMatter } from "./frontmatter.ts";
 import { err, type Issue } from "./issues.ts";
 import { classifyRecordMission } from "./knowledge-web.ts";
 import type { PointsPolicy } from "./model.ts";
-import { DEFAULT_EXCLUDED_PIN_KEYS, DEFAULT_STRATA_POLICY, type Policy } from "./policy.ts";
+import { DEFAULT_EXCLUDED_PIN_KEYS, DEFAULT_EXCLUDED_PIN_PATH_PREFIXES, DEFAULT_STRATA_POLICY, type Policy } from "./policy.ts";
 import type { BranchInfo, PrFile } from "./pr.ts";
 
 const FINDING_MD_RE = /^findings\/FND-[^/]+\/finding\.md$/;
@@ -36,6 +36,7 @@ const AMENDMENT_EXEMPT_RULES = new Set([
   "finding.pin-required",
   "finding.out-of-scope-rpc",
   "finding.out-of-scope-excluded-pin",
+  "finding.out-of-scope-excluded-path",
   "finding.unsolicited-aux-informational",
   "finding.meta-graveyard-informational",
 ]);
@@ -189,6 +190,48 @@ function resolveExcludedPinKeys(policy?: Policy): Set<string> {
     for (const k of fromDispatch) keys.add(k);
   }
   return keys;
+}
+
+function resolveExcludedPinPathPrefixes(policy?: Policy): Map<string, { key: string; prefixes: string[] }> {
+  const dispatch = policy?.dispatch as
+    | { excluded_pin_path_prefixes?: unknown; replenish?: { excluded_pin_path_prefixes?: unknown } }
+    | undefined;
+  const raw = dispatch?.excluded_pin_path_prefixes ?? dispatch?.replenish?.excluded_pin_path_prefixes;
+  const source: Record<string, unknown> =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : DEFAULT_EXCLUDED_PIN_PATH_PREFIXES;
+  const out = new Map<string, { key: string; prefixes: string[] }>();
+  for (const [key, value] of Object.entries(source)) {
+    if (!Array.isArray(value)) continue;
+    const prefixes = value
+      .filter((p): p is string => typeof p === "string")
+      .map((p) => normalizePinPath(p))
+      .filter((p) => p.length > 0);
+    if (prefixes.length > 0) out.set(key.toLowerCase(), { key, prefixes });
+  }
+  return out;
+}
+
+const EXCLUDED_PATH_TEXT_TOKEN_RE = /(?:^|[\s"'`([/:=,-])\.?\/?([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+)/g;
+
+function matchExcludedPinPathPrefix(textOrPath: string, prefixes: readonly string[]): string | null {
+  const norm = normalizePinPath(textOrPath).toLowerCase();
+  if (!norm) return null;
+  for (const prefix of prefixes) {
+    if (norm.startsWith(prefix.toLowerCase())) return prefix;
+  }
+  return null;
+}
+
+function findExcludedPathTokenInText(text: string, prefixes: readonly string[]): string | null {
+  if (!text) return null;
+  for (const m of text.matchAll(EXCLUDED_PATH_TEXT_TOKEN_RE)) {
+    const token = (m[1] ?? "").replace(/[),.:;'"`]+$/, "");
+    if (!token) continue;
+    if (matchExcludedPinPathPrefix(token, prefixes) !== null) return token;
+  }
+  return null;
 }
 
 function pinKeyFromPinId(pinId: string | undefined): string | null {
@@ -519,6 +562,48 @@ export function checkFindingRecordScope(
         `pins/targets [${matchedKeys.join(", ")}] are inventory-only or related-work-only repos outside active SHRINCS review scope`,
       ),
     );
+  }
+
+  // Rule C2 (#146301): Reject new findings targeting per-pin excluded non-consensus path prefixes
+  // (`policy/dispatch.yaml` `excluded_pin_path_prefixes`), checking both `pins[].path` and path tokens in
+  // `title`, `claim`, and `evidence` when the finding pins that key. Amendments to pre-existing records stay exempt.
+  if (!opts.amendment && concretePinKeys.length > 0) {
+    const excludedPathPrefixes = resolveExcludedPinPathPrefixes(opts.policy);
+    if (excludedPathPrefixes.size > 0) {
+      const evidence = typeof data.evidence === "string" ? data.evidence : "";
+      const checkedKeys = new Set<string>();
+      const matched: string[] = [];
+      for (const p of pins) {
+        const rawKey = pinKeyFromPinId(p.pin);
+        if (!rawKey) continue;
+        const rule = excludedPathPrefixes.get(rawKey.toLowerCase());
+        if (!rule) continue;
+        const normPath = normalizePinPath(p.path);
+        if (normPath && matchExcludedPinPathPrefix(normPath, rule.prefixes) !== null) {
+          matched.push(`${rule.key}:${normPath}`);
+        }
+        if (!checkedKeys.has(rule.key)) {
+          checkedKeys.add(rule.key);
+          for (const field of [title, claim, evidence]) {
+            const hit = findExcludedPathTokenInText(field, rule.prefixes);
+            if (hit !== null) {
+              matched.push(`${rule.key}:${hit}`);
+              break;
+            }
+          }
+        }
+      }
+      if (matched.length > 0) {
+        const unique = [...new Set(matched)].sort();
+        issues.push(
+          err(
+            filePath,
+            "finding.out-of-scope-excluded-path",
+            `excluded non-consensus pin path(s) [${unique.join(", ")}] are outside active SHRINCS review scope (#146301)`,
+          ),
+        );
+      }
+    }
   }
 
   // Rule U1: Reject unsolicited informational findings targeting external/inventory-only software

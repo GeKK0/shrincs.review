@@ -6,6 +6,9 @@ Date: 2026-12-13
 Amends: ADR 0039 (questions to the swarm), whose route and storage this reuses; ADR 0033 (follow-up credit), which
 covers the questions made here as it covers any question. Replaces the unused policy key
 `dispatch.seed_autospawn_when_general_slots_below`.
+Amended by: dispatch-19 (2026-12-28) — `replenish.priority` 96 to 60: a sourcing task ranks under the open questions
+of a higher priority, so the refill starts when a caller has almost none of those left, not at the low-water mark
+(**Rank**, below).
 
 ## Context
 The owner (Rob1Ham) asked on 2026-12-13: "Can we have some rule dynamic where when it get CLOSE to no work, maybe off
@@ -95,6 +98,15 @@ repeats.
 - **Rank.** `priority` 96 puts a sourcing task ahead of the remaining questions (92, 95) in the directed class
   **[design choice]**: at the low-water mark there are still some hundreds of questions, and a lower priority would
   start the refill only when a caller has none left.
+  Since `dispatch-19` (2026-12-28) `priority` is 60, and the refill does start that late: next-task draws among the
+  first `random_top_candidates` (3) a caller may take, so a caller gets a sourcing task only when fewer than three open
+  questions rank above it. Sourcing tasks are opened and closed by the same marks as before. They stay directed
+  (`directed_priority_min` is 50) and rank under asked questions (92), implementer focus (95) and the seeded waves
+  (70 to 95 open that day). Why: sourcing tasks are also opened for one stratum that runs low while the pool as a
+  whole is above `target`, and at 96 they went first. The burst of 2026-12-26 to 12-28 had 2,227 sourcing tasks, 724
+  of them leased and 495 fulfilled, while more than 5,500 questions of priority 70 waited in the backlog. The cost:
+  with the pool really empty, questions arrive only as sourcing leases deliver them, and callers can get no work for
+  a while.
 - **Pay.** The batch is one job. `policy/points.yaml` `question_batch_full: 100` (`points-5`) is the amount for a full
   batch of `questions_per_task` questions accepted as new: 1.00 point in the file's centipoints, below one accepted
   answer (200) and equal to one accepted null result (100). A smaller batch is paid pro rata: the whole-number share

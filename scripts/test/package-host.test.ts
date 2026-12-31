@@ -5,7 +5,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { HEX64, RUST_API_DOCKERFILE, bunFromNpmTarball, litestreamFrom, loadPins, migrationSql, packageHost, rustApiFrom, rustSourceDigest, rustSourceFiles, type HostPins } from "../package/host.ts";
+import { HEX64, RUST_API_DOCKERFILE, bunFromNpmTarball, litestreamFrom, loadPins, migrationSql, packageHost, rustApiDockerPlatform, rustApiFrom, rustSourceDigest, rustSourceFiles, type HostPins } from "../package/host.ts";
 import { createTarGz, readTar } from "../package/tar.ts";
 import { sha256Hex, sha512B64 } from "../package/util.ts";
 
@@ -178,6 +178,14 @@ describe("bin/shrincs-api (ADR 5100)", () => {
     expect(docker).toMatch(/^FROM rust:[\d.]+-bookworm@sha256:[0-9a-f]{64} AS build$/m);
     for (const pkg of /apt-get install ([\s\S]*?) > \/dev\/null/.exec(docker)![1]!.split(/[\s\\]+/).filter((w) => /^[a-z]/.test(w))) expect(pkg).toMatch(/=\d/);
     expect(docker).toContain("--locked");
+    expect(docker).toContain('if [ "$(uname -m)" != "aarch64" ]');
+  });
+
+  it("picks native linux/arm64 Docker platform on arm64 hosts building aarch64", () => {
+    expect(rustApiDockerPlatform("arm64", "aarch64-unknown-linux-gnu")).toBe("linux/arm64");
+    expect(rustApiDockerPlatform("arm64", "x86_64-unknown-linux-gnu")).toBe("linux/amd64");
+    expect(rustApiDockerPlatform("x64", "aarch64-unknown-linux-gnu")).toBe("linux/amd64");
+    expect(rustApiDockerPlatform("x64", "x86_64-unknown-linux-gnu")).toBe("linux/amd64");
   });
 });
 
@@ -196,7 +204,11 @@ describe("host release", () => {
     for (const rel of ["baseline", "governance", "tasks", "findings", "reviews", "decisions", "leads", "graveyard", "graph", "people", "notices"]) {
       if (existsSync(join(fixtureContent, rel))) cpSync(join(fixtureContent, rel), join(fixtureRepo, rel), { recursive: true });
     }
+    // A tracked regular file replaced by a FIFO in the worktree must be skipped, not block the packager.
+    writeFileSync(join(fixtureRepo, "config/fifo-test.json"), "{}\n");
     expect(spawnSync("git", ["add", "."], { cwd: fixtureRepo }).status).toBe(0);
+    rmSync(join(fixtureRepo, "config/fifo-test.json"));
+    expect(spawnSync("mkfifo", [join(fixtureRepo, "config/fifo-test.json")]).status).toBe(0);
 
     const bunTgz = join(tmp, "bun.tgz");
     const ls = join(tmp, "ls.tgz");
@@ -223,9 +235,10 @@ describe("host release", () => {
     expect(readFileSync(join(rel, "bin/litestream-writer"))).toEqual(writer);
     expect(spawnSync("test", ["-x", join(rel, "bin/litestream-writer")]).status).toBe(0);
     for (const p of ["bin/bun", "bin/litestream", "bin/shrincs-api", "app/hostctl.js", "host/shrincs-admin.sh", "host/shrincs-release.sh", "content/config/project.json", "content/policy/rates.yaml",
-      "content/protocol/protocol.txt", "host/install.sh", "host/pins.json", "host/litestream.yml.tmpl", "host/systemd/shrincs-api.service", "release.json", "SHA256SUMS"]) {
+      "content/protocol/protocol.txt", "host/install.sh", "host/pins.json", "host/litestream.yml.tmpl", "host/systemd/shrincs-api.service", "host/systemd/shrincs-alert-shipper.service", "host/shrincs-alert-shipper.py", "release.json", "SHA256SUMS"]) {
       expect(existsSync(join(rel, p)), p).toBe(true);
     }
+    expect(existsSync(join(rel, "content/config/fifo-test.json"))).toBe(false);
     expect(existsSync(join(rel, "host/src"))).toBe(false);
     expect(readdirSync(join(rel, "app"))).toEqual(["hostctl.js"]);
     // Match install.sh: per-file success lines can exceed spawnSync's output buffer.

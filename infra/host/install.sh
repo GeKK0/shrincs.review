@@ -146,7 +146,7 @@ if [ ! -e "${CFG[DB_PATH]}" ] && [ "${SHRINCS_SKIP_RESTORE:-0}" != 1 ]; then
 fi
 
 # ---- systemd units -------------------------------------------------------------------------------------
-UNITS=(shrincs-api.service litestream.service shrincs-snapshot.service shrincs-snapshot.timer shrincs-export.service shrincs-export.timer)
+UNITS=(shrincs-api.service litestream.service shrincs-snapshot.service shrincs-snapshot.timer shrincs-export.service shrincs-export.timer shrincs-alert-shipper.service)
 for u in "${UNITS[@]}"; do
   install -o root -g root -m 0644 "$DEST/host/systemd/$u" "$UNIT_DIR/$u"
 done
@@ -157,6 +157,9 @@ install -o root -g root -m 0755 "$DEST/host/shrincs-admin.sh" "$SBIN_DIR/shrincs
 install -o root -g root -m 0755 "$DEST/host/shrincs-release.sh" "$SBIN_DIR/shrincs-release.tmp"
 mv -f "$SBIN_DIR/shrincs-release.tmp" "$SBIN_DIR/shrincs-release" # A `shrincs-release back` may be reading the old one.
 log "installed $SBIN_DIR/shrincs-admin and $SBIN_DIR/shrincs-release"
+# The alert shipper (host/README.md) runs from here, not from the release: the way back to a release without one keeps it.
+# Like every later step of the shipper this warns and goes on. Its unit is one of UNITS above, which every release carries.
+install -o root -g root -m 0755 "$DEST/host/shrincs-alert-shipper.py" "$SBIN_DIR/shrincs-alert-shipper" || log "WARNING: $SBIN_DIR/shrincs-alert-shipper could not be installed: the alert shipper runs an older program, or none"
 
 # ---- activate (atomic symlink swap) --------------------------------------------------------------------
 PREV="$(readlink "$PREFIX/current" 2>/dev/null || true)"
@@ -180,7 +183,11 @@ log "current -> releases/$VERSION${PREV:+ (was $PREV)}"
 if [ "${SHRINCS_SKIP_SYSTEMCTL:-0}" != 1 ]; then
   systemctl daemon-reload
   systemctl enable litestream.service shrincs-api.service shrincs-snapshot.timer shrincs-export.timer
+  # The alert shipper stands beside the release and is never in its way: these steps warn, they do not wait and do not end the install.
+  systemctl enable shrincs-alert-shipper.service || log "WARNING: shrincs-alert-shipper.service could not be enabled"
   if [ "$START" = 1 ]; then
+    SHIPPER_SINCE="$(date +%s)"
+    systemctl --no-block restart shrincs-alert-shipper.service || log "WARNING: shrincs-alert-shipper.service could not be started"
     # Timers and Litestream first, independently of the API: a failed first API start (egress proxy not ready,
     # fetch-secrets giving up) must not leave the 15-minute snapshot/export timers unstarted (ADR 5070).
     systemctl restart litestream.service || log "WARNING: litestream.service failed to start; systemd retries (Restart=always)"
@@ -189,8 +196,8 @@ if [ "${SHRINCS_SKIP_SYSTEMCTL:-0}" != 1 ]; then
     # below is the real check.
     systemctl restart shrincs-api.service || log "WARNING: shrincs-api.service first start failed; systemd retries it (Restart=always), waiting for healthz"
     # First boot can be slow (proxy still starting, secrets fetch backing off): wait up to SHRINCS_HEALTHZ_TIMEOUT s. An upgrade of
-    # a healthy host has no such excuse: 120 s, or until the program ended twice.
-    HEALTHZ_TIMEOUT="${SHRINCS_HEALTHZ_TIMEOUT:-$([ "$WAS_HEALTHY" = 1 ] && echo 120 || echo 300)}"
+    # a healthy host ends sooner when the program ended twice. The API imports the content before it listens: 136 s on 2026-12-28.
+    HEALTHZ_TIMEOUT="${SHRINCS_HEALTHZ_TIMEOUT:-300}"
     [[ "$HEALTHZ_TIMEOUT" =~ ^[0-9]{1,4}$ ]] || die "SHRINCS_HEALTHZ_TIMEOUT must be a number of seconds"
     healthy=0
     for _ in $(seq 1 "$HEALTHZ_TIMEOUT"); do
@@ -202,10 +209,23 @@ if [ "${SHRINCS_SKIP_SYSTEMCTL:-0}" != 1 ]; then
       if [ "$WAS_HEALTHY" = 1 ] && [ "$(systemctl show -p NRestarts --value shrincs-api.service)" -ge 2 ]; then log "the API ended twice"; break; fi
       sleep 1
     done
+    # /healthz has a connection of its own and says nothing about requests: on 2026-12-28 a release passed it and answered none a
+    # minute later. So an upgrade also has to answer /api/v1/status for a while. Not on the way back: that release must stay.
+    SERVE_SECONDS="${SHRINCS_SERVE_SECONDS:-300}"
+    [[ "$SERVE_SECONDS" =~ ^[0-9]{1,4}$ ]] || die "SHRINCS_SERVE_SECONDS must be a number of seconds"
+    if [ "$healthy" = 1 ] && [ "$WAS_HEALTHY" = 1 ] && [ "${SHRINCS_NO_BACK:-0}" != 1 ] && [ "$SERVE_SECONDS" -gt 0 ]; then
+      log "watching /api/v1/status for ${SERVE_SECONDS}s"
+      missed=0 until=$((SECONDS + SERVE_SECONDS))
+      while [ "$SECONDS" -lt "$until" ]; do
+        if curl -fsS --max-time 10 --noproxy '*' "http://127.0.0.1:${CFG[API_PORT]}/api/v1/status" >/dev/null 2>&1; then missed=0; else missed=$((missed + 1)); fi
+        if [ "$missed" -ge 3 ]; then healthy=0; log "the API does not answer requests"; break; fi
+        sleep 5
+      done
+    fi
     if [ "$healthy" != 1 ]; then
-      log "API did not become healthy within ${HEALTHZ_TIMEOUT}s; see journalctl -u shrincs-api"
+      log "API did not become healthy within ${HEALTHZ_TIMEOUT}s, or stopped answering; see journalctl -u shrincs-api"
       if [ "$WAS_HEALTHY" = 1 ] && [ "${SHRINCS_NO_BACK:-0}" != 1 ] && [ "$PREV" != "releases/$VERSION" ] && [ -x "$PREFIX/$PREV/bin/shrincs-api" ]; then
-        SHRINCS_FROM_FAILED=1 SHRINCS_HEALTHZ_TIMEOUT=120 "$SBIN_DIR/shrincs-release" back "${PREV#releases/}" || die "release $VERSION failed, and so did the way back to ${PREV#releases/}"
+        SHRINCS_FROM_FAILED=1 SHRINCS_HEALTHZ_TIMEOUT=300 "$SBIN_DIR/shrincs-release" back "${PREV#releases/}" || die "release $VERSION failed, and so did the way back to ${PREV#releases/}"
         die "release $VERSION failed: ${PREV#releases/} runs again"
       fi
       die "release $VERSION is installed but not healthy"
@@ -217,6 +237,28 @@ fi
 if [ "${SHRINCS_NO_BACK:-0}" != 1 ] && [ -n "$PREV" ] && [ "$PREV" != "releases/$VERSION" ] && [ -d "$PREFIX/$PREV" ]; then
   ln -sfn "$PREV" "$PREFIX/previous.tmp"
   mv -Tf "$PREFIX/previous.tmp" "$PREFIX/previous"
+fi
+
+# ---- the alert path shows that it delivers, or the installer says loudly that it does not -------------------------------
+# After its start the shipper sends a heartbeat that it has read back from the journal, and says so when CloudWatch Logs has accepted
+# it. From 2026-12-10 to 12-28 nothing looked for that: the log group held 0 bytes and its six alarms could not fire. The release runs by
+# now, so a silent shipper is a loud line here and the heartbeat alarm, never a failed install. The shipper started before the API
+# did: this waits until SHRINCS_ALERT_PROOF_SECONDS after that start, which is over on a host that had to import the content.
+if [ "${SHRINCS_SKIP_SYSTEMCTL:-0}" != 1 ] && [ "$START" = 1 ]; then
+  PROOF_SECONDS="${SHRINCS_ALERT_PROOF_SECONDS:-30}"
+  [[ "$PROOF_SECONDS" =~ ^(0|[1-9][0-9]{0,2})$ ]] || PROOF_SECONDS=30 # No leading zero: "08" is not a number to bash.
+  proven=0
+  while :; do
+    said="$(timeout 10 journalctl -q --no-pager -o cat -u shrincs-alert-shipper.service --since "@$SHIPPER_SINCE" 2>/dev/null || true)"
+    case "$said" in *'shrincs-alert-shipper: CloudWatch Logs accepted '*) proven=1; break ;; esac
+    [ "$(date +%s)" -lt "$((SHIPPER_SINCE + PROOF_SECONDS))" ] || break
+    sleep 1
+  done
+  if [ "$proven" = 1 ]; then
+    log "alert shipper: CloudWatch Logs accepted a marker that was sent after this install started the shipper"
+  else
+    log "WARNING: THE ALERT SHIPPER DELIVERS NOTHING. CloudWatch Logs has accepted no marker since its start $(($(date +%s) - SHIPPER_SINCE)) s ago, so no ALERT alarm of this host can fire. See: journalctl -u shrincs-alert-shipper -b --no-pager | grep -E 'CloudWatch Logs accepted|send attempt' | tail -n 3"
+  fi
 fi
 
 # ---- keep the current release, the one before it and the three newest others --------------------------------------------

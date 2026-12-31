@@ -5,7 +5,7 @@ use common::{Answer, Fake, Temp, content_tree, ok, status, tarball, wait};
 use reqwest::{Method, Response};
 use serde_json::{Value, json};
 use shrincs_api::{
-    api_config::{Env, load_api_config}, checker::loader, db::{Db, open_db}, http_client::Stop, latch::MakingHook, snapshot_service::Stage, server::{Parts, Server, serve}, util::hmac_hex,
+    api_config::{Env, load_api_config}, checker::loader, db::{Db, open_db}, http_client::Stop, latch::MakingHook, snapshot_service::{SnapshotService, Stage}, server::{Parts, Server, serve}, util::hmac_hex,
 };
 use std::{
     collections::HashSet, net::SocketAddr, path::Path, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}}, time::{Duration, Instant},
@@ -243,8 +243,9 @@ async fn starts_serves_and_stops() {
     assert_eq!((health.status().as_u16(), health.headers()["cache-control"].to_str().unwrap()), (200, "no-store"));
     assert_eq!(answer(health).await.1, json!({ "ok": true }));
     assert_eq!(api.get("/api/v1/status").await.status(), 200);
-    // The boot poll found a newer main.
+    // The boot poll found a newer main, and its import ended: after the rows come the atlas it waits for and its steps.
     wait(|| !api.rows("SELECT 1 FROM tasks WHERE id = 'TASK-000900'").is_empty()).await;
+    wait(|| api.lines().iter().any(|l| l.contains("\"content-sync.imported\""))).await;
     {
         let s = api.server.upgrade().unwrap();
         let f = s.app.flags.read().clone();
@@ -405,6 +406,35 @@ async fn reads_go_on_during_an_import_and_never_see_half_of_it() {
     assert_eq!(api.rows("SELECT COUNT(*) AS n FROM audit WHERE op = 'content.sync' AND new_state = 'imported'"), [json!({ "n": 3 })]);
     drop(server);
     api.stop().await;
+}
+
+/// An import records its phases in the memory watch, and waits for the knowledge atlas it puts in hand after publishing before its
+/// steps begin: built beside them, the two together added GB to its peak.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_builds_the_atlas_before_its_steps() {
+    let mut api = Start::new(0).go().await;
+    let server = api.server.upgrade().unwrap();
+    // An atlas that takes long, as in production: a prepare that ran beside the steps would still run when they begin.
+    let _ = server.app.state.get(MakingHook::default).0.set(Box::new(|name| if name == "knowledge-atlas" { std::thread::sleep(Duration::from_millis(300)) }));
+    api.world.publish(B, "TASK-000900");
+    api.event(json!({ "type": "push", "ref": "refs/heads/main", "after": B })).await;
+    let jobs = || {
+        let live = shrincs_api::memory_watch::status(&server.app).unwrap();
+        live["recent"].as_array().unwrap().iter().map(|j| (j["job"].as_str().unwrap().to_owned(), js_ms(&j["at"]), j["ms"].as_i64().unwrap())).collect::<Vec<_>>()
+    };
+    wait(|| jobs().iter().any(|j| j.0 == "content-sync:steps")).await;
+    let jobs = jobs();
+    let find = |name: &str| jobs.iter().find(|j| j.0 == name).unwrap_or_else(|| panic!("{name}: {jobs:?}")).clone();
+    let (verify, publish, steps) = (find("content-sync:verify"), find("content-sync:publish"), find("content-sync:steps"));
+    assert!(verify.1 + verify.2 <= publish.1 && publish.1 + publish.2 <= steps.1, "{jobs:?}");
+    let between = jobs.iter().filter(|j| j.0 == "prepare" && j.1 >= publish.1 + publish.2 && j.1 + j.2 <= steps.1).count();
+    assert!(between >= 1, "a prepare between publishing and the steps: {jobs:?}");
+    drop(server);
+    api.stop().await;
+}
+
+fn js_ms(v: &Value) -> i64 {
+    shrincs_api::js::parse_date(v.as_str().unwrap()).unwrap()
 }
 
 /// COMMIT itself can wait for the disk. Reads that begin then get the side that their snapshot is on, and wait for nothing.
@@ -668,8 +698,11 @@ async fn many_writes_at_once() {
             events.sort();
             assert_eq!(events, [200, 409], "the same delivery twice");
             assert_eq!(api.event(json!({ "type": "pr.merged", "pr": 900 + n })).await.0, 200);
+            // Issues #132284, #133436: `pr.merged` fulfills the matching author lease automatically, so a subsequent
+            // `release` with `reason: "submitted"` refuses with `400 lease-fulfilled`.
             let (status, body) = api.post(&format!("/api/v1/leases/{lease}/release"), Some(&token), json!({ "reason": "submitted" })).await;
-            assert_eq!(status, 200, "{body}");
+            assert_eq!(status, 400, "{body}");
+            assert_eq!(body["reason"], "lease-fulfilled", "{body}");
             // Asks for the answered tasks, which the merge has just changed.
             let (status, body) = api.post("/api/v1/leases/next", Some(&token), json!({ "agent": agent("")["agent"] })).await;
             assert!(status == 200 || body["error"] == "no-work", "{status} {body}");
@@ -680,7 +713,8 @@ async fn many_writes_at_once() {
     assert!(reader.join().unwrap() > 0);
     for (sql, n) in [
         ("SELECT COUNT(*) AS n FROM notes", PEOPLE * NOTES), ("SELECT COUNT(DISTINCT content) AS n FROM notes", PEOPLE * NOTES), ("SELECT COUNT(*) AS n FROM prs WHERE state = 'merged'", PEOPLE),
-        ("SELECT COUNT(*) AS n FROM leases WHERE release_reason = 'submitted' AND hb_seq = 1", PEOPLE), ("SELECT COUNT(*) AS n FROM audit WHERE op = 'lease.release'", PEOPLE),
+        ("SELECT COUNT(*) AS n FROM leases WHERE state = 'fulfilled' AND hb_seq = 1", PEOPLE), ("SELECT COUNT(*) AS n FROM submissions WHERE closing = 1", PEOPLE),
+        ("SELECT COUNT(*) AS n FROM audit WHERE op = 'lease.fulfill'", PEOPLE),
     ] {
         assert_eq!(api.rows(sql), [json!({ "n": n })], "{sql}");
     }
@@ -767,8 +801,8 @@ async fn write_refusal_reaches_both_status_pages_even_when_cached() {
     }
     for (class, paths) in [
         (Class::Assign, vec!["leases/next".to_owned(), "leases/claim".to_owned()]),
-        (Class::Quick, vec![format!("leases/{lease}/heartbeat"), format!("leases/{lease}/notes"), format!("leases/{lease}/release"), "ids/reserve".into()]),
-        (Class::Other, vec![format!("leases/{lease}/submissions"), "reports/prior-work".into(), "reports/bug".into(), "auth/device/start".into()]),
+        (Class::Quick, vec![format!("leases/{lease}/heartbeat"), format!("leases/{lease}/notes"), format!("leases/{lease}/release"), format!("leases/{lease}/submissions"), "ids/reserve".into()]),
+        (Class::Other, vec!["reports/prior-work".into(), "reports/bug".into(), "auth/device/start".into()]),
     ] {
         let _slots: Vec<_> = std::iter::from_fn(|| server.turns.admit(class)).collect();
         for path in paths {
@@ -812,6 +846,75 @@ async fn live_status_shows_who_held_the_writer() {
         assert!(h["count"].as_u64().unwrap() >= 1 && h["max_ms"].as_u64().unwrap() <= h["total_ms"].as_u64().unwrap(), "{h}");
     }
     assert!(writer["busy_pct_5m"].as_f64().unwrap() >= 0.0);
+    // The memory watch: the startup's import is the first heavy job, and nothing heavy is left running.
+    let memory = live.pointer("/service/memory_detail").unwrap_or_else(|| panic!("no service.memory_detail: {live}"));
+    let jobs = memory["recent"].as_array().unwrap().iter().map(|j| j["job"].as_str().unwrap()).collect::<Vec<_>>();
+    assert!(jobs.contains(&"startup-import"), "{memory}");
+    for k in ["rss_mb", "peak_rss_mb", "anon_mb", "file_mb"] {
+        assert!(memory[k].is_u64(), "{k}: {memory}");
+    }
+    api.stop().await;
+}
+
+/// The live status says what assignments waited for: their turn at the writer, or the knowledge atlas, which is built again after
+/// each promoted misalignment. It counts those builds by cause, and the refused writes of a day by class and reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_status_says_what_assignments_waited_for() {
+    use shrincs_api::turns::Class;
+    let mut api = Start::new(1).go().await;
+    let token = api.sign_in().await;
+    claim(&api, &token, 0).await;
+    let server = api.server.upgrade().unwrap();
+    let other = rusqlite::Connection::open(api.tmp.join("api.sqlite")).unwrap();
+    other.busy_timeout(Duration::from_secs(5)).unwrap();
+    let next = || api.post("/api/v1/leases/next", Some(&token), json!({ "agent": agent("")["agent"] }));
+    let mut tries = 0;
+    let live = loop {
+        // A promotion changes the stamp of the atlas, so the next assignment finds it out of date: it gives the writer back, waits
+        // for the build and takes the writer again. Only a sweep that prepares between the two lines leaves it nothing to wait for.
+        other.execute(
+            "INSERT INTO misalignments (id, grv_id, mission_lease, proposer, title, proposal, task_id, state, created_at, promoted_at)
+             VALUES (?1, ?2, 'MLS-000001', 1, 't', 'p', 'TASK-999999', 'promoted', ?3, ?3)",
+            rusqlite::params![format!("MIS-00000{tries}"), format!("GRV-99999{tries}"), shrincs_api::util::iso(shrincs_api::aws::system_now())],
+        ).unwrap();
+        let (status, body) = next().await;
+        assert_ne!(status, 503, "{body}");
+        // A refusal, which also makes the live status anew within its two seconds.
+        let slots: Vec<_> = std::iter::from_fn(|| server.turns.admit(Class::Assign)).collect();
+        let (status, body) = next().await;
+        assert_eq!((status, body["reason"].as_str()), (503, Some("writes-overloaded")), "{body}");
+        drop(slots);
+        tries += 1;
+        let (_, live) = answer(api.get("/api/v1/status/live").await).await;
+        if live.pointer("/service/writer/assign_5m/prepare_wait/count").and_then(Value::as_u64).unwrap_or_else(|| panic!("no prepare_wait: {live}")) > 0 { break live }
+        assert!(tries < 5, "no assignment waited for the atlas: {live}");
+    };
+    let n = |v: &Value, at: &str| v.pointer(at).and_then(Value::as_u64).unwrap_or_else(|| panic!("{at}: {v}"));
+    let writer = &live["service"]["writer"];
+    for window in ["assign_1m", "assign_5m"] {
+        let a = &writer[window];
+        // The claim and each `next` that was answered took the writer for a first time, and once more after each wait for the atlas.
+        assert!(n(a, "/requests") > tries, "{a}");
+        assert_eq!(n(a, "/rounds"), n(a, "/requests") + n(a, "/prepare_wait/count"), "{a}");
+        for wait in ["turn_wait", "prepare_wait"] {
+            assert!(n(a, &format!("/{wait}/max_ms")) <= n(a, &format!("/{wait}/total_ms")), "{a}");
+        }
+    }
+    // `waits_5m` has an entry for each round, as before.
+    let rounds = writer["waits_5m"].as_array().unwrap().iter().find(|w| w["label"] == "assign").map(|w| n(w, "/count"));
+    assert_eq!(rounds, Some(n(writer, "/assign_5m/rounds")), "{writer}");
+    // One atlas at the start, and one or more for the promotions. An hour holds what a day holds.
+    let builds = &live["service"]["atlas_builds"];
+    let built = |cause: &str| builds["24h"].as_array().unwrap().iter().find(|b| b["cause"] == cause).map_or(0, |b| n(b, "/count"));
+    assert_eq!(built("start"), 1, "{builds}");
+    assert!((1..=tries).contains(&built("promotion")), "{builds}");
+    assert_eq!(builds["1h"], builds["24h"]);
+    for b in builds["24h"].as_array().unwrap() {
+        assert!(n(b, "/max_ms") <= n(b, "/total_ms"), "{b}");
+    }
+    let refused = json!([{ "class": "assign", "reason": "class-full", "count": tries }]);
+    assert_eq!(live["service"]["write_refusals"], json!({ "1h": refused, "24h": refused }), "{live}");
+    drop(server);
     api.stop().await;
 }
 
@@ -1205,6 +1308,9 @@ async fn repeats_hold_no_place_at_the_writer() {
     assert_eq!((bodies.len(), other.await.unwrap().0, api.rows("SELECT 1 FROM notes").len()), (1, 409, 1));
     // The key is stored now: a late repeat gets the same.
     assert_eq!(send("Read the restore path.").await.unwrap().1.to_string(), *bodies.iter().next().unwrap());
+    // The live status keeps the one refusal under its reason. It had no class yet: it never came to the writer's queue.
+    let (_, live) = answer(api.get("/api/v1/status/live").await).await;
+    assert_eq!(live["service"]["write_refusals"]["24h"], json!([{ "reason": "repeat", "count": 1 }]), "{live}");
     drop(server);
     Arc::into_inner(api).unwrap().stop().await;
 }
@@ -1286,6 +1392,191 @@ async fn mcp_without_the_writer() {
     drop(busy);
     drop(server);
     Arc::into_inner(api).unwrap().stop().await;
+}
+
+/// Heavy background jobs take turns: a snapshot build does not start beside another heavy job, and its turn is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heavy_jobs_take_turns() {
+    let mut api = Start::new(0).go().await;
+    let server = api.server.upgrade().unwrap();
+    let app = server.app.clone();
+    without_a_snapshot(&server).await;
+    let read = Arc::new(AtomicBool::new(false));
+    let seen = read.clone();
+    let _ = app.snapshots.get().unwrap().stage.set(Box::new(move |stage| if stage == Stage::Read { seen.store(true, Ordering::SeqCst) }));
+    // Startup jobs (a snapshot build, the first content-sync poll and the prepare it waits for) may have the turn still.
+    let held = app.heavy_turn("held").await;
+    assert!(app.try_heavy_turn("other").is_none() && app.heavy_turn_blocking("other", || true).is_none());
+    let waiter = tokio::spawn({
+        let app = app.clone();
+        async move { drop(app.heavy_turn("waiter").await) }
+    });
+    SnapshotService::begin(&app);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!waiter.is_finished() && app.snapshots.get().unwrap().is_building() && !read.load(Ordering::SeqCst));
+    drop(held);
+    waiter.await.unwrap();
+    wait(|| !app.snapshots.get().unwrap().is_building()).await;
+    assert!(read.load(Ordering::SeqCst));
+    let live = answer(api.get("/api/v1/status/live").await).await.1;
+    let jobs: Vec<&str> = live["service"]["memory_detail"]["recent"].as_array().unwrap().iter().filter_map(|j| j["job"].as_str()).collect();
+    for job in ["held", "waiter", "snapshot"] {
+        assert!(jobs.contains(&job), "{job}: {jobs:?}");
+    }
+    drop((app, server));
+    api.stop().await;
+}
+
+/// The MCP corpus takes its turn among the heavy jobs, and requests never wait for it. With none at all while another job has the
+/// turn, one is made beside it for every request. With one, that serves while the turn is taken, and the designations show once the
+/// turn is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mcp_corpus_takes_its_turn() {
+    let mut api = Start::new(0).go().await;
+    let server = api.server.upgrade().unwrap();
+    let app = server.app.clone();
+    let corpus = {
+        let (app, writer) = (app.clone(), server.writer.clone());
+        move || shrincs_api::mcp::corpus::corpus(&app.ctx(Db::hold(&writer))).unwrap()
+    };
+    let jobs = |name: &str| {
+        let live = shrincs_api::memory_watch::status(&app).unwrap();
+        live["recent"].as_array().unwrap().iter().filter(|j| j["job"] == name).count()
+    };
+    // Startup jobs (a snapshot build, the first content-sync poll) may have the turn still.
+    let held = app.heavy_turn("held").await;
+    let asked: Vec<_> = (0..6).map(|_| tokio::task::spawn_blocking(corpus.clone())).collect();
+    let mut made = vec![];
+    for a in asked {
+        made.push(a.await.unwrap());
+    }
+    assert!(made.iter().all(|c| Arc::ptr_eq(c, &made[0])), "one corpus for all");
+    assert_eq!(jobs("mcp-corpus-beside"), 1, "made once, beside the job that has the turn");
+    drop(held);
+    let first = made.swap_remove(0);
+    // A designation changes the version: while another job has the turn the corpus is served as it is, then made anew.
+    server.writer.lock().execute(
+        "INSERT INTO designations (object, kind, job, content_hash, verdict, confidence, citations, reasoning, model, cost_micros, effect, at)
+         VALUES ('FND-999999', 'finding', 'j', 'h', 'accepted', 0.9, '[]', 'r', 'm', 0, 'none', '2026-12-23T00:00:00.000Z')", [],
+    ).unwrap();
+    let held = app.heavy_turn("held").await;
+    let kept = tokio::task::spawn_blocking(corpus.clone()).await.unwrap();
+    assert!(Arc::ptr_eq(&first, &kept), "served as it is while the turn is taken");
+    drop(held);
+    let next = tokio::task::spawn_blocking(corpus.clone()).await.unwrap();
+    assert!(!Arc::ptr_eq(&first, &next), "made anew once the turn is free");
+    assert_eq!((jobs("mcp-corpus"), jobs("mcp-corpus-beside")), (1, 1));
+    drop((app, server, first, made, kept, next));
+    api.stop().await;
+}
+
+/// A request that waited too long for the corpus another is making comes again later instead of making one of its own: each such
+/// request made a full corpus beside the first, seven at once after an import (2026-12-26), and the API went past its memory limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_that_waited_out_the_mcp_corpus_does_not_make_another() {
+    let mut api = Start::new(0).go().await;
+    let server = api.server.upgrade().unwrap();
+    let app = server.app.clone();
+    let jobs = |name: &str| {
+        let live = shrincs_api::memory_watch::status(&app).unwrap();
+        live["recent"].as_array().unwrap().iter().chain(live["running"].as_array().unwrap()).filter(|j| j["job"] == name).count()
+    };
+    let _ = app.heavy_turn("startup").await;
+    // The first build is held until the late request has its answer. Only the first: a second build fails the test, not hangs it.
+    let (making, release) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+    let (m, r) = (making.clone(), release.clone());
+    let _ = app.state.get(MakingHook::default).0.set(Box::new(move |name| if name == "corpus" && m.fetch_add(1, Ordering::SeqCst) == 0 {
+        while !r.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(5)) }
+    }));
+    let first = {
+        let (app, reader) = (app.clone(), server.readers[0].clone());
+        tokio::task::spawn_blocking(move || shrincs_api::mcp::corpus::corpus(&app.ctx(Db::hold_reader(&reader))).unwrap())
+    };
+    wait(|| making.load(Ordering::SeqCst) == 1).await;
+    let late = {
+        let (app, reader) = (app.clone(), server.readers[1].clone());
+        tokio::task::spawn_blocking(move || {
+            let mut ctx = app.ctx(Db::hold_reader(&reader));
+            ctx.waited_out = true;
+            shrincs_api::mcp::corpus::corpus(&ctx).map(drop).map_err(|e| format!("{e:?}"))
+        })
+    };
+    let late = late.await.unwrap();
+    release.store(true, Ordering::SeqCst);
+    assert!(late.as_ref().is_err_and(|e| e.contains("still-building")), "{late:?}");
+    let first = first.await.unwrap();
+    assert_eq!((making.load(Ordering::SeqCst), jobs("mcp-corpus") + jobs("mcp-corpus-beside")), (1, 1), "one corpus made");
+    drop((app, server, first));
+    api.stop().await;
+}
+
+/// An import keeps the MCP corpus of the content before for the requests meanwhile, and makes the new one at its end, with its turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_makes_the_mcp_corpus_anew_at_its_end() {
+    let mut api = Start::new(0).go().await;
+    let server = api.server.upgrade().unwrap();
+    let app = server.app.clone();
+    let corpus = {
+        let (app, writer) = (app.clone(), server.writer.clone());
+        move || shrincs_api::mcp::corpus::corpus(&app.ctx(Db::hold(&writer))).unwrap()
+    };
+    let jobs = |name: &str| {
+        let live = shrincs_api::memory_watch::status(&app).unwrap();
+        live["recent"].as_array().unwrap().iter().filter(|j| j["job"] == name).count()
+    };
+    let _ = app.heavy_turn("startup").await;
+    let before = tokio::task::spawn_blocking(corpus.clone()).await.unwrap();
+    assert_eq!(jobs("mcp-corpus"), 1);
+    // The old corpus is gone before the new one is made: made beside it, the new one was the import's peak.
+    let old = Arc::downgrade(&before);
+    drop(before);
+    let seen = Arc::new(Mutex::new(vec![]));
+    let (o, s) = (Arc::new(Mutex::new(old.clone())), seen.clone());
+    let _ = app.state.get(MakingHook::default).0.set(Box::new(move |name| if name == "corpus" { s.lock().unwrap().push(o.lock().unwrap().strong_count()) }));
+    api.world.publish(B, "TASK-000900");
+    api.event(json!({ "type": "push", "ref": "refs/heads/main", "after": B })).await;
+    wait(|| jobs("mcp-corpus") == 2).await;
+    assert!(app.content.read().repo_root.contains(B));
+    assert_eq!(*seen.lock().unwrap(), [0], "one corpus made, after the old one was dropped");
+    let after = tokio::task::spawn_blocking(corpus.clone()).await.unwrap();
+    assert!(old.upgrade().is_none());
+    assert_eq!((jobs("mcp-corpus"), jobs("mcp-corpus-beside")), (2, 0), "the request found the import's corpus");
+    drop((app, server, after));
+    api.stop().await;
+}
+
+/// The corpus an import makes waits for the one before, and its content, to be freed: a request that started before the import holds
+/// them, and a build beside them took the API past its memory limit (2026-12-26).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mcp_corpus_after_an_import_waits_for_the_one_before_to_be_freed() {
+    let mut api = Start::new(0).go().await;
+    let server = api.server.upgrade().unwrap();
+    let app = server.app.clone();
+    let corpus = {
+        let (app, writer) = (app.clone(), server.writer.clone());
+        move || shrincs_api::mcp::corpus::corpus(&app.ctx(Db::hold(&writer))).unwrap()
+    };
+    let jobs = |name: &str| {
+        let live = shrincs_api::memory_watch::status(&app).unwrap();
+        live["recent"].as_array().unwrap().iter().filter(|j| j["job"] == name).count()
+    };
+    let _ = app.heavy_turn("startup").await;
+    // A request that started before the import, and still has the corpus of the content before.
+    let before = tokio::task::spawn_blocking(corpus.clone()).await.unwrap();
+    assert_eq!(jobs("mcp-corpus"), 1);
+    let old = Arc::downgrade(&before);
+    api.world.publish(B, "TASK-000900");
+    api.event(json!({ "type": "push", "ref": "refs/heads/main", "after": B })).await;
+    wait(|| app.content.read().repo_root.contains(B)).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(jobs("mcp-corpus"), 1, "no corpus made while the one before is held");
+    drop(before);
+    wait(|| jobs("mcp-corpus") == 2).await;
+    assert!(old.upgrade().is_none());
+    let after = tokio::task::spawn_blocking(corpus.clone()).await.unwrap();
+    assert_eq!((jobs("mcp-corpus"), jobs("mcp-corpus-beside")), (2, 0), "the request found the import's corpus");
+    drop((app, server, after));
+    api.stop().await;
 }
 
 /// When the service cannot build a snapshot, the request builds it, without the writer.

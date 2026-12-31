@@ -7,11 +7,12 @@ Every SHRINCS-related artifact below is *linked and pinned* by full commit hash 
 files, generated `V-up` test-vector rows, PDFs, proofs or images are committed to git (C17, REQ-314, REQ-334).
 Upstream code runs only inside isolated, no-network CI runners at build time.
 
-Attribution lines use the templates of docs/02 §3.3 (our own wording, MIT).
+Attribution lines use the [Template A](#template-a-link-and-pin-in-document-licence-or-no-licence) through
+[Template D](#template-d-apache-20-and-copyleft-courtesy-credit) attribution sections below (our own wording, MIT).
 
 ## First party: `shrincsnet/bitcoin-dev` (owner decision 2026-12-11, ADR 0023)
 
-`shrincsnet/bitcoin-dev` (the SHRINCSNET node, `PIN-R1-net-node`, `first_party: true`) is the organisation's own code,
+`shrincsnet/bitcoin-dev` (the SHRINCSNET node, `PIN-R4-net-node`, `first_party: true`) is the organisation's own code,
 not an upstream third party, so the no-vendoring and quotation limits above and in protocol F6 / 6.7 do not apply to
 it (protocol 0.3.0 section 2.3). Its own licence applies: MIT (Bitcoin Core). Practical effect:
 
@@ -30,6 +31,7 @@ The active baseline is R4 (`baseline/R4/`), carrying forward every R3 pin unchan
 
 - `PIN-R4-libshrincs` promotes `SHRINCS/libshrincs` (`e33b4a62a686330f68b043e1c75ff70deeb8db71`) to a Tier-1 primary cross-review target with 42 verified C, Rocq, audit and test blobs under its stated `MIT` licence (Copyright (c) 2026 `remix7531`, Template C). CompCert and VST libraries remain excluded from our CI by default (Q-L3).
 - `PIN-R4-libshrincs-tutorial` (`0c572e747430af5a4fa7ddd7d3089fdffeb59d7d`, branch `tutorial`), `PIN-R4-libshrincs-hgrind` (`db679c5747bb63d21c9f4e6859b92b4729a0b672`, open `SHRINCS/libshrincs PR 1`) and `PIN-R4-libshrincs-full` (`8d3798fe60f03e12ad71669e55e1e993d7737029`, branch `ssprove/shrincs-rom`) pin companion branches of `SHRINCS/libshrincs` under the same `MIT` repository licence and link-and-pin rules (no upstream files copied).
+- `PIN-R4-anthropic-000002`, `PIN-R4-anthropic-000011`, and `PIN-R4-anthropic-000015` pin `anthropics/crypto-notes` at `a9d52cd52f439085d5bcb306a8c318cd258878e9` (`notes/000002-fast-p521-p384`, `notes/000011-bitcoin-upgrade`, and `notes/000015-processor-model`). Upstream is dual-licensed `MIT` or `CC0 1.0` (`LICENSE-MIT`, `LICENSE-CC0`) and pinned with `license: "MIT"` (Template C). Under `policy/quotes.yaml`, pinned `MIT` sources — including their MIT-licensed Lean 4 files, unlike the `CC-BY-4.0` Lean pins (`sa-lean-1`, `sa-lean-2`) which remain identifier-only — use the permissive quotation tier (at most 300 words per quotation and 800 words per node, Template A attribution) while remaining strictly link-and-pin (never vendored; third-party test vectors retain their own licences).
 
 ## Baseline R3 (2026-12-14, ADR 0045)
 
@@ -141,6 +143,9 @@ Lean code is referenced by imported identifier only and never pasted or adapted.
 - **PIN-R0-famB-rs** (`CC0-1.0`): `XuJiandong/shrincs-rs` at `f597f7990635e626f0d550fd2ef45decfc6fb2c6`, CC0-1.0 (no conditions; credited as a courtesy).
 - **PIN-R0-famC-hashsig** (`MIT`): `andrepatta/hashsig` at `da711b11f03c4af0d610996f89848e9e15770b73`, MIT, Copyright (c) as stated in the repository LICENSE.
 - **PIN-R0-rel-camus** (`MIT`): `SimsGautam/camus-shrincs-kit` at `dd96cef5daa95d13ab43d02e9665b8ed5e986f7d`, MIT, Copyright (c) as stated in the repository LICENSE.
+- **PIN-R4-anthropic-000002** (`MIT`): `anthropics/crypto-notes` (`notes/000002-fast-p521-p384`) at `a9d52cd52f439085d5bcb306a8c318cd258878e9`, dual-licensed MIT or CC0 1.0 (`LICENSE-MIT`, `LICENSE-CC0`); permissive quotation tier (300/800 words, Template A), link-and-pin only (not copied into this repository).
+- **PIN-R4-anthropic-000011** (`MIT`): `anthropics/crypto-notes` (`notes/000011-bitcoin-upgrade`, including Lean 4 proofs) at `a9d52cd52f439085d5bcb306a8c318cd258878e9`, dual-licensed MIT or CC0 1.0 (`LICENSE-MIT`, `LICENSE-CC0`); permissive quotation tier (300/800 words, Template A), link-and-pin only (not copied into this repository).
+- **PIN-R4-anthropic-000015** (`MIT`): `anthropics/crypto-notes` (`notes/000015-processor-model`, including Lean 4 processor-observer proofs) at `a9d52cd52f439085d5bcb306a8c318cd258878e9`, dual-licensed MIT or CC0 1.0 (`LICENSE-MIT`, `LICENSE-CC0`); permissive quotation tier (300/800 words, Template A), link-and-pin only (not copied into this repository).
 
 ## Template D: Apache-2.0 (and copyleft courtesy credit)
 

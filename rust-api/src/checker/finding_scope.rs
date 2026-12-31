@@ -1,9 +1,10 @@
 //! Mission-scope gate for incoming finding PRs (`presubmit`, `shrincs-gate`, and MCP `validate_draft`).
 //! Mirrors checker/src/finding-scope.ts (`checkFindingRecordScope`).
+use crate::checker::packed_json::AnyJson;
 use super::{
     issues::{Issue, err},
     locus::{MissionInput, classify_record_mission},
-    policy::{DEFAULT_EXCLUDED_PIN_KEYS, Policy},
+    policy::{DEFAULT_EXCLUDED_PIN_KEYS, DEFAULT_EXCLUDED_PIN_PATH_PREFIXES, Policy},
     pr::BranchInfo,
 };
 use crate::{
@@ -14,7 +15,7 @@ use indexmap::IndexSet;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, LazyLock},
 };
 
@@ -127,34 +128,41 @@ fn has_line_pin(p: &PinEntry<'_>) -> bool {
     p.lines.is_some_and(|l| LINE_PIN_RE.is_match(js::trim(l)))
 }
 
-fn extract_pins(raw: Option<&Value>) -> Vec<PinEntry<'_>> {
-    let Some(items) = raw.and_then(Value::as_array) else { return vec![] };
+fn extract_pins(raw: Option<&impl AnyJson>) -> Vec<PinEntry<'_>> {
+    let Some(items) = raw.and_then(AnyJson::list) else { return vec![] };
     items
         .iter()
         .filter_map(|item| {
-            let obj = item.as_object()?;
+            let obj = Some(item).filter(|v| v.has_fields())?;
             Some(PinEntry {
-                pin: obj.get("pin").and_then(Value::as_str),
-                path: obj.get("path").and_then(Value::as_str),
-                lines: obj.get("lines").and_then(Value::as_str),
-                symbol: obj.get("symbol").and_then(Value::as_str),
+                pin: obj.field("pin").and_then(AnyJson::text),
+                path: obj.field("path").and_then(AnyJson::text),
+                lines: obj.field("lines").and_then(AnyJson::text),
+                symbol: obj.field("symbol").and_then(AnyJson::text),
             })
         })
         .collect()
 }
 
-fn extract_links(raw: Option<&Value>) -> Vec<LinkEntry<'_>> {
-    let Some(items) = raw.and_then(Value::as_array) else { return vec![] };
+fn extract_links(raw: Option<&impl AnyJson>) -> Vec<LinkEntry<'_>> {
+    let Some(items) = raw.and_then(AnyJson::list) else { return vec![] };
     items
         .iter()
         .filter_map(|item| {
-            let obj = item.as_object()?;
+            let obj = Some(item).filter(|v| v.has_fields())?;
             Some(LinkEntry {
-                link_type: obj.get("type").and_then(Value::as_str),
-                target: obj.get("target").and_then(Value::as_str),
+                link_type: obj.field("type").and_then(AnyJson::text),
+                target: obj.field("target").and_then(AnyJson::text),
             })
         })
         .collect()
+}
+
+/// Whether free text (such as a question title/body or follow-up prompt) targets desktop Qt / GUI components
+/// (`src/qt/`, `src/gui/`, `*.ui`, `bitcoin-qt`, `PSBTOperationsDialog`, `WalletModel`, `QDialog`, etc.) that
+/// `finding.out-of-scope-qt` unconditionally rejects at the PR gate (#214658, #218633).
+pub fn is_qt_gui_out_of_scope_text(text: &str) -> bool {
+    !text.is_empty() && QT_GUI_TEXT_RE.is_match(text)
 }
 
 fn check_qt_scope(file_path: &str, title: &str, summary: &str, claim: &str, pins: &[PinEntry<'_>]) -> Vec<Issue> {
@@ -215,6 +223,66 @@ fn resolve_excluded_pin_keys(policy: Option<&Policy>) -> IndexSet<String> {
         keys.extend(d);
     }
     keys
+}
+
+static EXCLUDED_PATH_TEXT_TOKEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?:^|[\s"'`(\[/:=,-])\.?/?([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)"#).unwrap());
+
+fn resolve_excluded_pin_path_prefixes(policy: Option<&Policy>) -> HashMap<String, (String, Vec<String>)> {
+    let raw = policy
+        .and_then(|p| p.at(&["dispatch", "excluded_pin_path_prefixes"]).or_else(|| p.at(&["dispatch", "replenish", "excluded_pin_path_prefixes"])))
+        .and_then(Value::as_object);
+    let mut out = HashMap::new();
+    if let Some(map) = raw {
+        for (key, value) in map {
+            let Some(arr) = value.as_array() else { continue };
+            let prefixes: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|p| normalize_pin_path(Some(p)).to_owned())
+                .filter(|p| !p.is_empty())
+                .collect();
+            if !prefixes.is_empty() {
+                out.insert(key.to_ascii_lowercase(), (key.clone(), prefixes));
+            }
+        }
+        return out;
+    }
+    for &(key, list) in DEFAULT_EXCLUDED_PIN_PATH_PREFIXES {
+        let prefixes: Vec<String> = list
+            .iter()
+            .map(|p| normalize_pin_path(Some(p)).to_owned())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if !prefixes.is_empty() {
+            out.insert(key.to_ascii_lowercase(), (key.to_owned(), prefixes));
+        }
+    }
+    out
+}
+
+fn match_excluded_pin_path_prefix<'a>(text_or_path: &str, prefixes: &'a [String]) -> Option<&'a str> {
+    let norm = normalize_pin_path(Some(text_or_path)).to_ascii_lowercase();
+    if norm.is_empty() {
+        return None;
+    }
+    prefixes
+        .iter()
+        .find(|prefix| norm.starts_with(&prefix.to_ascii_lowercase()))
+        .map(String::as_str)
+}
+
+fn find_excluded_path_token_in_text(text: &str, prefixes: &[String]) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    for caps in EXCLUDED_PATH_TEXT_TOKEN_RE.captures_iter(text) {
+        let token = caps.get(1).map_or("", |m| m.as_str()).trim_end_matches([')', ',', '.', ':', ';', '\'', '"', '`']);
+        if !token.is_empty() && match_excluded_pin_path_prefix(token, prefixes).is_some() {
+            return Some(token.to_owned());
+        }
+    }
+    None
 }
 
 fn pin_key_from_pin_id(pin_id: Option<&str>) -> Option<&str> {
@@ -291,11 +359,11 @@ fn is_meta_graveyard_finding(
 /// whether an accepted finding critiques prose/line-counts/bounds inside a merged `GRV-*`/`MIS-*` record rather than
 /// a defect in pinned upstream code, proofs, test vectors, or specifications (`points-12`, #102289, #68744).
 /// Never matches `vector-gap`, `impl-bug`, or `sec` findings unless `targets` consists exclusively of `GRV-*`/`MIS-*` IDs.
-pub fn is_points_excluded_meta_graveyard_finding(data: &Value, effective_severity: &str) -> bool {
+pub fn is_points_excluded_meta_graveyard_finding(data: &impl AnyJson, effective_severity: &str) -> bool {
     let targets: Vec<&str> = data
-        .get("targets")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .field("targets")
+        .and_then(AnyJson::list)
+        .map(|a| a.iter().filter_map(AnyJson::text).collect())
         .unwrap_or_default();
     let targets_grv = targets.iter().any(|t| t.starts_with("GRV-") || t.starts_with("MIS-"));
     let only_targets_grv = !targets.is_empty() && targets.iter().all(|t| t.starts_with("GRV-") || t.starts_with("MIS-"));
@@ -303,13 +371,13 @@ pub fn is_points_excluded_meta_graveyard_finding(data: &Value, effective_severit
         return true;
     }
 
-    let finding_type = data.get("finding_type").and_then(Value::as_str).unwrap_or("");
+    let finding_type = data.field("finding_type").and_then(AnyJson::text).unwrap_or("");
     if !matches!(finding_type, "discrepancy" | "docs" | "math" | "ambiguity") {
         return false;
     }
 
-    let has_mis_origin = data.get("misalignment_origin").is_some_and(Value::is_object);
-    let parsed_links = extract_links(data.get("links"));
+    let has_mis_origin = data.field("misalignment_origin").is_some_and(AnyJson::has_fields);
+    let parsed_links = extract_links(data.field("links"));
     let links_grv_or_mis = has_mis_origin
         || parsed_links
             .iter()
@@ -317,7 +385,7 @@ pub fn is_points_excluded_meta_graveyard_finding(data: &Value, effective_severit
     let refutes_or_supersedes_mis = parsed_links
         .iter()
         .any(|l| matches!(l.link_type, Some("refutes" | "supersedes")) && l.target.is_some_and(|t| t.starts_with("MIS-")));
-    let str_field = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("");
+    let str_field = |k: &str| data.field(k).and_then(AnyJson::text).unwrap_or("");
     let title = str_field("title");
     let summary = str_field("summary");
     let claim = str_field("claim");
@@ -348,14 +416,14 @@ pub fn is_points_excluded_meta_graveyard_finding(data: &Value, effective_severit
 /// Pure points-exclusion predicate (kept 100% identical to TS `isMisalignmentReceiptGraveyard`):
 /// whether a graveyard record is a `#misalignment` verification receipt or `refuted-finding` record rather than
 /// primary frontier null-result research (`points-12`, #68744).
-pub fn is_misalignment_receipt_graveyard(data: &Value) -> bool {
-    if data.get("kind").and_then(Value::as_str) == Some("refuted-finding") {
+pub fn is_misalignment_receipt_graveyard(data: &impl AnyJson) -> bool {
+    if data.field("kind").and_then(AnyJson::text) == Some("refuted-finding") {
         return true;
     }
-    if data.get("verdict").and_then(Value::as_str).is_some_and(|v| !js::trim(v).is_empty()) {
+    if data.field("verdict").and_then(AnyJson::text).is_some_and(|v| !js::trim(v).is_empty()) {
         return true;
     }
-    let str_field = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("");
+    let str_field = |k: &str| data.field(k).and_then(AnyJson::text).unwrap_or("");
     let subject = str_field("subject");
     if subject.starts_with("MIS-") || subject.starts_with("GRV-") {
         return true;
@@ -364,7 +432,7 @@ pub fn is_misalignment_receipt_graveyard(data: &Value) -> bool {
     if task.starts_with("TASK-") && subject.starts_with("TASK-") && task != subject {
         return true;
     }
-    if extract_links(data.get("links")).iter().any(|l| l.target.is_some_and(|t| t.starts_with("MIS-"))) {
+    if extract_links(data.field("links")).iter().any(|l| l.target.is_some_and(|t| t.starts_with("MIS-"))) {
         return true;
     }
     let text = format!(
@@ -392,6 +460,7 @@ fn is_amendment_exempt_rule(rule: &str) -> bool {
         "finding.pin-required"
             | "finding.out-of-scope-rpc"
             | "finding.out-of-scope-excluded-pin"
+            | "finding.out-of-scope-excluded-path"
             | "finding.unsolicited-aux-informational"
             | "finding.meta-graveyard-informational"
     )
@@ -401,8 +470,8 @@ fn is_amendment_exempt_rule(rule: &str) -> bool {
 /// Rule 0/B1/C/U1/M1 violations already present in the base record remain exempt; newly introduced violations are reported.
 pub fn check_finding_record_scope_with_base(
     file_path: &str,
-    data: &Value,
-    base_data: &Value,
+    data: &impl AnyJson,
+    base_data: &impl AnyJson,
     opts: FindingScopeOpts<'_>,
 ) -> Res<Vec<Issue>> {
     if !opts.amendment {
@@ -430,12 +499,12 @@ pub fn check_finding_record_scope_with_base(
 /// treatment of `src/script/interpreter` as a core SHRINCS path is NOT a gate exemption: an interpreter pin still
 /// needs a SHRINCS upgrade nexus here. AGENTS.md section 1.9 is context, not protocol, and `policy/points.yaml`
 /// tiers describe scoring, not a blanket ban on all null results. No #51444 decision is encoded in this helper.
-pub fn check_finding_record_scope(file_path: &str, data: &Value, opts: FindingScopeOpts<'_>) -> Res<Vec<Issue>> {
+pub fn check_finding_record_scope(file_path: &str, data: &impl AnyJson, opts: FindingScopeOpts<'_>) -> Res<Vec<Issue>> {
     if opts.branch.is_some_and(|b| b.kind == "maintainer") {
         return Ok(vec![]);
     }
-    let str_field = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("");
-    let pins = extract_pins(data.get("pins"));
+    let str_field = |k: &str| data.field(k).and_then(AnyJson::text).unwrap_or("");
+    let pins = extract_pins(data.field("pins"));
     if GRAVEYARD_MD_RE.is_match(file_path) {
         return Ok(check_qt_scope(
             file_path,
@@ -445,8 +514,8 @@ pub fn check_finding_record_scope(file_path: &str, data: &Value, opts: FindingSc
             &pins,
         ));
     }
-    let targets: Vec<&str> = data.get("targets").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-    let links = extract_links(data.get("links"));
+    let targets: Vec<&str> = data.field("targets").and_then(AnyJson::list).map(|a| a.iter().filter_map(AnyJson::text).collect()).unwrap_or_default();
+    let links = extract_links(data.field("links"));
     let task = str_field("task");
     let effective_task = if !task.is_empty() { task } else { opts.branch.and_then(|b| b.task.as_deref()).unwrap_or("") };
     let title = str_field("title");
@@ -583,6 +652,43 @@ pub fn check_finding_record_scope(file_path: &str, data: &Value, opts: FindingSc
         ));
     }
 
+    // Rule C2 (#146301): Reject new findings targeting per-pin excluded non-consensus path prefixes
+    // (`policy/dispatch.yaml` `excluded_pin_path_prefixes`), checking both `pins[].path` and path tokens in
+    // `title`, `claim`, and `evidence` when the finding pins that key. Amendments to pre-existing records stay exempt.
+    if !opts.amendment && !concrete_pin_keys.is_empty() {
+        let excluded_path_prefixes = resolve_excluded_pin_path_prefixes(opts.policy);
+        if !excluded_path_prefixes.is_empty() {
+            let evidence = str_field("evidence");
+            let mut checked_keys: HashSet<&str> = HashSet::new();
+            let mut matched: Vec<String> = Vec::new();
+            for p in &pins {
+                let Some(raw_key) = pin_key_from_pin_id(p.pin) else { continue };
+                let Some((rule_key, prefixes)) = excluded_path_prefixes.get(&raw_key.to_ascii_lowercase()) else { continue };
+                let norm_path = normalize_pin_path(p.path);
+                if !norm_path.is_empty() && match_excluded_pin_path_prefix(norm_path, prefixes).is_some() {
+                    matched.push(format!("{rule_key}:{norm_path}"));
+                }
+                if checked_keys.insert(rule_key.as_str()) {
+                    for field in [title, claim, evidence] {
+                        if let Some(hit) = find_excluded_path_token_in_text(field, prefixes) {
+                            matched.push(format!("{rule_key}:{hit}"));
+                            break;
+                        }
+                    }
+                }
+            }
+            if !matched.is_empty() {
+                matched.sort_by(|a, b| js::cmp(a, b));
+                matched.dedup();
+                issues.push(err(
+                    file_path,
+                    "finding.out-of-scope-excluded-path",
+                    format!("excluded non-consensus pin path(s) [{}] are outside active SHRINCS review scope (#146301)", matched.join(", ")),
+                ));
+            }
+        }
+    }
+
     // Rule U1: Reject unsolicited informational findings targeting external/inventory-only software.
     // Amendments are exempt, so an author can still correct a merged finding or lower it to informational.
     if !opts.amendment && effective_task == "unsolicited-finding" {
@@ -611,7 +717,7 @@ pub fn check_finding_record_scope(file_path: &str, data: &Value, opts: FindingSc
             let policy = opts.policy.unwrap_or(&default_policy);
             let cls = classify_record_mission(
                 &MissionInput {
-                    id: data.get("id").and_then(Value::as_str).map(str::to_owned),
+                    id: data.field("id").and_then(AnyJson::text).map(str::to_owned),
                     targets: targets.iter().map(|t| (*t).to_owned()).collect(),
                     pins: valid_pins,
                     links: valid_links,
@@ -657,4 +763,57 @@ pub fn check_finding_record_scope(file_path: &str, data: &Value, opts: FindingSc
     }
 
     Ok(issues)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn excluded_pin_path_prefixes_reject_non_consensus_modules_and_allow_core_paths() {
+        let fnd_path = "findings/FND-090001/finding.md";
+        let musig = json!({
+            "id": "FND-090001",
+            "title": "MuSig nonce bug",
+            "summary": "Non-consensus module.",
+            "claim": "MuSig nonce handling in p521.",
+            "evidence": "Checked source.",
+            "targets": ["IMP-ext-libsecp521r1"],
+            "pins": [{ "pin": "PIN-R4-ext-libsecp521r1", "path": "p521/src/modules/musig/main_impl.h" }]
+        });
+        let issues = check_finding_record_scope(fnd_path, &musig, FindingScopeOpts::default()).unwrap();
+        assert_eq!(issues.iter().map(|i| i.rule.as_str()).collect::<Vec<_>>(), vec!["finding.out-of-scope-excluded-path"]);
+
+        // Text token in evidence/claim when pinning that key is also caught.
+        let ecdsa_in_evidence = json!({
+            "id": "FND-090002",
+            "title": "Header mismatch",
+            "summary": "Checks header.",
+            "claim": "Signature check diverges.",
+            "evidence": "Inspect `p521/include/secp521r1_ecdsa_s2c.h` lines 10-20.",
+            "targets": ["IMP-ext-libsecp521r1"],
+            "pins": [{ "pin": "PIN-R4-ext-libsecp521r1", "path": "p521/src/secp521r1.c" }]
+        });
+        let text_issues = check_finding_record_scope(fnd_path, &ecdsa_in_evidence, FindingScopeOpts::default()).unwrap();
+        assert_eq!(text_issues.iter().map(|i| i.rule.as_str()).collect::<Vec<_>>(), vec!["finding.out-of-scope-excluded-path"]);
+
+        // Core consensus p521 path remains allowed.
+        let core_p521 = json!({
+            "id": "FND-090003",
+            "title": "Scalar reduction edge case in p521",
+            "summary": "Core scalar check.",
+            "claim": "Scalar reduction in p521/src/scalar_impl.h misses carry.",
+            "evidence": "Reviewed p521/src/scalar_impl.h.",
+            "targets": ["IMP-ext-libsecp521r1"],
+            "pins": [{ "pin": "PIN-R4-ext-libsecp521r1", "path": "p521/src/scalar_impl.h" }]
+        });
+        assert!(check_finding_record_scope(fnd_path, &core_p521, FindingScopeOpts::default()).unwrap().is_empty());
+
+        // Amendments keep pre-existing violations exempt and report newly introduced ones.
+        assert!(check_finding_record_scope(fnd_path, &musig, FindingScopeOpts { amendment: true, ..FindingScopeOpts::default() }).unwrap().is_empty());
+        assert!(check_finding_record_scope_with_base(fnd_path, &musig, &musig, FindingScopeOpts { amendment: true, ..FindingScopeOpts::default() }).unwrap().is_empty());
+        let added = check_finding_record_scope_with_base(fnd_path, &musig, &core_p521, FindingScopeOpts { amendment: true, ..FindingScopeOpts::default() }).unwrap();
+        assert_eq!(added.iter().map(|i| i.rule.as_str()).collect::<Vec<_>>(), vec!["finding.out-of-scope-excluded-path"]);
+    }
 }

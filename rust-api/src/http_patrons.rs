@@ -11,7 +11,7 @@ use crate::{
     util::Res,
 };
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, LazyLock},
@@ -119,10 +119,8 @@ fn is_valid_provider(provider: &str) -> bool {
 }
 
 fn parse_patron_funding(r: &RecordFile) -> Option<ParsedFunding> {
-    let Value::Object(pf) = r.get("patron_funding")? else {
-        return None;
-    };
-    if !pf.keys().all(|k| matches!(k.as_str(), "provider" | "patrons")) {
+    let pf = r.get("patron_funding")?.as_object()?;
+    if !pf.keys().all(|k| matches!(k, "provider" | "patrons")) {
         return None;
     }
     let provider = pf.get("provider")?.as_str()?;
@@ -140,7 +138,7 @@ fn parse_patron_funding(r: &RecordFile) -> Option<ParsedFunding> {
         let rec = entry.as_object()?;
         if !rec
             .keys()
-            .all(|k| matches!(k.as_str(), "patron_id" | "share_bps" | "handle"))
+            .all(|k| matches!(k, "patron_id" | "share_bps" | "handle"))
         {
             return None;
         }
@@ -157,14 +155,15 @@ fn parse_patron_funding(r: &RecordFile) -> Option<ParsedFunding> {
         }
         sum += share_bps;
         let handle = match rec.get("handle") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => {
+            None => None,
+            Some(v) if v.is_null() => None,
+            Some(v) => {
+                let s = v.as_str()?;
                 if js::trim(s).is_empty() || js::points(s) > 64 || has_forbidden_chars(s) {
                     return None;
                 }
-                Some(s.clone())
+                Some(s.to_owned())
             }
-            Some(_) => return None,
         };
         patrons.push(ParsedShare {
             patron_id: patron_id.to_owned(),

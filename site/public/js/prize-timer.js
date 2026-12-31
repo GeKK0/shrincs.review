@@ -5,11 +5,14 @@
   const remEl = root && root.querySelector("[data-prize-remaining]");
   const barEl = root && root.querySelector("[data-prize-progress]");
   const stateEl = root && root.querySelector("[data-prize-cycle-label]");
+  const staleEl = root && root.querySelector("[data-prize-stale-notice]");
+  const progressSvg = root && root.querySelector("svg.pz-progress-svg");
   if (!root || !remEl) return;
 
   const baseStart = Number(root.getAttribute("data-cycle-start"));
   const baseEnd = Number(root.getAttribute("data-cycle-end"));
   if (!Number.isFinite(baseStart) || !Number.isFinite(baseEnd) || baseEnd <= baseStart) return;
+  const snapshotLocked = root.hasAttribute("data-prize-snapshot-locked");
 
   // Prize weeks end on Tuesday at 9:00 AM New York time, so a week is 167 or 169 hours across a DST change. Step
   // whole weeks in New York wall time, as the server does (site/src/lib/prizes.ts), not fixed 168-hour blocks.
@@ -55,6 +58,17 @@
       remEl.textContent = `Starts in ${fmtDuration(baseStart - now)}`;
       if (barEl) barEl.setAttribute("width", "2");
       if (stateEl) stateEl.textContent = "Upcoming prize week:";
+      if (staleEl) staleEl.hidden = true;
+      if (snapshotLocked) root.removeAttribute("data-prize-stale");
+      return;
+    }
+    if (snapshotLocked && now >= baseEnd) {
+      if (stateEl) stateEl.textContent = "Ended prize week:";
+      remEl.textContent = "Cycle ended · reload for next week";
+      if (barEl) barEl.setAttribute("width", "168");
+      if (progressSvg) progressSvg.setAttribute("aria-label", "100% of displayed weekly prize cycle elapsed");
+      if (staleEl) staleEl.hidden = false;
+      root.setAttribute("data-prize-stale", "true");
       return;
     }
     let start = baseStart;
@@ -63,6 +77,8 @@
       start = end;
       end = nextWeek(end);
     }
+    if (staleEl) staleEl.hidden = true;
+    if (snapshotLocked) root.removeAttribute("data-prize-stale");
     if (stateEl) stateEl.textContent = "Current prize week:";
     remEl.textContent = `${fmtDuration(end - now)} ${suffix}`;
     if (barEl) {

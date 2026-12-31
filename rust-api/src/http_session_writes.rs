@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 /// Protocol Part 13: the unprefixed session route is an alias, with its own idempotency path.
 pub const ROUTES: &[Route] = &[
     plain("POST", "/api/v1/auth/device/start", Lane::Write, start),
-    plain("POST", "/api/v1/auth/device/poll", Lane::Write, poll),
+    plain("POST", "/api/v1/auth/device/poll", Lane::Try, poll),
     plain("POST", "/api/v1/auth/refresh", Lane::Write, refresh),
     mutation("POST", "/api/v1/auth/recheck-tier", Access::Contributor, recheck),
     plain("DELETE", "/api/v1/auth/sessions/:id", Lane::Write, revoke_http),

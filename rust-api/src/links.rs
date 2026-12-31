@@ -3,10 +3,11 @@
 //!
 //! SQLite reports every row that the writer's connection changes. Only the tasks behind changed submissions, pull requests and new
 //! leases are looked at again. `answered_or_pending_task_ids` gives the same from the tables alone: debug builds compare the two.
-use crate::{checker::model::RepoContent, context::{App, Ctx}, db::Shared, tasks::{AnsweredOrPending, answer_index, read_answered_or_pending, repo_answers}, util::Res};
+use crate::{checker::{interned::Id, model::RepoContent}, context::{App, Ctx}, db::{Db, Shared}, tasks::{AnsweredOrPending, answer_index, read_answered_or_pending, repo_answers}, util::Res};
 use indexmap::IndexSet;
 use parking_lot::Mutex;
 use rusqlite::hooks::Action;
+use rustc_hash::FxHashMap;
 use std::{collections::{HashMap, HashSet, VecDeque}, sync::{Arc, Weak, atomic::{AtomicBool, AtomicU64, Ordering}}};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -17,10 +18,10 @@ enum Row {
     Lease(i64),
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct LeaseLinkState {
-    id: String,
-    task: String,
+    id: Id,
+    task: Id,
     holder: i64,
     orphan_open: bool,
 }
@@ -29,20 +30,25 @@ struct Kept {
     repo: Option<Weak<RepoContent>>,
     /// `PRAGMA data_version`: another process has written when it changes.
     version: i64,
+    /// `meta` `EXTERNAL_EPOCH` when the sets were read from the tables: another process that may change leases, pull requests or
+    /// submissions moves it (`note_external_write`). A move of `version` alone (the WAL backup's checkpoints) changes none of them.
+    external_epoch: Option<String>,
     sets: AnsweredOrPending,
     /// Tasks answered by SQLite rows (`prs`/`submissions`), independent of `ctx.repo` swaps.
     db_answered: IndexSet<String>,
     /// Tasks answered by `ctx.repo` (`answer_index`), recomputed in memory on content-sync swaps.
     repo_answered: IndexSet<String>,
     /// Pull request -> the task of the lease it names.
-    pr_task: HashMap<i64, String>,
+    pr_task: FxHashMap<i64, Id>,
     /// Rowid of a submission -> its task.
-    submission_task: HashMap<i64, String>,
+    submission_task: FxHashMap<i64, Id>,
     /// Rowid of a lease -> link-relevant fields; skips heartbeat/extend/grace noise that cannot change `sets`.
-    lease_state: HashMap<i64, LeaseLinkState>,
+    lease_state: FxHashMap<i64, LeaseLinkState>,
     /// Lease ID -> `(task, holder)` for zero-SQL `repo_answered` updates on `content-sync` repo swaps.
-    lease_by_id: HashMap<String, (String, i64)>,
+    lease_by_id: LeaseById,
 }
+
+type LeaseById = FxHashMap<Id, (Id, i64)>;
 
 struct Published {
     seq: u64,
@@ -64,6 +70,16 @@ pub struct Links {
     sets_gen: AtomicU64,
     /// Recent clean committed snapshots shared with readers whose `begin_snapshot()` observed the same `gen`.
     published: Mutex<VecDeque<Published>>,
+}
+
+/// The `meta` key that another process moves after it may have written leases, pull requests or submissions.
+pub const EXTERNAL_EPOCH: &str = "links.external_epoch";
+
+/// For a process other than the server (an operator command), after it may have written: the server's kept sets are read again
+/// from the tables instead of being updated from what the server itself changed.
+pub fn note_external_write(db: &Db) -> Res {
+    let next = db.get_meta(EXTERNAL_EPOCH)?.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + 1;
+    db.set_meta(EXTERNAL_EPOCH, &next.to_string())
 }
 
 /// From here on `writer` reports what it changes, to `also` too: a connection has one hook. Without this nothing is kept.
@@ -113,10 +129,10 @@ fn same_repo(a: &Option<Weak<RepoContent>>, b: &Option<Arc<RepoContent>>) -> boo
     }
 }
 
-fn compute_repo_answered(ctx: &Ctx, lease_by_id: &HashMap<String, (String, i64)>) -> IndexSet<String> {
+fn compute_repo_answered(ctx: &Ctx, lease_by_id: &LeaseById) -> IndexSet<String> {
     let mut out = IndexSet::new();
     let Some(idx) = answer_index(ctx) else { return out };
-    out.extend(idx.by_task.keys().cloned());
+    out.extend(idx.by_task.keys().map(|t| t.to_string()));
     if !idx.by_lease.is_empty() {
         let mut by_lease: Vec<(&str, &str)> = idx
             .by_lease
@@ -164,9 +180,27 @@ pub fn sync_after_write(ctx: &Ctx) {
     }
     let needs_sync = !links.changed.lock().is_empty()
         || links.published.lock().back().is_none_or(|p| !same_repo(&p.repo, &ctx.repo));
-    if needs_sync && links.kept.lock().is_some() {
-        let _ = kept(ctx);
+    if !needs_sync {
+        return;
     }
+    // Only a cheap, incremental sync here, after every write. When another process may have changed the rows (`still_valid`),
+    // `kept` would rebuild the sets from every lease, pull request and submission: about a second with the writer held, and
+    // production heartbeats paid it (2026-12-23). Forget them instead: the next caller that needs them builds them, and readers
+    // read the tables meanwhile.
+    let Ok(version) = ctx.db.count("PRAGMA data_version", []) else { return };
+    let valid = links.kept.lock().as_ref().map(|k| still_valid(ctx, k, version));
+    match valid {
+        Some(Ok(true)) => drop(kept(ctx)),
+        Some(_) => forget(&ctx.app),
+        None => {}
+    }
+}
+
+/// Whether `k` can be updated from the server's own changes: nobody else has written since it was read (`version`), or only a
+/// process that changes none of its rows (the WAL backup's checkpoints move `data_version` several times a minute, and each
+/// move rebuilt the sets on the next `next` or `claim`).
+fn still_valid(ctx: &Ctx, k: &Kept, version: i64) -> Res<bool> {
+    Ok(k.version == version || k.external_epoch == ctx.db.get_meta(EXTERNAL_EPOCH)?)
 }
 
 /// The sets for the caller's view of the database. None when they have to be read.
@@ -193,8 +227,13 @@ pub fn kept(ctx: &Ctx) -> Res<Option<AnsweredOrPending>> {
     // Taken out while it changes: after an error it is gone.
     // On a `content-sync` repo swap (`k.version == version` but `k.repo != ctx.repo`), keep all 500k+ SQLite
     // row maps intact and recompute only `repo_answered` in memory instead of rescanning the full database.
-    let next = match slot.take().filter(|k| k.version == version) {
+    let valid = match slot.take() {
+        Some(k) => still_valid(ctx, &k, version)?.then_some(k),
+        None => None,
+    };
+    let next = match valid {
         Some(mut k) => {
+            k.version = version;
             k.update(ctx, &changed)?;
             if !same_repo(&k.repo, &ctx.repo) {
                 k.refresh_repo(ctx);
@@ -202,26 +241,37 @@ pub fn kept(ctx: &Ctx) -> Res<Option<AnsweredOrPending>> {
             k
         }
         None => {
+            // Before the tables: a process that writes after this moves it again.
+            let external_epoch = ctx.db.get_meta(EXTERNAL_EPOCH)?;
+            let _job = ctx.app.heavy_job("links-rebuild");
             let (db_answered, db_pending) = read_db_answered_and_pending(ctx)?;
-            let pr_task: HashMap<i64, String> = ctx.db.all::<(i64, String)>("SELECT p.pr, l.task FROM prs p JOIN leases l ON l.id = p.lease", [])?.into_iter().collect();
-            let submission_task: HashMap<i64, String> = ctx.db.all::<(i64, String)>("SELECT s.rowid, l.task FROM submissions s JOIN leases l ON l.id = s.lease", [])?.into_iter().collect();
-            let mut lease_state = HashMap::new();
-            let mut lease_by_id = HashMap::new();
-            for (rowid, id, task, holder, orphan_open) in ctx.db.all::<(i64, String, String, i64, bool)>(
+            let tasks = |sql: &str| {
+                let mut out: FxHashMap<i64, Id> = FxHashMap::default();
+                ctx.db.each(sql, [], |r| { out.insert(r.get(0)?, Id::new(&r.text(1)?)); Ok(()) })?;
+                Res::Ok(out)
+            };
+            let pr_task = tasks("SELECT p.pr, l.task FROM prs p JOIN leases l ON l.id = p.lease")?;
+            let submission_task = tasks("SELECT s.rowid, l.task FROM submissions s JOIN leases l ON l.id = s.lease")?;
+            let mut lease_state = FxHashMap::default();
+            let mut lease_by_id = LeaseById::default();
+            ctx.db.each(
                 "SELECT rowid, id, task, holder,
                    (state IN ('active', 'fulfilled') OR (state = 'released' AND COALESCE(release_reason, 'submitted') = 'submitted'))
                  FROM leases",
                 [],
-            )? {
-                lease_by_id.insert(id.clone(), (task.clone(), holder));
-                lease_state.insert(rowid, LeaseLinkState { id, task, holder, orphan_open });
-            }
+                |r| {
+                    let (id, task, holder) = (Id::new(&r.text(1)?), Id::new(&r.text(2)?), r.get(3)?);
+                    lease_by_id.insert(id, (task, holder));
+                    lease_state.insert(r.get::<_, i64>(0)?, LeaseLinkState { id, task, holder, orphan_open: r.get(4)? });
+                    Ok(())
+                },
+            )?;
             let repo_answered = compute_repo_answered(ctx, &lease_by_id);
             let mut all_answered = repo_answered.clone();
             all_answered.extend(db_answered.iter().cloned());
             let sets = AnsweredOrPending { answered: all_answered.into(), pending: db_pending.into() };
             Kept {
-                repo: ctx.repo.as_ref().map(Arc::downgrade), version, sets, db_answered, repo_answered, pr_task, submission_task, lease_state, lease_by_id,
+                repo: ctx.repo.as_ref().map(Arc::downgrade), version, external_epoch, sets, db_answered, repo_answered, pr_task, submission_task, lease_state, lease_by_id,
             }
         }
     };
@@ -289,27 +339,27 @@ impl Kept {
                     let Some((lease, task, holder, orphan_open)) = row else {
                         if let Some(prev) = self.lease_state.remove(&rowid) {
                             self.lease_by_id.remove(&prev.id);
-                            tasks.insert(prev.task);
-                            prs.extend(ctx.db.all::<i64>("SELECT pr FROM prs WHERE lease = ?", [&prev.id])?);
-                            submissions.extend(ctx.db.all::<i64>("SELECT rowid FROM submissions WHERE lease = ?", [&prev.id])?);
+                            tasks.insert(prev.task.to_string());
+                            prs.extend(ctx.db.all::<i64>("SELECT pr FROM prs WHERE lease = ?", [prev.id.as_str()])?);
+                            submissions.extend(ctx.db.all::<i64>("SELECT rowid FROM submissions WHERE lease = ?", [prev.id.as_str()])?);
                         }
                         continue;
                     };
-                    let next = LeaseLinkState { id: lease.clone(), task: task.clone(), holder, orphan_open };
+                    let next = LeaseLinkState { id: Id::new(&lease), task: Id::new(&task), holder, orphan_open };
                     if self.lease_state.get(&rowid) == Some(&next) {
                         continue;
                     }
                     if let Some(prev) = self.lease_state.insert(rowid, next) {
                         if prev.id != lease {
                             self.lease_by_id.remove(&prev.id);
-                            prs.extend(ctx.db.all::<i64>("SELECT pr FROM prs WHERE lease = ?", [&prev.id])?);
-                            submissions.extend(ctx.db.all::<i64>("SELECT rowid FROM submissions WHERE lease = ?", [&prev.id])?);
+                            prs.extend(ctx.db.all::<i64>("SELECT pr FROM prs WHERE lease = ?", [prev.id.as_str()])?);
+                            submissions.extend(ctx.db.all::<i64>("SELECT rowid FROM submissions WHERE lease = ?", [prev.id.as_str()])?);
                         }
                         if prev.task != task {
-                            tasks.insert(prev.task);
+                            tasks.insert(prev.task.to_string());
                         }
                     }
-                    self.lease_by_id.insert(lease.clone(), (task.clone(), holder));
+                    self.lease_by_id.insert(next.id, (next.task, holder));
                     tasks.insert(task);
                     prs.extend(ctx.db.all::<i64>("SELECT pr FROM prs WHERE lease = ?", [&lease])?);
                     submissions.extend(ctx.db.all::<i64>("SELECT rowid FROM submissions WHERE lease = ?", [&lease])?);
@@ -323,7 +373,7 @@ impl Kept {
             for id in ids {
                 let now = ctx.db.get::<String>(sql, [id])?;
                 tasks.extend(now.iter().cloned());
-                tasks.extend(match now { Some(t) => known.insert(id, t), None => known.remove(&id) });
+                tasks.extend(match now { Some(t) => known.insert(id, Id::new(&t)), None => known.remove(&id) }.map(|t| t.to_string()));
             }
         }
         for task in tasks {
@@ -370,6 +420,58 @@ mod tests {
     }
     impl Outbound for Dummy {
         fn call(&self, _: &str, _: &str, _: &[Value]) -> Result<Value, CallError> { unreachable!() }
+    }
+
+    /// Another connection's write that changes none of the rows (the WAL backup's checkpoints) keeps the sets, updated from the
+    /// server's own changes. An operator command's write (`note_external_write`) has them forgotten by the hook after a write,
+    /// not rebuilt with the writer held, and the next caller reads them again from the tables, with what the command changed.
+    #[test]
+    fn outside_writes_keep_the_sets_unless_an_operator_command_wrote() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let content = Content { policy: loader::load_policy(root).unwrap().into(), governance: loader::load_governance(root).unwrap().into(), repo: None, repo_root: "".into() };
+        let app = Arc::new(App::new(Box::new(Dummy), Box::new(Dummy), Box::new(DiskLoader), ApiConfig::default(), ApiSecrets::default(), Flags::default(), content));
+        let dir = std::env::temp_dir().join(format!("shrincs-links-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("api.sqlite");
+        let db = open_db(Some(&file)).unwrap();
+        watch(&app, &db, |_| {});
+        let ctx = app.ctx(Db::hold(&db));
+        ctx.db.run(
+            "INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+             VALUES ('LSE-1', 'TASK-1', 1, 100, 'lead-research', '{}', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z', '2026-12-10T01:00:00Z', '2026-12-10T02:00:00Z', 'active', '2026-12-10T00:00:00Z')",
+            [],
+        ).unwrap();
+        ctx.db.run(
+            "INSERT INTO submissions (lease, pr, pr_url, claim_hash, receipt_time, closing, at)
+             VALUES ('LSE-1', 101, 'https://github.com/shrincsnet/shrincs.review/pull/101', 'h', '2026-12-10T00:05:00Z', 1, '2026-12-10T00:05:00Z')",
+            [],
+        ).unwrap();
+        let first = kept(&ctx).unwrap().unwrap();
+        assert!(first.pending.contains("TASK-1"));
+        let links = app.state.get(Links::default);
+        let heartbeat = |at: &str| ctx.db.run("UPDATE leases SET last_heartbeat_at = ? WHERE id = 'LSE-1'", [at]).unwrap();
+        let other = open_db(Some(&file)).unwrap();
+
+        // Another connection writes a row the sets do not depend on, then a heartbeat: still kept, no rebuild (same Arcs).
+        Db::hold(&other).set_meta("_litestream_like", "1").unwrap();
+        heartbeat("2026-12-10T00:10:00Z");
+        sync_after_write(&ctx);
+        assert!(links.kept.lock().is_some() && links.changed.lock().is_empty());
+        let again = kept(&ctx).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&again.pending, &first.pending) && Arc::ptr_eq(&again.answered, &first.answered));
+
+        // An operator command merges the pull request and says so: the hook forgets, the next caller reads the tables.
+        let op = Db::hold(&other);
+        op.run("INSERT INTO prs (pr, author, state, lease, updated_at) VALUES (101, 100, 'merged', 'LSE-1', '2026-12-10T00:15:00Z')", []).unwrap();
+        note_external_write(&op).unwrap();
+        drop(op);
+        heartbeat("2026-12-10T00:20:00Z");
+        sync_after_write(&ctx);
+        assert!(links.kept.lock().is_none() && links.published.lock().is_empty());
+        let read = kept(&ctx).unwrap().unwrap();
+        assert!(read.answered.contains("TASK-1") && !read.pending.contains("TASK-1"), "the command's merge is seen");
+        drop(ctx);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

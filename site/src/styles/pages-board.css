@@ -273,6 +273,8 @@
   .pz-cycle-main { min-width: 0; }
   .pz-cycle-main > p { margin: 0; max-width: none; font-size: 15px; line-height: 1.5; }
   .pz-cycle-sub { margin-top: 3px; font-size: 13.5px; color: var(--color-muted); }
+  .pz-cycle-stale { margin-top: 6px; font-size: 13.5px; color: var(--color-accent-text); }
+  .pz-cycle-stale[hidden] { display: none; }
   .pz-cycle-side { display: flex; flex-direction: column; align-items: flex-end; gap: 5px; }
   .pz-remaining { font-family: var(--font-mono); font-size: 14px; font-weight: 600; color: var(--color-accent-text); white-space: nowrap; }
   .pz-progress-svg { display: block; width: 168px; height: 8px; border: 1px solid var(--color-line-strong); background: var(--color-paper); }
@@ -305,6 +307,33 @@
   .pz-rules > li + li { margin-top: 6px; }
   .pz-rules strong { color: var(--color-ink); }
 
+  /* ---- Auditable lottery draw results (/prizes/) ------------------------------------------------------------- */
+
+  .pz-draw-section { margin: 0 0 36px; padding: 18px 20px; border: 1px solid var(--color-line-strong); border-left: 3px solid var(--color-accent); border-radius: 2px; background: var(--color-panel); }
+  .pz-draw-section > .section-head { margin-top: 0; }
+  .pz-draw-table { margin-top: 12px; background: var(--color-paper); }
+  .pz-draw-winner-row { background: color-mix(in srgb, var(--color-accent) 6%, transparent); }
+  .pz-draw-sub { display: block; font-size: 13px; color: var(--color-muted); margin-top: 2px; }
+  .pz-draw-boundary { margin: 12px 0 0; font-size: 14px; line-height: 1.55; color: var(--color-muted); max-width: none; }
+  .pz-audit-box { margin-top: 14px; padding: 12px 14px; border: 1px solid var(--color-line-strong); border-radius: 2px; background: var(--color-paper); display: flex; flex-direction: column; gap: 8px; }
+  .pz-audit-meta { margin: 0; font-size: 14px; line-height: 1.55; color: var(--color-muted); max-width: none; }
+  .pz-audit-links { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 0; font-size: 14px; }
+  .pz-verify-status { margin: 0; font-size: 14px; line-height: 1.5; color: var(--color-ink); max-width: none; }
+  .pz-verify-status[data-verify-state="verified"] { color: var(--color-accent-text); font-weight: 600; }
+  .pz-verify-status[data-verify-state="mismatch"] { color: var(--color-danger, #c43d3d); font-weight: 600; }
+  .pz-lookup { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 4px; }
+  .pz-lookup[hidden] { display: none; }
+  .pz-lookup-label { font-size: 13.5px; color: var(--color-muted); }
+  .pz-lookup-input { font-family: var(--font-mono); font-size: 14px; padding: 6px 10px; min-height: 36px; border: 1px solid var(--color-line-strong); border-radius: 2px; background: var(--color-panel); color: var(--color-ink); width: min(100%, 260px); }
+  .pz-lookup-output { margin: 4px 0 0; font-family: var(--font-mono); font-size: 13px; line-height: 1.5; color: var(--color-ink); max-width: none; flex-basis: 100%; }
+  .pz-audit-details { margin-top: 10px; border-top: 1px solid var(--color-line); padding-top: 10px; }
+  .pz-audit-details > summary { cursor: pointer; font-size: 14px; font-weight: 600; color: var(--color-ink); }
+  .pz-cli-wrap { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }
+  .pz-cli-code { margin: 0; padding: 10px 12px; border: 1px solid var(--color-line-strong); border-radius: 2px; background: var(--color-panel); font-family: var(--font-mono); font-size: 13px; line-height: 1.5; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
+  .pz-cli-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .pz-cli-status { font-size: 13.5px; color: var(--color-muted); }
+  .pz-winner-tag { font-family: var(--font-mono); font-size: 13px; font-weight: 600; color: var(--color-accent-text); margin-left: 6px; white-space: nowrap; }
+
   /* ---- Person page ------------------------------------------------------------------------------------------- */
 
   .pp-facts { margin-top: 0; }
@@ -322,7 +351,8 @@
     .bd-pick-actions > .btn { width: 100%; justify-content: center; }
     .bd-col-more a { min-height: 44px; }
     .bd-col-more { padding-top: 0; padding-bottom: 0; }
-    .bd-card a, .lb-roll a, .bd-how a, .pp-facts a, .cb-note a, .pz-rules a, .bd-board-summary a, .section-head > p a { display: inline-block; padding: 11px 0; margin: -11px 0; }
+    .bd-card a, .lb-roll a, .bd-how a, .pp-facts a, .cb-note a, .pz-rules a, .pz-audit-links a, .bd-board-summary a, .section-head > p a { display: inline-block; padding: 11px 0; margin: -11px 0; }
+    .pz-draw-section { padding: 14px 12px; }
     /* The meta line of a card is set smaller: a pixel more on each side keeps its links at 44px. */
     .bd-card .bd-card-meta a { padding: 12px 0; margin: -12px 0; }
     .lb-join > .btn, .lb-prizes-banner > .btn { width: 100%; }

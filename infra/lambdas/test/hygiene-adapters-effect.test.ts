@@ -629,6 +629,32 @@ describe("PeopleCache.getEffect & port adapters", () => {
     await expect(port2.queueHeadChanged!(5, GROUP)).resolves.toBe(false);
   });
 
+  it("prsForMergeGroup fails closed when the unpaged compare lists fewer commits than ahead_by", async () => {
+    const trusted = { governance: { maintainers: [] } } as unknown as TrustedConfig;
+    const ev = {
+      delivery: "d-2",
+      kind: "merge_group.checks_requested",
+      repo: "shrincsnet/shrincs.review",
+      sender: { id: null, login: null },
+      merge_group: { head_sha: GROUP, base_sha: BASE, head_ref: `refs/heads/gh-readonly-queue/main/pr-5-${BASE}` },
+    } as NormalizedEvent;
+    const mk = (n: number, ahead: number, extra: object = {}) => ({
+      compareCommits: async () => ({
+        status: "ahead", ahead_by: ahead, behind_by: 0,
+        commits: Array.from({ length: n }, (_, i) => ({ commit: { message: `PR ${i} (#${1000 + i})` } })),
+        ...extra,
+      }),
+    }) as unknown as GitHubClient;
+    const run = (gh: GitHubClient) => makeGithubPort(gh, {} as HeadTrees, trusted, ev).prsForMergeGroup(GROUP);
+
+    // Complete list: every PR number is read.
+    expect(await run(mk(3, 3))).toEqual([5, 1000, 1001, 1002]);
+    // 250 listed of 300 ahead: unresolved, not the newest 250.
+    expect(await run(mk(250, 300))).toEqual([]);
+    expect(await run(mk(250, 250, { total_commits: 300 }))).toEqual([]);
+    expect(await run(mk(3, 3, { truncated: true }))).toEqual([]);
+  });
+
   it("makeTaskApiPort.person falls back to listOpenPrNumbers and throws PersonNotFoundError for unknown IDs", async () => {
     const trusted = { governance: { maintainers: [] } } as unknown as TrustedConfig;
     const ev = { delivery: "d-1", kind: "pull_request.opened", repo: "shrincsnet/shrincs.review", sender: { id: null, login: null } } as NormalizedEvent;
@@ -861,5 +887,73 @@ describe("DesignationsCache.getEffect & TreeValidation designationsKey", () => {
     const removed = cleanupLeakedHygieneScratchDirs(scratch);
     expect(removed).toBe(2);
     expect(readdirSync(scratch)).toEqual(["keep-other-dir"]);
+  });
+
+  it("makeGithubPort captures updated_at, bypasses pulls cache in getPrFresh (#172441), and filters upstream commits in listCommits (#136958)", async () => {
+    const trusted = makeTrusted();
+    const trees = new HeadTrees({} as unknown as GitHubClient, makeScratch());
+    let getPrCalls = 0;
+    let compareCalls = 0;
+    const prCommit = "1".repeat(40);
+    const upstreamCommit = "2".repeat(40);
+    const gh = {
+      repo: "shrincsnet/shrincs.review",
+      getPr: async () => {
+        getPrCalls++;
+        return {
+          number: 5,
+          title: getPrCalls === 1 ? "old title" : "new title",
+          body: "body",
+          state: "open",
+          draft: false,
+          changed_files: 1,
+          created_at: "2026-12-27T00:00:00Z",
+          updated_at: getPrCalls === 1 ? "2026-12-27T00:01:00Z" : "2026-12-27T00:02:00Z",
+          user: { id: 42, login: "alice" },
+          base: { ref: "main", sha: BASE },
+          head: { ref: "t/TASK-000001/7", sha: getPrCalls === 1 ? HEAD : prCommit, repo: { full_name: "alice/shrincs.review", owner: { id: 42, login: "alice" } } },
+        };
+      },
+      listPrCommits: async () => [
+        { sha: upstreamCommit, commit: { message: "upstream main merge commit" } },
+        { sha: prCommit, commit: { message: "TASK-000001 lead-research: my commit\n\nAgent: a/b\nTask: TASK-000001\nSigned-off-by: A <a@b>" } },
+      ],
+      compareCommits: async (_base: string, _head: string) => {
+        compareCalls++;
+        return {
+          status: "ahead",
+          ahead_by: 1,
+          behind_by: 0,
+          total_commits: 1,
+          truncated: false,
+          commits: [{ sha: prCommit, commit: { message: "TASK-000001 lead-research: my commit" } }],
+        };
+      },
+    } as unknown as GitHubClient;
+    const event: NormalizedEvent = { kind: "pull_request.opened", delivery: "d1", repo: "shrincsnet/shrincs.review", sender: { id: 42, login: "alice" } };
+    const port = makeGithubPort(gh, trees, trusted, event);
+
+    const first = await port.getPr(5);
+    expect(first.updated_at).toBe("2026-12-27T00:01:00Z");
+    // Cached getPr reuses first fetch; getPrFresh bypasses the pulls cache.
+    const cached = await port.getPr(5);
+    expect(cached.title).toBe("old title");
+    expect(getPrCalls).toBe(1);
+    const fresh = await port.getPrFresh!(5);
+    expect(getPrCalls).toBe(2);
+    expect(fresh.title).toBe("new title");
+    expect(fresh.head_sha).toBe(prCommit);
+    expect(fresh.updated_at).toBe("2026-12-27T00:02:00Z");
+
+    // listCommits filters out upstreamCommit when compareCommits reports only prCommit ahead of main.
+    const filtered = await port.listCommits(5);
+    expect(compareCalls).toBe(1);
+    expect(filtered.map((c) => c.sha)).toEqual([prCommit]);
+
+    // When listPrCommits returns a single commit, compareCommits is not called at all.
+    gh.listPrCommits = async () => [{ sha: prCommit, commit: { message: "single" } }] as never;
+    const single = await port.listCommits(5);
+    expect(compareCalls).toBe(1);
+    expect(single.map((c) => c.sha)).toEqual([prCommit]);
   });
 });

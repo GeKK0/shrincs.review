@@ -4,7 +4,7 @@
 //! Not here: cancellation. TypeScript stops an outbound call when the client disconnects or the server drains; these
 //! handlers finish what they started.
 use crate::{
-    audit::{AuditInput, append_audit}, context::Ctx, github::{self, DeviceFlowPoll}, js,
+    audit::{AuditInput, append_audit}, context::Ctx, github::{self, DeviceFlowPoll, DeviceFlowStart}, js,
     onboarding::{max_rechecks_per_day, parse_recheck_count, standing},
     people::{entry_bar, is_maintainer, person_row, refresh_tier, require_person, upsert_from_viewer},
     util::{ApiError, Category, DAY, Error, HOUR, MIN, Ms, Object, Res, base64url, fail, hmac_sha256_bytes, invalid, iso, safe_equal, sha256, utc_day},
@@ -295,9 +295,85 @@ fn session_by_id(ctx: &Ctx, id: &str) -> Res<Option<SessionRow>> {
     ctx.db.get("SELECT * FROM sessions WHERE id = ?", [id])
 }
 
+/// Short-lived in-memory handoff for `Lane::Try` device-flow routes so GitHub calls run off the SQLite writer
+/// without ever being called twice across the reader -> writer escalation (#131707).
+const DEVICE_HANDOFF_TTL_MS: Ms = 30_000;
+const DEVICE_HANDOFF_MAX: usize = 512;
+
+#[derive(Default)]
+struct PendingDeviceStarts(Mutex<HashMap<String, (Ms, DeviceFlowStart)>>);
+
+impl PendingDeviceStarts {
+    fn prune(map: &mut HashMap<String, (Ms, DeviceFlowStart)>, now: Ms) {
+        map.retain(|_, (at, _)| now >= *at && now - *at <= DEVICE_HANDOFF_TTL_MS);
+        while map.len() >= DEVICE_HANDOFF_MAX {
+            let Some(oldest) = map.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) else { break };
+            map.remove(&oldest);
+        }
+    }
+    fn put(&self, request_id: &str, now: Ms, start: DeviceFlowStart) {
+        let mut map = self.0.lock();
+        Self::prune(&mut map, now);
+        map.insert(request_id.to_owned(), (now, start));
+    }
+    fn take(&self, request_id: &str, now: Ms) -> Option<DeviceFlowStart> {
+        let mut map = self.0.lock();
+        Self::prune(&mut map, now);
+        map.remove(request_id).map(|(_, s)| s)
+    }
+}
+
+#[derive(Default)]
+struct PendingDevicePolls(Mutex<HashMap<(String, String), (Ms, DeviceFlowPoll)>>);
+
+impl PendingDevicePolls {
+    fn prune(map: &mut HashMap<(String, String), (Ms, DeviceFlowPoll)>, now: Ms) {
+        map.retain(|_, (at, _)| now >= *at && now - *at <= DEVICE_HANDOFF_TTL_MS);
+        while map.len() >= DEVICE_HANDOFF_MAX {
+            let Some(oldest) = map.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) else { break };
+            map.remove(&oldest);
+        }
+    }
+    fn has_other(&self, request_id: &str, poll_hash: &str, now: Ms) -> bool {
+        let mut map = self.0.lock();
+        Self::prune(&mut map, now);
+        map.keys().any(|(req, hash)| hash == poll_hash && req != request_id)
+    }
+    fn put(&self, request_id: &str, poll_hash: &str, now: Ms, outcome: DeviceFlowPoll) {
+        let mut map = self.0.lock();
+        Self::prune(&mut map, now);
+        map.insert((request_id.to_owned(), poll_hash.to_owned()), (now, outcome));
+    }
+    fn take(&self, request_id: &str, poll_hash: &str, now: Ms) -> Option<DeviceFlowPoll> {
+        let mut map = self.0.lock();
+        Self::prune(&mut map, now);
+        map.remove(&(request_id.to_owned(), poll_hash.to_owned())).map(|(_, o)| o)
+    }
+}
+
+/// Execute `github::startDeviceFlow` off-writer and stash the result for `request_id` so `POST /api/v1/auth/device/start`
+/// never acquires the SQLite writer before the GitHub call finishes (#131707).
+pub fn prefetch_device_start(app: &crate::context::App, request_id: &str) -> Res {
+    let v = app.call_outbound("github", "startDeviceFlow", &[])?;
+    let d: DeviceFlowStart = Ctx::decode(v)?;
+    app.state.get(PendingDeviceStarts::default).put(request_id, app.host.now(), d);
+    Ok(())
+}
+
+/// Remove an unconsumed stashed device-flow start (e.g., if the subsequent writer admission timed out or aborted).
+pub fn clear_prefetched_device_start(app: &crate::context::App, request_id: &str) {
+    let _ = app.state.get(PendingDeviceStarts::default).take(request_id, app.host.now());
+}
+
 /// Store the device flow and its redacted audit entry together.
+/// Consumes any prefetched `DeviceFlowStart` produced off-writer by [`prefetch_device_start`] (#131707),
+/// falling back to `github::start_device_flow` when invoked directly without server prefetch.
 pub fn device_start(ctx: &Ctx, request_id: &str) -> Res<Value> {
-    let d = github::start_device_flow(ctx)?;
+    let starts = ctx.app.state.get(PendingDeviceStarts::default);
+    let d = match starts.take(request_id, ctx.now()) {
+        Some(stashed) => stashed,
+        None => github::start_device_flow(ctx)?,
+    };
     let poll = format!("shr_pt_{}", ctx.random_token(32));
     let now = ctx.now();
     let poll_hash = sha256(&poll);
@@ -321,8 +397,9 @@ struct ActivePolls(Mutex<HashSet<String>>);
 /// Perform one client-driven poll; GitHub's slow_down changes the next interval.
 pub fn device_poll(ctx: &Ctx, poll_token: &str, request_id: &str) -> Res<Object> {
     let poll_hash = sha256(poll_token);
+    let pending_polls = ctx.app.state.get(PendingDevicePolls::default);
     let active = ctx.app.state.get(ActivePolls::default);
-    if !active.0.lock().insert(poll_hash.clone()) {
+    if pending_polls.has_other(request_id, &poll_hash, ctx.now()) || !active.0.lock().insert(poll_hash.clone()) {
         // The owner may already have consumed the code. Leave its durable replay for a later retry.
         return match ctx.db.get::<i64>("SELECT interval FROM device_flows WHERE poll_hash = ?", [&poll_hash])? {
             Some(interval) => Ok(object(json!({ "status": "pending", "interval": interval }))),
@@ -419,11 +496,29 @@ fn poll(ctx: &Ctx, poll_token: &str, poll_hash: &str, request_id: &str) -> Res<O
         return Ok(object(json!({ "status": "expired" })));
     }
     let token = if let Some(enc) = flow.exchange_enc.as_deref() {
+        if ctx.db.is_reader() {
+            ctx.db.about_to_write()?;
+        }
         let plain = open_device_payload(poll_token, EXCHANGE_KIND, poll_hash, flow.enc_seq, &flow.expires_at, enc)
             .ok_or_else(|| Error::Internal("device exchange payload invalid".into()))?;
         String::from_utf8(plain).map_err(|_| Error::Internal("device exchange payload invalid".into()))?
     } else {
-        match github::poll_device_flow(ctx, &flow.device_code)? {
+        let pending_polls = ctx.app.state.get(PendingDevicePolls::default);
+        let outcome = if ctx.db.is_reader() {
+            let outcome = github::poll_device_flow(ctx, &flow.device_code)?;
+            if matches!(outcome, DeviceFlowPoll::Pending) {
+                return Ok(object(json!({ "status": "pending", "interval": flow.interval })));
+            }
+            pending_polls.put(request_id, poll_hash, ctx.now(), outcome);
+            ctx.db.about_to_write()?;
+            unreachable!("about_to_write always errors on a reader");
+        } else {
+            match pending_polls.take(request_id, poll_hash, ctx.now()) {
+                Some(stashed) => stashed,
+                None => github::poll_device_flow(ctx, &flow.device_code)?,
+            }
+        };
+        match outcome {
             DeviceFlowPoll::Pending => return Ok(object(json!({ "status": "pending", "interval": flow.interval }))),
             DeviceFlowPoll::SlowDown { interval } => {
                 ctx.db.run("UPDATE device_flows SET interval = ? WHERE poll_hash = ?", params![interval, poll_hash])?;

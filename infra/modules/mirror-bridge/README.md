@@ -18,6 +18,7 @@ Provisions the isolated AWS mediation layer (following 03 §2.3 D KMS broker and
    - `shrincsnet/review-libsecp521r1`
    - `shrincsnet/review-bitcoin-hashstone`
    - `shrincsnet/review-hashstone-bips`
+   - `shrincsnet/review-waystone-bips`
 2. **Register the `shrincs-mirror-bot` GitHub App** using the manifest at
    [`.github/apps/shrincs-mirror-bot.json`](../../../.github/apps/shrincs-mirror-bot.json) (`metadata:R`, `contents:W`,
    `issues:W`, `pull_requests:W`; zero `administration`/`workflows`/`secrets`) and install it **only** on the clean

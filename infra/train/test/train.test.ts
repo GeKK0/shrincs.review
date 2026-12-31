@@ -1,12 +1,13 @@
 // The merge-train cycle end to end against a local bare repository standing in for GitHub (ADR 5098).
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
@@ -21,9 +22,15 @@ import { TrainGit } from "../src/git.ts";
 import { GitHubGraphQLError, GitHubHttpError, TrainGitHub, type GitHubError, type RateLimit } from "../src/github.ts";
 import {
   CheckRunner,
+  CONFIRM_PUSHED_AFTER_MS,
   createCycleVerdictMemo,
   DEFAULT_GC_TIMEOUT_MS,
+  GEOMETRIC_REPACK_MAX_PACKS,
+  FETCH_GROUP_SIZE,
+  INITIAL_FETCH_TIMEOUT_MS,
+  PUSH_TIMEOUT_MS,
   selectWaitingRefresh,
+  STALE_TEMP_PACK_AGE_MS,
   StateSink,
   Train,
   TrainConfigService,
@@ -237,6 +244,35 @@ describe("Train.cycle (ADR 5098)", () => {
     expect(g(remote, "rev-parse", "main")).toBe(after);
   });
 
+  it("stops yielding to a queue entry that stays stuck past the yield window", async () => {
+    // 2026-12-26: merge groups without `shrincs-gate` sat in GitHub's queue for about 2 h each and held the train.
+    const base = setup([1, 2]);
+    const startMs = Date.parse("2026-12-15T12:00:00Z");
+    let enqueued = new Date(startMs - 30 * 60_000).toISOString();
+    const layer = makeTrainLayer(
+      cfg("live", { queueStarveMs: 20 * 60_000, queueYieldMs: 15 * 60_000 }),
+      fakeGitHubLayer(() => [pull(1)], { queueEntries: () => 1, enqueuedAt: () => enqueued }),
+    ).pipe(Layer.merge(TestClock.layer()));
+
+    const { held, resumed } = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(startMs);
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const held = yield* t.cycle();
+        // The same entry has now waited 103 minutes, past 20 + 15: it is stuck, so the train pushes again.
+        enqueued = new Date(startMs - 103 * 60_000).toISOString();
+        const resumed = yield* t.cycle();
+        return { held, resumed };
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(held.held).toBe("github-queue-entry-waiting-30-min");
+    expect(resumed.held).toBeUndefined();
+    expect(resumed.pushed).toMatchObject({ prs: [1], dryRun: false });
+    expect(g(remote, "rev-parse", "main")).not.toBe(base);
+  });
+
   it("dry-run builds and checks a batch but never pushes", async () => {
     const base = setup([1, 2]);
     const layer = makeTrainLayer(cfg("dry-run"), fakeGitHubLayer(() => [pull(1), pull(2)]));
@@ -305,7 +341,8 @@ describe("Train.cycle (ADR 5098)", () => {
       }),
     );
     const parkFile = join(work, "parked.json");
-    const firstLayer = makeTrainLayer(cfg("live", { parkFile }), fakeGitHubLayer(() => [pull(1), pull(2), pull(3)]), {
+    // Exercise the post-build verdict rebuild path; pre-build prefetch filtering is tested below.
+    const firstLayer = makeTrainLayer(cfg("live", { parkFile, verdictPrefetch: false }), fakeGitHubLayer(() => [pull(1), pull(2), pull(3)]), {
       checks: checksLayer,
       verdict: verdictLayer,
     });
@@ -326,7 +363,7 @@ describe("Train.cycle (ADR 5098)", () => {
     expect(() => g(remote, "merge-base", "--is-ancestor", heads.get(2)!, "main")).toThrow();
 
     // A restart keeps PR 2 parked (same head and gate): it is not offered again.
-    const secondLayer = makeTrainLayer(cfg("live", { parkFile }), fakeGitHubLayer(() => [pull(2)]), {
+    const secondLayer = makeTrainLayer(cfg("live", { parkFile, verdictPrefetch: false }), fakeGitHubLayer(() => [pull(2)]), {
       checks: checksLayer,
       verdict: verdictLayer,
     });
@@ -1484,11 +1521,11 @@ describe("Train.cycle (ADR 5098)", () => {
         const r2 = yield* t.cycle();
         expect(r2.pushed?.prs).toEqual([2]);
         expect(scanPages).toBe(3);
-        // +90 min (total 125 min >= 120 min cap): full rescan fires even with ready PRs (+2 pages).
+        // +90 min (total 125 min >= 120 min cap): full rescan fires even with ready PRs (+1 incremental page, +2 full pages).
         yield* TestClock.adjust(Duration.minutes(90));
         const r3 = yield* t.cycle();
         expect(r3.pushed?.prs).toEqual([3]);
-        expect(scanPages).toBe(5);
+        expect(scanPages).toBe(6);
       }).pipe(Effect.provide(layer)),
     );
   });
@@ -1670,11 +1707,337 @@ describe("Train.cycle (ADR 5098)", () => {
       }).pipe(Effect.provide(layer)),
     );
 
-    expect(logs.filter((l) => l.msg === "train.gc-failed").map((l) => l.step)).toEqual(["repack"]);
+    const failed = logs.filter((l) => l.msg === "train.gc-failed").map((l) => l.step);
+    // The bounded consolidation reads the same broken pack.depth, so it may fail too; the indexes must not.
+    expect(failed[0]).toBe("repack");
+    expect(failed).not.toContain("multi-pack-index");
+    expect(failed).not.toContain("commit-graph");
     expect(logs.filter((l) => l.msg === "train.gc").map((l) => l.repacked)).toEqual([false]);
     expect(readdirSync(join(mirrorDir, "objects", "pack"))).toContain("multi-pack-index");
     expect(existsSync(join(mirrorDir, "objects", "info", "commit-graph"))).toBe(true);
     expect(DEFAULT_GC_TIMEOUT_MS).toBe(600_000);
+  });
+
+  it("consolidates packs in bounded multi-pack-index steps when the geometric repack fails", async () => {
+    setup([1]);
+    const mirrorDir = join(work, "mirror.git");
+    const logs: Record<string, unknown>[] = [];
+    const capture = Logger.make(({ message, fiber }) => {
+      const msg = Array.isArray(message) ? message.join(" ") : String(message);
+      logs.push({ msg, ...fiber.getRef(References.CurrentLogAnnotations) });
+    });
+    let open = [pull(1)];
+    const layer = makeTrainLayer(
+      // Batch size 0 consolidates every pack at once; production batches 2 GB of the smallest packs per run.
+      cfg("live", { gcIntervalMs: 6 * 3600_000, midxRepackBatchSize: "0" }),
+      fakeGitHubLayer(() => open),
+    ).pipe(Layer.merge(TestClock.layer()), Layer.merge(Logger.layer([capture])));
+
+    let packsBefore = 0;
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-16T12:00:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        yield* t.cycle();
+        // Many small packs, as fetches leave them. `git repack` reads `repack.writeBitmaps` and refuses the bad value;
+        // the `multi-pack-index` steps and `commit-graph` do not read it.
+        for (let i = 0; i < 6; i++) {
+          const sha = execFileSync("git", ["-C", mirrorDir, "hash-object", "-w", "--stdin"], { input: `extra-${i}\n`, encoding: "utf8" }).trim();
+          execFileSync("git", ["-C", mirrorDir, "pack-objects", "-q", join(mirrorDir, "objects", "pack", "pack")], { input: `${sha}\n` });
+        }
+        g(mirrorDir, "multi-pack-index", "write");
+        packsBefore = readdirSync(join(mirrorDir, "objects", "pack")).filter((f) => f.endsWith(".pack")).length;
+        g(mirrorDir, "config", "repack.writeBitmaps", "not-a-bool");
+        open = [];
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+
+    const failed = logs.filter((l) => l.msg === "train.gc-failed").map((l) => l.step);
+    expect(failed).toEqual(["repack"]);
+    const packsAfter = readdirSync(join(mirrorDir, "objects", "pack")).filter((f) => f.endsWith(".pack")).length;
+    expect(packsBefore).toBeGreaterThan(2);
+    expect(packsAfter).toBeLessThan(packsBefore);
+    expect(existsSync(join(mirrorDir, "objects", "info", "commit-graph"))).toBe(true);
+  });
+
+  const gcAfterManyPacks = async (opts: { maxPacks?: number; staleLock?: boolean; badRepack?: boolean }) => {
+    setup([1]);
+    const mirrorDir = join(work, "mirror.git");
+    const packDir = join(mirrorDir, "objects", "pack");
+    const logs: Record<string, unknown>[] = [];
+    const capture = Logger.make(({ message, fiber }) => {
+      const msg = Array.isArray(message) ? message.join(" ") : String(message);
+      logs.push({ msg, ...fiber.getRef(References.CurrentLogAnnotations) });
+    });
+    let open = [pull(1)];
+    const layer = makeTrainLayer(
+      cfg("live", {
+        gcIntervalMs: 6 * 3600_000,
+        midxRepackBatchSize: "0",
+        ...(opts.maxPacks !== undefined ? { geometricRepackMaxPacks: opts.maxPacks } : {}),
+      }),
+      fakeGitHubLayer(() => open),
+    ).pipe(Layer.merge(TestClock.layer()), Layer.merge(Logger.layer([capture])));
+    let packsBefore = 0;
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-16T12:00:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        yield* t.cycle();
+        for (let i = 0; i < 6; i++) {
+          const sha = execFileSync("git", ["-C", mirrorDir, "hash-object", "-w", "--stdin"], { input: `many-${i}\n`, encoding: "utf8" }).trim();
+          execFileSync("git", ["-C", mirrorDir, "pack-objects", "-q", join(packDir, "pack")], { input: `${sha}\n` });
+        }
+        g(mirrorDir, "multi-pack-index", "write");
+        packsBefore = readdirSync(packDir).filter((f) => f.endsWith(".pack")).length;
+        // `git repack` reads repack.writeBitmaps and refuses this value; the multi-pack-index steps do not.
+        if (opts.badRepack) g(mirrorDir, "config", "repack.writeBitmaps", "not-a-bool");
+        if (opts.staleLock) writeFileSync(join(packDir, "multi-pack-index.lock"), "");
+        open = [];
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+    const packsAfter = readdirSync(packDir).filter((f) => f.endsWith(".pack")).length;
+    return { logs, packsBefore, packsAfter, failed: logs.filter((l) => l.msg === "train.gc-failed").map((l) => l.step) };
+  };
+
+  it("clears the multi-pack-index.lock a killed repack left behind before the bounded steps (2026-12-26)", async () => {
+    const { failed, packsBefore, packsAfter } = await gcAfterManyPacks({ staleLock: true, badRepack: true });
+    expect(failed).toEqual(["repack"]);
+    expect(packsAfter).toBeLessThan(packsBefore);
+  });
+
+  it("skips the geometric repack above the pack limit and consolidates in bounded steps (2026-12-26)", async () => {
+    const { logs, failed, packsBefore, packsAfter } = await gcAfterManyPacks({ maxPacks: 2, badRepack: true });
+    // The repack would fail on repack.writeBitmaps; skipped, nothing fails.
+    expect(failed).toEqual([]);
+    expect(logs.find((l) => l.msg === "train.gc-repack-skipped")).toMatchObject({ max: 2 });
+    expect(packsBefore).toBeGreaterThan(2);
+    expect(packsAfter).toBeLessThan(packsBefore);
+    expect(GEOMETRIC_REPACK_MAX_PACKS).toBe(200);
+  });
+
+  it("gives a fetch into an empty mirror the long initial timeout, and later fetches git's default (2026-12-25)", async () => {
+    setup([1, 2]);
+    const config = cfg("live", { maxBatch: 1 });
+    const fetchTimeouts: (number | undefined)[] = [];
+    const recordingGit = Layer.sync(TrainGit.Service, () => {
+      const real = TrainGit.make(config.mirrorDir);
+      return {
+        ...real,
+        run: (args: readonly string[], opts?: Parameters<typeof real.run>[1]) => {
+          if (args[0] === "fetch") fetchTimeouts.push(opts?.timeoutMs);
+          return real.run(args, opts);
+        },
+      };
+    });
+    const layer = Train.layer.pipe(
+      Layer.provide(Layer.mergeAll(
+        Layer.succeed(TrainConfigService, config),
+        recordingGit,
+        fakeGitHubLayer(() => [pull(1), pull(2)]),
+        passLayer,
+        sinkLayer,
+        allGreenLayer,
+      )),
+    );
+    const [r1, r2] = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const r1 = yield* t.cycle();
+        const before = fetchTimeouts.length;
+        const r2 = yield* t.cycle();
+        return [r1, { ...r2, later: fetchTimeouts.slice(before) }] as const;
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(r1.pushed?.prs).toEqual([1]);
+    // The first cycle's fetch fills the empty mirror.
+    expect(fetchTimeouts[0]).toBe(90 * 60_000);
+    expect(INITIAL_FETCH_TIMEOUT_MS).toBe(90 * 60_000);
+    // Once main is there, fetches are incremental and keep the default.
+    expect(r2.pushed?.prs).toEqual([2]);
+    expect(r2.later.length).toBeGreaterThan(0);
+    expect(r2.later.every((t) => t === undefined)).toBe(true);
+  });
+
+  it("fetches PR heads in groups, and keeps the finished groups when a later one fails (2026-12-30)", async () => {
+    setup([1, 2, 3, 4, 5]);
+    const config = cfg("live", { fetchGroupSize: 2 });
+    const fetched: string[][] = [];
+    let failOn: string | undefined = "refs/pull/5/head";
+    const flakyGit = Layer.sync(TrainGit.Service, () => {
+      const real = TrainGit.make(config.mirrorDir);
+      return {
+        ...real,
+        run: (args: readonly string[], opts?: Parameters<typeof real.run>[1]) => {
+          if (args[0] !== "fetch") return real.run(args, opts);
+          const refs = args.filter((a) => a.startsWith("+")).map((a) => a.slice(1).split(":")[0]!);
+          fetched.push(refs);
+          return failOn !== undefined && refs.includes(failOn)
+            ? Effect.fail(new TrainGit.GitCommandError({ command: "fetch", code: 1, stderr: "killed by SIGKILL after the 180 s timeout" }))
+            : real.run(args, opts);
+        },
+      };
+    });
+    const layer = Train.layer.pipe(
+      Layer.provide(Layer.mergeAll(
+        Layer.succeed(TrainConfigService, config),
+        flakyGit,
+        fakeGitHubLayer(() => [1, 2, 3, 4, 5].map((n) => pull(n))),
+        passLayer,
+        sinkLayer,
+        allGreenLayer,
+      )),
+    );
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const first = yield* Effect.exit(t.cycle());
+        const kept = g(config.mirrorDir, "for-each-ref", "--format=%(refname)", "refs/pull").trim().split("\n");
+        const before = fetched.length;
+        failOn = undefined;
+        const second = yield* t.cycle();
+        return { first, kept, firstFetches: fetched.slice(0, before), second };
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(result.first._tag).toBe("Failure");
+    expect(result.firstFetches).toEqual([
+      ["refs/heads/main", "refs/pull/1/head", "refs/pull/2/head"],
+      ["refs/pull/3/head", "refs/pull/4/head"],
+      ["refs/pull/5/head"],
+    ]);
+    expect(result.kept).toEqual([1, 2, 3, 4].map((n) => `refs/pull/${n}/head`));
+    expect([...(result.second.pushed?.prs ?? [])].sort()).toEqual([1, 2, 3, 4, 5]);
+    expect(FETCH_GROUP_SIZE).toBe(40);
+  });
+
+  it("repairs a damaged mirror when a fetch fails on it, and leaves other fetch failures alone (2026-12-25)", async () => {
+    const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    const bin = join(root, `fake-git-${n}`);
+    mkdirSync(bin, { recursive: true });
+    // Stands in for the damage git reports: a fetch fails while the marker file is in the mirror.
+    writeFileSync(join(bin, "git"), [
+      "#!/bin/sh",
+      'for a in "$@"; do [ "$a" = fetch ] || continue',
+      '  [ -f "$FAKE_MIRROR/objects/info/commit-graph" ] && { echo "error: commit e003608b64e25e8ab0e2f9729faa515155edfb00 exists in commit-graph but not in the object database" >&2; exit 128; }',
+      '  [ -f "$FAKE_MIRROR/objects/info/lost-objects" ] && { echo "fatal: bad object refs/pull/1/head" >&2; exit 128; }',
+      '  [ -f "$FAKE_MIRROR/objects/info/unreadable" ] && { echo "error: Could not read 322d96bd8ce37242f9dc341eb3395aad74adbcd7" >&2; echo "error: Could not read e402017234484f50097e804258f22b61e95aceea" >&2; exit 128; }',
+      '  [ -f "$FAKE_MIRROR/objects/info/offline" ] && { echo "fatal: unable to access \'https://github.com/o/r.git/\': Could not resolve host: github.com" >&2; exit 128; }',
+      '  [ -f "$FAKE_MIRROR/objects/info/disk-full" ] && { echo "fatal: write error: No space left on device fatal: fetch-pack: invalid index-pack output" >&2; exit 128; }',
+      "done",
+      `exec ${realGit} "$@"`,
+      "",
+    ].join("\n"));
+    chmodSync(join(bin, "git"), 0o755);
+    const saved = { PATH: process.env.PATH, FAKE_MIRROR: process.env.FAKE_MIRROR };
+
+    const run = async (damage: string[]) => {
+      setup([1]);
+      const mirrorDir = join(work, "mirror.git");
+      process.env.PATH = `${bin}:${saved.PATH}`;
+      process.env.FAKE_MIRROR = mirrorDir;
+      const logs: Record<string, unknown>[] = [];
+      const capture = Logger.make(({ message, fiber }) => {
+        const msg = Array.isArray(message) ? message.join(" ") : String(message);
+        logs.push({ msg, ...fiber.getRef(References.CurrentLogAnnotations) });
+      });
+      const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1)])).pipe(Layer.merge(Logger.layer([capture])));
+      const exit = await Effect.runPromiseExit(
+        Effect.gen(function* () {
+          const t = yield* Train.Service;
+          yield* t.ensureMirror();
+          for (const f of damage) writeFileSync(join(mirrorDir, "objects", "info", f), "x");
+          return yield* t.cycle();
+        }).pipe(Effect.provide(layer)),
+      );
+      return { exit, mirrorDir, steps: logs.filter((l) => l.msg === "train.mirror-repair").map((l) => l.step) };
+    };
+
+    try {
+      // Only the commit-graph names lost commits: dropping it is enough.
+      const a = await run(["commit-graph"]);
+      expect(Exit.isSuccess(a.exit) && a.exit.value.pushed?.prs).toEqual([1]);
+      expect(a.steps).toEqual(["drop-indexes"]);
+      expect(existsSync(join(a.mirrorDir, "objects", "info", "commit-graph"))).toBe(false);
+
+      // Objects are gone too: the mirror starts over and the cycle still merges.
+      const b = await run(["commit-graph", "lost-objects"]);
+      expect(Exit.isSuccess(b.exit) && b.exit.value.pushed?.prs).toEqual([1]);
+      expect(b.steps).toEqual(["drop-indexes", "recreate"]);
+      expect(existsSync(join(b.mirrorDir, "objects", "info", "lost-objects"))).toBe(false);
+
+      // What production printed once the commit-graph was dropped (2026-12-25 14:30Z): recreate as well.
+      const b2 = await run(["commit-graph", "unreadable"]);
+      expect(Exit.isSuccess(b2.exit) && b2.exit.value.pushed?.prs).toEqual([1]);
+      expect(b2.steps).toEqual(["drop-indexes", "recreate"]);
+
+      // GitHub unreachable is not damage: no repair, and the mirror is kept.
+      const c = await run(["offline"]);
+      expect(Exit.isFailure(c.exit)).toBe(true);
+      expect(c.steps).toEqual([]);
+      expect(existsSync(join(c.mirrorDir, "objects", "info", "offline"))).toBe(true);
+
+      // Nor is a full disk, although git's message names the pack: the mirror is kept for the temp-pack sweep.
+      const d = await run(["disk-full"]);
+      expect(Exit.isFailure(d.exit)).toBe(true);
+      expect(d.steps).toEqual([]);
+      expect(existsSync(join(d.mirrorDir, "HEAD"))).toBe(true);
+    } finally {
+      process.env.PATH = saved.PATH;
+      if (saved.FAKE_MIRROR === undefined) delete process.env.FAKE_MIRROR;
+      else process.env.FAKE_MIRROR = saved.FAKE_MIRROR;
+    }
+  });
+
+  it("removes stale temporary packs at startup and keeps fresh ones", async () => {
+    setup([1]);
+    const mirrorDir = join(work, "mirror.git");
+    const logs: Record<string, unknown>[] = [];
+    const capture = Logger.make(({ message, fiber }) => {
+      const msg = Array.isArray(message) ? message.join(" ") : String(message);
+      logs.push({ msg, ...fiber.getRef(References.CurrentLogAnnotations) });
+    });
+    const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [])).pipe(
+      Layer.merge(TestClock.layer()),
+      Layer.merge(Logger.layer([capture])),
+    );
+    const packDir = join(mirrorDir, "objects", "pack");
+    const old = (Date.now() - 2 * STALE_TEMP_PACK_AGE_MS) / 1000;
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        // Left behind by fetches killed at their timeout, and one still being written.
+        writeFileSync(join(packDir, "tmp_pack_stale1"), "x".repeat(1000));
+        writeFileSync(join(packDir, ".tmp-123-pack-stale2.pack"), "x");
+        writeFileSync(join(mirrorDir, "objects", "tmp_obj_stale3"), "x");
+        writeFileSync(join(packDir, "tmp_pack_fresh"), "x");
+        for (const f of [join(packDir, "tmp_pack_stale1"), join(packDir, ".tmp-123-pack-stale2.pack"), join(mirrorDir, "objects", "tmp_obj_stale3")]) {
+          utimesSync(f, old, old);
+        }
+        // The next start sweeps them.
+        yield* t.ensureMirror();
+      }).pipe(Effect.provide(layer)),
+    );
+
+    const left = readdirSync(packDir);
+    expect(left).not.toContain("tmp_pack_stale1");
+    expect(left).not.toContain(".tmp-123-pack-stale2.pack");
+    expect(existsSync(join(mirrorDir, "objects", "tmp_obj_stale3"))).toBe(false);
+    expect(left).toContain("tmp_pack_fresh");
+    const removed = logs.filter((l) => l.msg === "train.temp-packs-removed");
+    expect(removed).toHaveLength(1);
+    expect(removed[0]?.files).toBe(3);
+    // Real git state is untouched.
+    expect(existsSync(join(mirrorDir, "HEAD"))).toBe(true);
   });
 
   it("memoizes (pr, head_sha) verdicts within a cycle across rebuilds without caching unavailable results", async () => {
@@ -1763,7 +2126,10 @@ describe("Train.cycle (ADR 5098)", () => {
         const t = yield* Train.Service;
         yield* t.ensureMirror();
         return yield* t.cycle();
-      }).pipe(Effect.provide(makeTrainLayer(cfg("live"), ghLayer, { checks: checksLayer, verdict: verdictLayer }))),
+      }).pipe(
+        // Exercise the post-verdict rebuild + head-move path rather than pre-build prefetch filtering.
+        Effect.provide(makeTrainLayer(cfg("live", { verdictPrefetch: false }), ghLayer, { checks: checksLayer, verdict: verdictLayer })),
+      ),
     );
     expect(r.pushed?.prs).toEqual([1]);
     // Verdict provider was called once for [1, 2, 3]; survivor PR 1 hit the intra-cycle memo after PR 3 moved!
@@ -1798,6 +2164,99 @@ describe("Train.cycle (ADR 5098)", () => {
     expect(Option.getOrUndefined(beforeHead)).toBe(1);
     expect(Option.isNone(afterHead)).toBe(true);
     expect(afterEligible).toBe(0);
+  });
+
+  /** Open PRs one per page, newest first, with index cursors; records the cursor of every page read. */
+  const pagedGitHub = (open: () => GqlPull[], reads: (string | null)[]) =>
+    Layer.succeed(
+      TrainGitHub.Service,
+      TrainGitHub.Service.of({
+        graphql: ((q: string, vars?: Record<string, unknown>) => {
+          if (q.includes("mergeQueue")) return Effect.succeed({ repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } } } });
+          const list = [...open()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+          if (q.includes("pullRequests(")) {
+            const after = (vars?.after as string | null | undefined) ?? null;
+            reads.push(after);
+            const at = after ? Number(after) : 0;
+            return Effect.succeed({
+              repository: { pullRequests: { nodes: list.slice(at, at + 1), pageInfo: { hasNextPage: at + 1 < list.length, endCursor: String(at + 1) } } },
+            });
+          }
+          const repoObj: Record<string, GqlPull | null> = {};
+          for (const p of list) repoObj[`p${p.number}`] = p;
+          return Effect.succeed({ repository: repoObj });
+        }) as never,
+        rest: () => Effect.succeed({ check_runs: [] }) as never,
+        gitEnv: () => Effect.succeed(ENV),
+        stats: () => Effect.succeed({ spent: 0, restCalls: 0, lastRate: { remaining: 5000, resetAt: "2099-01-01T00:00:00Z" } } as never),
+      }),
+    );
+
+  it("reads the full scan a slice per cycle and batches between slices (2026-12-24)", async () => {
+    setup([1, 2, 3, 4, 5]);
+    const open = [1, 2, 3, 4, 5].map((n) => pull(n, { updatedAt: `2026-12-24T10:00:0${n}Z` }));
+    const reads: (string | null)[] = [];
+    const layer = makeTrainLayer(cfg("live", { maxBatch: 1, fullScanPagesPerCycle: 2 }), pagedGitHub(() => open, reads)).pipe(
+      Layer.merge(TestClock.layer()),
+    );
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-24T10:01:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        // Cold start: the first slice (PRs 5 and 4), and a batch before the rest is read.
+        const r1 = yield* t.cycle();
+        expect(reads).toEqual([null, "1"]);
+        expect(r1.pushed?.prs).toHaveLength(1);
+        // Each later cycle: the incremental scan from the top to the checkpoint, then the next slice, then a batch.
+        reads.length = 0;
+        yield* TestClock.adjust(Duration.minutes(1));
+        const r2 = yield* t.cycle();
+        expect(reads).toEqual([null, "1", "2", "3"]);
+        expect(r2.pushed?.prs).toHaveLength(1);
+        reads.length = 0;
+        yield* TestClock.adjust(Duration.minutes(1));
+        const r3 = yield* t.cycle();
+        expect(reads).toEqual([null, "1", "4"]);
+        expect(r3.pushed?.prs).toHaveLength(1);
+        // The pass is complete: the next full scan is due 30 minutes after it ended.
+        reads.length = 0;
+        yield* TestClock.adjust(Duration.minutes(29));
+        yield* t.cycle();
+        expect(reads).toEqual([null, "1"]);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  it("sweeps a PR closed during a sliced full scan only when the pass completes, and keeps PRs read by incremental scans", async () => {
+    setup([1, 2, 3, 4]);
+    let open = [1, 2, 3].map((n) => pull(n, { updatedAt: `2026-12-24T10:00:0${n}Z` }));
+    const reads: (string | null)[] = [];
+    const layer = makeTrainLayer(cfg("dry-run", { fullScanPagesPerCycle: 1 }), pagedGitHub(() => open, reads)).pipe(
+      Layer.merge(TestClock.layer()),
+    );
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-24T10:01:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        // The first pass reads PRs 3, 2 and 1 over three cycles.
+        for (let i = 0; i < 3; i++) yield* t.cycle();
+        expect(yield* t.eligibleCount()).toBe(3);
+        // 31 minutes later a second pass begins with PR 3.
+        yield* TestClock.adjust(Duration.minutes(31));
+        yield* t.cycle();
+        // PR 1 closes, and PR 4 opens at the top, where only the incremental scans read it.
+        open = [pull(4, { updatedAt: "2026-12-24T10:40:00Z" }), ...open.filter((p) => p.number !== 1)];
+        yield* t.cycle();
+        expect(Option.getOrUndefined(yield* t.numberForHead(heads.get(1)!))).toBe(1);
+        // The pass completes: PR 1 is swept, PR 4 stays.
+        for (let i = 0; i < 3; i++) yield* t.cycle();
+        expect(Option.isNone(yield* t.numberForHead(heads.get(1)!))).toBe(true);
+        expect(Option.getOrUndefined(yield* t.numberForHead(heads.get(4)!))).toBe(4);
+        expect(yield* t.eligibleCount()).toBe(3);
+      }).pipe(Effect.provide(layer)),
+    );
   });
 
   it("selectWaitingRefresh rotates past >500 waiting PRs, handles wrap-around, removed cursor PR, and <500 entries (#72840)", () => {
@@ -2007,17 +2466,76 @@ describe("Train.cycle (ADR 5098)", () => {
         expect(r2.pushed?.prs).toEqual([2]);
         expect(page2Calls).toBe(2);
 
-        // +1 min (within 15-min full-scan backoff): stays incremental (does NOT call page 2 again), merges PR 3!
-        yield* TestClock.adjust(Duration.minutes(1));
+        // +30 s (within the 1-minute retry backoff): stays incremental (does NOT call page 2 again), merges PR 3!
+        yield* TestClock.adjust(Duration.seconds(30));
         const r3 = yield* t.cycle();
         expect(r3.pushed?.prs).toEqual([3]);
         expect(page2Calls).toBe(2);
 
-        // +16 min (past 15-min backoff): periodic full scan retries and succeeds (page2Calls=3).
+        // +31 s (past the 1-minute backoff): the pass resumes from its cursor and completes (page2Calls=3).
         failPage2 = false;
-        yield* TestClock.adjust(Duration.minutes(16));
+        yield* TestClock.adjust(Duration.seconds(31));
         yield* t.cycle();
         expect(page2Calls).toBe(3);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  it("counts the 30 minutes to the next full scan from the end of a full scan that took longer", async () => {
+    setup([1, 2, 3]);
+    const allPulls = [
+      pull(1, { updatedAt: "2026-12-24T10:00:03Z" }),
+      pull(2, { updatedAt: "2026-12-24T10:00:02Z" }),
+      pull(3, { updatedAt: "2026-12-24T10:00:01Z" }),
+    ];
+    let page2Calls = 0;
+    const ghLayer = Layer.succeed(
+      TrainGitHub.Service,
+      TrainGitHub.Service.of({
+        graphql: ((q: string, vars?: Record<string, unknown>) => {
+          if (q.includes("mergeQueue")) return Effect.succeed({ repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } } } });
+          if (q.includes("pullRequests(")) {
+            const after = vars?.after as string | null | undefined;
+            if (!after) {
+              return Effect.succeed({
+                repository: { pullRequests: { nodes: [allPulls[0]!, allPulls[1]!], pageInfo: { hasNextPage: true, endCursor: "p2" } } },
+              });
+            }
+            page2Calls++;
+            // A full scan of 8,900 open PRs took 32 min (2026-12-24).
+            return TestClock.adjust(Duration.minutes(32)).pipe(
+              Effect.as({ repository: { pullRequests: { nodes: [allPulls[2]!], pageInfo: { hasNextPage: false, endCursor: null } } } }),
+            );
+          }
+          const repoObj: Record<string, GqlPull | null> = {};
+          for (const p of allPulls) repoObj[`p${p.number}`] = p;
+          return Effect.succeed({ repository: repoObj });
+        }) as never,
+        rest: () => Effect.succeed({ check_runs: [] }) as never,
+        gitEnv: () => Effect.succeed(ENV),
+        stats: () => Effect.succeed({ spent: 0, restCalls: 0, lastRate: { remaining: 5000, resetAt: "2099-01-01T00:00:00Z" } } as never),
+      }),
+    );
+
+    // maxBatch above the ready count: a full scan is due 30 min after the last one.
+    const layer = makeTrainLayer(cfg("live", { maxBatch: 10 }), ghLayer).pipe(Layer.merge(TestClock.layer()));
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-24T10:00:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        // Cycle 1: the initial full scan reads both pages, taking 32 min.
+        yield* t.cycle();
+        expect(page2Calls).toBe(1);
+        // Right after it, and 29 min after it ended, cycles scan incrementally.
+        yield* t.cycle();
+        yield* TestClock.adjust(Duration.minutes(29));
+        yield* t.cycle();
+        expect(page2Calls).toBe(1);
+        // 30 min after it ended, the next full scan runs.
+        yield* TestClock.adjust(Duration.minutes(2));
+        yield* t.cycle();
+        expect(page2Calls).toBe(2);
       }).pipe(Effect.provide(layer)),
     );
   });
@@ -2233,5 +2751,423 @@ describe("Train.cycle (ADR 5098)", () => {
         expect(r4.candidates).toBe(0);
       }).pipe(Effect.provide(layer)),
     );
+  });
+
+  it("TrainGit.run with allowFail includes the signal and timeout in stderr when git is killed (2026-12-25)", async () => {
+    setup([]);
+    mkdirSync(work, { recursive: true });
+    const repo = join(work, "timeout-repo.git");
+    g(work, "init", "-q", "--bare", repo);
+    const git = TrainGit.make(repo);
+    const r = await Effect.runPromise(
+      git.run(["-c", "alias.hang=!sleep 5", "hang"], { allowFail: true, timeoutMs: 100 }),
+    );
+    expect(r.code).toBe(1);
+    expect(r.stderr).toMatch(/killed by SIGKILL after the 100 ms timeout/);
+  });
+
+  describe("push timeout, settle re-fetch, and same-base retry (2026-12-25)", () => {
+    it("gives live git push the 600 s timeout and settles a push that lands during the 5 s settle window", async () => {
+      setup([1]);
+      const config = cfg("live");
+      const pushTimeouts: (number | undefined)[] = [];
+      let pushCalls = 0;
+      let postPushFetches = 0;
+      let pushedTip = "";
+      let checkCalls = 0;
+
+      const wrappedGit = Layer.sync(TrainGit.Service, () => {
+        const real = TrainGit.make(config.mirrorDir);
+        return {
+          ...real,
+          run: (args: readonly string[], opts?: Parameters<typeof real.run>[1]) => {
+            if (args[0] === "push") {
+              pushCalls++;
+              pushTimeouts.push(opts?.timeoutMs);
+              // Capture the batch tip being pushed, simulate a SIGKILL timeout before remote updates main.
+              pushedTip = (args.at(-1) ?? "").split(":")[0] ?? "";
+              return Effect.succeed({ code: 1, stdout: "", stderr: "killed by SIGKILL after the 600 s timeout" });
+            }
+            if (args[0] === "fetch" && pushCalls > 0) {
+              postPushFetches++;
+              if (postPushFetches === 2) {
+                // Simulate GitHub finishing the ref update right before the settle re-fetch.
+                g(config.mirrorDir, "push", "-q", "origin", `${pushedTip}:refs/heads/main`);
+              }
+            }
+            return real.run(args, opts);
+          },
+        };
+      });
+
+      const checksLayer = Layer.succeed(
+        CheckRunner,
+        CheckRunner.of({
+          run: () =>
+            Effect.sync(() => {
+              checkCalls++;
+              return passOutcome;
+            }),
+        }),
+      );
+      const layer = Train.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(TrainConfigService, config),
+            wrappedGit,
+            fakeGitHubLayer(() => [pull(1)]),
+            checksLayer,
+            sinkLayer,
+            allGreenLayer,
+          ),
+        ),
+        Layer.merge(TestClock.layer()),
+      );
+
+      const r = await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-25T17:18:00Z"));
+          const t = yield* Train.Service;
+          yield* t.ensureMirror();
+          const fiber = yield* Effect.forkChild(t.cycle());
+          // Wait until the cycle enters the 5 s settle sleep (postPushFetches === 1 and TestClock has a pending sleep).
+          let settled = false;
+          for (let i = 0; i < 500 && !settled; i++) {
+            if (fiber.pollUnsafe() !== undefined) break;
+            const pending = yield* TestClock.testClockWith((tc) => Effect.sync(() => tc.stateUnsafe().sleeps.length));
+            if (postPushFetches === 1 && pending > 0) {
+              yield* TestClock.adjust(Duration.seconds(5));
+              settled = true;
+            } else {
+              yield* Effect.promise(() => new Promise((res) => setTimeout(res, 10)));
+            }
+          }
+          expect(settled).toBe(true);
+          return yield* Fiber.join(fiber);
+        }).pipe(Effect.provide(layer)),
+      );
+
+      expect(PUSH_TIMEOUT_MS).toBe(600_000);
+      expect(pushTimeouts).toEqual([600_000]);
+      expect(pushCalls).toBe(1);
+      expect(postPushFetches).toBe(2);
+      expect(checkCalls).toBe(1);
+      expect(r.pushed).toMatchObject({ tip: pushedTip, prs: [1], dryRun: false });
+      expect(states).toEqual([[1, "merged"]]);
+      expect(g(remote, "rev-parse", "main")).toBe(pushedTip);
+    });
+
+    it("retries an idempotent push up to 2 extra times when main stays unchanged, succeeding on the 3rd attempt without rebuilding", async () => {
+      setup([1]);
+      const config = cfg("live", { pushSettleDelayMs: 0 });
+      let pushCalls = 0;
+      let checkCalls = 0;
+      const logs: Record<string, unknown>[] = [];
+      const capture = Logger.make(({ message, fiber }) => {
+        const msg = Array.isArray(message) ? message.join(" ") : String(message);
+        logs.push({ msg, ...fiber.getRef(References.CurrentLogAnnotations) });
+      });
+
+      const wrappedGit = Layer.sync(TrainGit.Service, () => {
+        const real = TrainGit.make(config.mirrorDir);
+        return {
+          ...real,
+          run: (args: readonly string[], opts?: Parameters<typeof real.run>[1]) => {
+            if (args[0] === "push") {
+              pushCalls++;
+              if (pushCalls <= 2) {
+                return Effect.succeed({ code: 1, stdout: "", stderr: "killed by SIGKILL after the 600 s timeout" });
+              }
+            }
+            return real.run(args, opts);
+          },
+        };
+      });
+
+      const checksLayer = Layer.succeed(
+        CheckRunner,
+        CheckRunner.of({
+          run: () =>
+            Effect.sync(() => {
+              checkCalls++;
+              return passOutcome;
+            }),
+        }),
+      );
+      const layer = Train.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(TrainConfigService, config),
+            wrappedGit,
+            fakeGitHubLayer(() => [pull(1)]),
+            checksLayer,
+            sinkLayer,
+            allGreenLayer,
+          ),
+        ),
+        Layer.merge(Logger.layer([capture])),
+      );
+
+      const r = await Effect.runPromise(
+        Effect.gen(function* () {
+          const t = yield* Train.Service;
+          yield* t.ensureMirror();
+          return yield* t.cycle();
+        }).pipe(Effect.provide(layer)),
+      );
+
+      expect(pushCalls).toBe(3);
+      expect(checkCalls).toBe(1);
+      expect(r.pushed?.prs).toEqual([1]);
+      expect(logs.filter((l) => l.msg === "train.push-retry").map((l) => l.attempt)).toEqual([1, 2]);
+      expect(g(remote, "rev-parse", "main")).toBe(r.pushed!.tip);
+    });
+
+    it("fails with the push diagnostic stderr after exhausting 2 same-base retries", async () => {
+      setup([1]);
+      const config = cfg("live", { pushSettleDelayMs: 0 });
+      let pushCalls = 0;
+
+      const wrappedGit = Layer.sync(TrainGit.Service, () => {
+        const real = TrainGit.make(config.mirrorDir);
+        return {
+          ...real,
+          run: (args: readonly string[], opts?: Parameters<typeof real.run>[1]) => {
+            if (args[0] === "push") {
+              pushCalls++;
+              return Effect.succeed({ code: 1, stdout: "", stderr: "killed by SIGKILL after the 600 s timeout" });
+            }
+            return real.run(args, opts);
+          },
+        };
+      });
+
+      const layer = Train.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(TrainConfigService, config),
+            wrappedGit,
+            fakeGitHubLayer(() => [pull(1)]),
+            passLayer,
+            sinkLayer,
+            allGreenLayer,
+          ),
+        ),
+      );
+
+      const exit = await Effect.runPromiseExit(
+        Effect.gen(function* () {
+          const t = yield* Train.Service;
+          yield* t.ensureMirror();
+          return yield* t.cycle();
+        }).pipe(Effect.provide(layer)),
+      );
+
+      expect(pushCalls).toBe(3);
+      expect(Exit.isFailure(exit)).toBe(true);
+      if (Exit.isFailure(exit)) {
+        const err = Cause.findError(exit.cause);
+        expect(Result.isSuccess(err)).toBe(true);
+        if (Result.isSuccess(err)) {
+          expect(err.success).toMatchObject({
+            _tag: "TrainGit.CommandError",
+            command: "push",
+            stderr: "killed by SIGKILL after the 600 s timeout",
+          });
+        }
+      }
+    });
+  });
+
+  it("writes commit-graph on fetch (--write-commit-graph) and proactively in ensureMirror when missing (2026-12-25)", async () => {
+    setup([1]);
+    const mirrorDir = join(work, "mirror.git");
+    const logs: Record<string, unknown>[] = [];
+    const capture = Logger.make(({ message, fiber }) => {
+      const msg = Array.isArray(message) ? message.join(" ") : String(message);
+      logs.push({ msg, ...fiber.getRef(References.CurrentLogAnnotations) });
+    });
+    const layer = makeTrainLayer(cfg("live", { gcIntervalMs: 6 * 3600_000 }), fakeGitHubLayer(() => [pull(1)])).pipe(
+      Layer.merge(TestClock.layer()),
+      Layer.merge(Logger.layer([capture])),
+    );
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-25T15:30:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        // Busy cycle 1 fetches into an empty mirror without running 6 h GC: fetch --write-commit-graph builds the graph immediately.
+        yield* t.cycle();
+        expect(logs.filter((l) => l.msg === "train.gc")).toHaveLength(0);
+        const hasGraphAfterFetch =
+          existsSync(join(mirrorDir, "objects", "info", "commit-graph")) ||
+          existsSync(join(mirrorDir, "objects", "info", "commit-graphs", "commit-graph-chain"));
+        expect(hasGraphAfterFetch).toBe(true);
+
+        // Remove the commit-graph (simulating an existing graph-less mirror on restart) and call ensureMirror().
+        rmSync(join(mirrorDir, "objects", "info", "commit-graph"), { force: true });
+        rmSync(join(mirrorDir, "objects", "info", "commit-graphs"), { recursive: true, force: true });
+        yield* t.ensureMirror();
+        expect(existsSync(join(mirrorDir, "objects", "info", "commit-graph"))).toBe(true);
+        expect(logs.filter((l) => l.msg === "train.commit-graph-written").map((l) => l.reason)).toEqual(["ensure-mirror"]);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  it("joins verdictPrefetch before buildChecked so gate-failed and head-moved PRs never trigger builds or rebuilds (2026-12-25)", async () => {
+    setup([1, 2, 3, 4]);
+    const checkedBatches: number[][] = [];
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (batch: Batch) =>
+          Effect.sync(() => {
+            checkedBatches.push(batch.entries.map((e) => e.number));
+            return passOutcome;
+          }),
+      }),
+    );
+    const verdictLayer = Layer.succeed(
+      VerdictProvider,
+      VerdictProvider.of({
+        evaluate: (prs) =>
+          Effect.succeed(
+            new Map<number, VerdictDecision>(
+              prs.map((p) => {
+                if (p.number === 2) return [p.number, { conclusion: "failure", reasons: ["no-lease"] }];
+                if (p.number === 3) return [p.number, { conclusion: "failure", reasons: ["head-moved"] }];
+                return [p.number, { conclusion: "success", reasons: ["ok"] }];
+              }),
+            ),
+          ),
+      }),
+    );
+    const restCalls: { path: string; method?: string }[] = [];
+    const ghLayer = fakeGitHubLayer(() => [pull(1), pull(2), pull(3), pull(4)], {
+      rest: (path, restOpts) => {
+        restCalls.push({ path, method: restOpts?.method });
+        return {};
+      },
+    });
+    const layer = makeTrainLayer(cfg("live", { closeDropped: true }), ghLayer, {
+      checks: checksLayer,
+      verdict: verdictLayer,
+    });
+
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+
+    // CheckRunner ran ONCE on the clean survivors [1, 4], with zero rebuilds!
+    expect(checkedBatches).toEqual([[1, 4]]);
+    expect(r.batch?.rebuilds).toBe(0);
+    expect(r.pushed).toMatchObject({ prs: [1, 4], dryRun: false });
+    expect(r.batch?.verdict).toEqual({ failed: [2], unavailable: [3] });
+    expect(r.batch?.dropped).toEqual([
+      { number: 3, reason: "head-moved", detail: "changed before verdict" },
+      { number: 2, reason: "gate-failed", detail: "merge-group gate: no-lease" },
+    ]);
+    // PR 2 dropped state was recorded exactly once (not duplicated by post-build processDrops).
+    expect(states.filter(([pr, st]) => pr === 2 && st === "dropped")).toHaveLength(1);
+    expect(restCalls.some((c) => c.path === "/repos/o/r/pulls/2" && c.method === "PATCH")).toBe(true);
+    expect(restCalls.some((c) => c.path.startsWith("/repos/o/r/pulls/3"))).toBe(false);
+    expect(() => g(remote, "merge-base", "--is-ancestor", heads.get(2)!, "main")).toThrow();
+    expect(() => g(remote, "merge-base", "--is-ancestor", heads.get(3)!, "main")).toThrow();
+  });
+
+  it("skips buildChecked completely when verdictPrefetch rejects every candidate (2026-12-25)", async () => {
+    setup([1]);
+    let checkCalls = 0;
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: () =>
+          Effect.sync(() => {
+            checkCalls++;
+            return passOutcome;
+          }),
+      }),
+    );
+    const verdictLayer = Layer.succeed(
+      VerdictProvider,
+      VerdictProvider.of({
+        evaluate: (prs) => Effect.succeed(new Map(prs.map((p) => [p.number, { conclusion: "failure" as const, reasons: ["no-lease"] }]))),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1)]), {
+      checks: checksLayer,
+      verdict: verdictLayer,
+    });
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(checkCalls).toBe(0);
+    expect(r.pushed).toBeUndefined();
+    expect(r.batch?.verdict).toEqual({ failed: [1], unavailable: [] });
+  });
+
+  it("confirmPushed waits until CONFIRM_PUSHED_AFTER_MS (10 min) before polling pushed PRs over GraphQL (2026-12-25)", async () => {
+    setup([1, 2]);
+    let open = [pull(1)];
+    const refreshedPerCycle: number[][] = [];
+    let currentRefreshes: number[] = [];
+    const ghLayer = fakeGitHubLayer(() => open, {
+      graphql: (query: string) => {
+        if (query.includes("mergeQueue")) {
+          return { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } } } };
+        }
+        if (query.includes("pullRequests(states: OPEN")) {
+          return { repository: { pullRequests: { pageInfo: { hasNextPage: false, endCursor: "" }, nodes: open } } };
+        }
+        const asked = [...query.matchAll(/p(\d+): pullRequest/g)].map((m) => Number(m[1]));
+        currentRefreshes.push(...asked);
+        const repo: Record<string, GqlPull> = {};
+        for (const p of open) if (asked.includes(p.number)) repo[`p${p.number}`] = { ...p, state: "OPEN" };
+        return { repository: repo };
+      },
+    });
+    const layer = makeTrainLayer(cfg("live"), ghLayer).pipe(Layer.merge(TestClock.layer()));
+
+    const { r2, r3 } = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-25T17:00:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+
+        currentRefreshes = [];
+        yield* t.cycle(); // pushes PR 1 at t=0
+        refreshedPerCycle.push(currentRefreshes);
+
+        // +2 min (< 10 min): confirmPushed must NOT re-query PR 1 over GraphQL; cycle 2 only refreshes PR 2 at verify.
+        yield* TestClock.adjust(Duration.minutes(2));
+        open = [pull(1), pull(2)];
+        currentRefreshes = [];
+        const r2 = yield* t.cycle();
+        refreshedPerCycle.push(currentRefreshes);
+
+        // +9 min (t=11m: PR 1 is 11m old >= 10m, PR 2 is 9m old < 10m): confirmPushed polls PR 1 only.
+        yield* TestClock.adjust(Duration.minutes(9));
+        currentRefreshes = [];
+        const r3 = yield* t.cycle();
+        refreshedPerCycle.push(currentRefreshes);
+
+        return { r2, r3 };
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(r2.pushed?.prs).toEqual([2]);
+    expect(refreshedPerCycle[1]).toEqual([2]);
+    expect(refreshedPerCycle[2]).toEqual([1]);
+    expect(r3.unconfirmed).toEqual([1]);
+    expect(CONFIRM_PUSHED_AFTER_MS).toBe(10 * 60_000);
   });
 });

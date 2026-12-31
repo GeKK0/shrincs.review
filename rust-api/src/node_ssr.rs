@@ -3,17 +3,19 @@
 //! Mirrors `site/src/layouts/Base.astro`, `site/src/components/NodeView.astro`,
 //! `site/src/components/UntrustedText.astro`, `site/src/pages/node/[id].astro`,
 //! and `checker/src/render.ts`.
+use crate::checker::packed_json::{AnyJson, Json, View};
 use crate::{
     autoreview::{DesignationRow, public_designation},
+    aws::{S3Object, system_now},
     checker::{
         derive::{DeriveContext, derive_finding, derive_node_status, supersessions},
-        follow_ups::{DerivedLead, derive_follow_ups},
+        follow_ups::{DerivedLead, FollowUpLeads, follow_up_leads},
         model::{RecordFile, RepoContent},
         policy::Policy,
     },
     context::{App, Ctx},
     http_client::{Base, Http, Stop},
-    js,
+    js::{self, Ms},
     task_catalog::Loose,
     tasks::{LIVE_LEASE_SQL, derive_ctx, live_state},
     util::{Res, numbers},
@@ -80,13 +82,13 @@ pub struct SsrAssets {
     pub fonts: Vec<String>,
 }
 
+/// Before a manifest is loaded a page links no stylesheet and preloads no font. Each build gives the stylesheets new hashed names, and
+/// only the manifest has them: a name guessed here does not exist. The defaults `/_astro/Base.css` and `/_astro/pages-b.css` answered
+/// 404 on every record page from 2026-12-28. A page without a stylesheet is still semantic HTML, which the browser shows with its
+/// default styles. CloudFront keeps it for 300 s (`s-maxage`), and may answer once more with it while it fetches the page again.
 impl Default for SsrAssets {
     fn default() -> Self {
-        Self {
-            schema: SSR_ASSETS_SCHEMA.to_owned(),
-            stylesheets: vec!["/_astro/Base.css".to_owned(), "/_astro/pages-b.css".to_owned()],
-            fonts: vec![],
-        }
+        Self { schema: SSR_ASSETS_SCHEMA.to_owned(), stylesheets: vec![], fonts: vec![] }
     }
 }
 
@@ -111,20 +113,60 @@ impl SsrAssets {
     }
 }
 
+/// The key of the manifest in the site bucket: the site deployer's `SITE_PREFIX` ("site/") and the path the site serves.
+pub const SSR_ASSETS_KEY: &str = "site/data/ssr-assets.json";
+
+/// Where the poller reads the manifest.
+pub enum SsrAssetsSource {
+    /// `site/data/ssr-assets.json` of SITE_BUCKET, through the S3 gateway endpoint with the role of the instance. This is the way on
+    /// the API host: its egress proxy lets it reach a fixed list of names, and the site's own name is not on it.
+    Bucket(S3Object),
+    /// `{SITE_ORIGIN}/data/ssr-assets.json`, through HTTPS_PROXY unless NO_PROXY names the host. Where no SITE_BUCKET is set.
+    Origin(Base),
+}
+
+impl SsrAssetsSource {
+    /// The name in the live status and the log. It names no bucket and no address.
+    pub fn name(&self) -> &'static str {
+        match self {
+            SsrAssetsSource::Bucket(_) => "site-bucket",
+            SsrAssetsSource::Origin(_) => "site-origin",
+        }
+    }
+}
+
+/// What one look at the manifest found.
+pub enum SsrAssetsCheck {
+    /// A valid manifest, and its ETag.
+    Loaded(SsrAssets, Option<String>),
+    /// 304: the manifest kept is still the current one.
+    Unchanged,
+    /// A short code for the log and the live status: "credentials", "timeout", "unreachable", "redirect", "http-<status>",
+    /// "too-large", "read" or "invalid".
+    Failed(String),
+}
+
+/// A streak of failed looks is logged at its first look and then at most once in this time.
+pub const SSR_ASSETS_LOG_EVERY_MS: Ms = 60 * 60_000;
+
 #[derive(Default)]
 struct SsrAssetStore {
     inner: RwLock<SsrAssetState>,
 }
 
+#[derive(Default)]
 struct SsrAssetState {
     assets: Arc<SsrAssets>,
     etag: Option<String>,
-}
-
-impl Default for SsrAssetState {
-    fn default() -> Self {
-        Self { assets: Arc::new(SsrAssets::default()), etag: None }
-    }
+    /// "site-bucket", "site-origin" or "file". None: nothing reads a manifest (the tests, replay), and the live status leaves it out.
+    source: Option<&'static str>,
+    loaded_at: Option<Ms>,
+    checked_at: Option<Ms>,
+    /// Looks that failed since the last one that did not.
+    failures: u64,
+    last_error: Option<String>,
+    /// When the present streak of failures was last logged.
+    logged_at: Option<Ms>,
 }
 
 pub fn get_ssr_assets(app: &App) -> Arc<SsrAssets> {
@@ -139,13 +181,134 @@ pub fn set_ssr_assets(app: &App, assets: SsrAssets) {
 pub fn load_ssr_assets_from_file(app: &App, path: &Path) -> bool {
     let Ok(bytes) = std::fs::read(path) else { return false };
     let Some(assets) = SsrAssets::parse(&bytes) else { return false };
-    set_ssr_assets(app, assets);
+    let store = app.state.get(SsrAssetStore::default);
+    let mut state = store.inner.write();
+    state.assets = Arc::new(assets);
+    state.source.get_or_insert("file");
+    state.loaded_at = Some(system_now());
     true
 }
 
-/// Poll `{base}/data/ssr-assets.json` every 60 s using conditional `If-None-Match` ETag requests.
-pub fn spawn_ssr_assets_poller(app: Arc<App>, base: Base, proxy: HashMap<String, String>, stop: Stop) {
-    let Ok(http) = Http::new(vec![base.clone()], proxy) else { return };
+/// Names where the manifest is read from, for the log and the live status. The poller calls it before its first look.
+pub fn set_ssr_assets_source(app: &App, source: &'static str) {
+    app.state.get(SsrAssetStore::default).inner.write().source = Some(source);
+}
+
+/// Takes in one look at the manifest and gives the line to log, if any: every manifest that is loaded, the first failure of a streak
+/// and then one an hour, and the end of a streak. A server that never loaded a manifest says so each hour, not each minute.
+pub fn note_ssr_assets_check(app: &App, now: Ms, check: SsrAssetsCheck) -> Option<String> {
+    let store = app.state.get(SsrAssetStore::default);
+    let mut s = store.inner.write();
+    s.checked_at = Some(now);
+    let source = s.source.unwrap_or("unknown");
+    match check {
+        SsrAssetsCheck::Loaded(assets, etag) => {
+            let line = format!("ssr-assets: manifest loaded from {source} ({} stylesheets, {} fonts)", assets.stylesheets.len(), assets.fonts.len());
+            (s.assets, s.etag, s.loaded_at, s.failures, s.last_error, s.logged_at) = (Arc::new(assets), etag, Some(now), 0, None, None);
+            Some(line)
+        }
+        SsrAssetsCheck::Unchanged => {
+            let failed = std::mem::take(&mut s.failures);
+            (s.last_error, s.logged_at) = (None, None);
+            (failed > 0).then(|| format!("ssr-assets: {source} answers again after failed checks: {failed}; the manifest is unchanged"))
+        }
+        SsrAssetsCheck::Failed(error) => {
+            s.failures += 1;
+            let line = match s.loaded_at {
+                None => format!("ssr-assets: no manifest loaded yet from {source}; failed checks: {}, the last: {error}; /node/ pages link no stylesheet", s.failures),
+                Some(at) => format!("ssr-assets: {source} fails; failed checks in a row: {}, the last: {error}; /node/ pages keep the manifest loaded at {}", s.failures, js::iso(at)),
+            };
+            s.last_error = Some(error);
+            if s.logged_at.is_some_and(|at| now - at < SSR_ASSETS_LOG_EVERY_MS) {
+                return None;
+            }
+            s.logged_at = Some(now);
+            Some(line)
+        }
+    }
+}
+
+/// For `/api/v1/status/live`: whether `/node/` pages have their stylesheets. None where nothing reads a manifest.
+pub fn ssr_assets_status(app: &App) -> Option<Value> {
+    let store = app.state.get(SsrAssetStore::default);
+    let s = store.inner.read();
+    let source = s.source?;
+    Some(serde_json::json!({
+        "source": source,
+        "loaded": s.loaded_at.is_some(),
+        "loaded_at": s.loaded_at.map(js::iso),
+        "checked_at": s.checked_at.map(js::iso),
+        "stylesheets": s.assets.stylesheets.len(),
+        "failures": s.failures,
+        "last_error": s.last_error,
+    }))
+}
+
+const MAX_ASSETS_BYTES: usize = 64 * 1024;
+
+/// One conditional GET of the manifest, at most 10 s for the answer and 10 s for the body.
+pub async fn fetch_ssr_assets(http: &Http, source: &SsrAssetsSource, etag: Option<&str>) -> SsrAssetsCheck {
+    let failed = |code: &str| SsrAssetsCheck::Failed(code.to_owned());
+    let sent = match source {
+        SsrAssetsSource::Bucket(object) => tokio::time::timeout(Duration::from_secs(10), object.get(http, etag)).await.unwrap_or(Err("timeout")),
+        SsrAssetsSource::Origin(base) => {
+            let mut req = http.request(reqwest::Method::GET, &base.at("/data/ssr-assets.json")).header("accept", "application/json");
+            if let Some(etag) = etag {
+                req = req.header("if-none-match", etag);
+            }
+            match tokio::time::timeout(Duration::from_secs(10), req.send()).await {
+                Err(_) => Err("timeout"),
+                Ok(Err(e)) if e.is_timeout() => Err("timeout"),
+                Ok(Err(e)) if e.is_redirect() => Err("redirect"),
+                Ok(Err(_)) => Err("unreachable"),
+                Ok(Ok(resp)) => Ok(resp),
+            }
+        }
+    };
+    let mut resp = match sent {
+        Ok(resp) => resp,
+        Err(code) => return failed(code),
+    };
+    let status = resp.status().as_u16();
+    if status == 304 {
+        return SsrAssetsCheck::Unchanged;
+    }
+    if !resp.status().is_success() {
+        return SsrAssetsCheck::Failed(format!("http-{status}"));
+    }
+    if resp.content_length().is_some_and(|n| n > MAX_ASSETS_BYTES as u64) {
+        return failed("too-large");
+    }
+    let next_etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let mut bytes = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(chunk) = resp.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_ASSETS_BYTES {
+                return Ok::<bool, reqwest::Error>(false);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(true)
+    })
+    .await;
+    match read {
+        Ok(Ok(true)) => SsrAssets::parse(&bytes).map_or_else(|| failed("invalid"), |assets| SsrAssetsCheck::Loaded(assets, next_etag)),
+        Ok(Ok(false)) => failed("too-large"),
+        Ok(Err(_)) | Err(_) => failed("read"),
+    }
+}
+
+/// Look at the manifest at the start and then every 60 s, with `If-None-Match` once one is loaded.
+pub fn spawn_ssr_assets_poller(app: Arc<App>, source: SsrAssetsSource, proxy: HashMap<String, String>, log: Arc<dyn Fn(&str) + Send + Sync>, stop: Stop) {
+    let redirects = match &source {
+        SsrAssetsSource::Bucket(object) => object.base.clone(),
+        SsrAssetsSource::Origin(base) => base.clone(),
+    };
+    let Ok(http) = Http::new(vec![redirects], proxy) else {
+        log("ssr-assets: cannot create the HTTP client; /node/ pages link no stylesheet");
+        return;
+    };
+    set_ssr_assets_source(&app, source.name());
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -155,45 +318,14 @@ pub fn spawn_ssr_assets_poller(app: Arc<App>, base: Base, proxy: HashMap<String,
                 () = stop.wait() => break,
                 _ = interval.tick() => {}
             }
-            let store = app.state.get(SsrAssetStore::default);
-            let current_etag = store.inner.read().etag.clone();
-            let url = base.at("/data/ssr-assets.json");
-            let mut req = http.request(reqwest::Method::GET, &url).header("accept", "application/json");
-            if let Some(etag) = &current_etag {
-                req = req.header("if-none-match", etag);
-            }
-            let resp = tokio::select! {
+            let etag = app.state.get(SsrAssetStore::default).inner.read().etag.clone();
+            let check = tokio::select! {
                 biased;
                 () = stop.wait() => break,
-                res = tokio::time::timeout(Duration::from_secs(10), req.send()) => res,
+                check = fetch_ssr_assets(&http, &source, etag.as_deref()) => check,
             };
-            let Ok(Ok(mut resp)) = resp else { continue };
-            if resp.status().as_u16() == 304 || !resp.status().is_success() {
-                continue;
-            }
-            const MAX_ASSETS_BYTES: usize = 64 * 1024;
-            if resp.content_length().is_some_and(|n| n > MAX_ASSETS_BYTES as u64) {
-                continue;
-            }
-            let next_etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_owned);
-            let mut bytes = Vec::new();
-            let read_ok = tokio::time::timeout(Duration::from_secs(10), async {
-                while let Some(chunk) = resp.chunk().await? {
-                    if bytes.len().saturating_add(chunk.len()) > MAX_ASSETS_BYTES {
-                        return Ok::<bool, reqwest::Error>(false);
-                    }
-                    bytes.extend_from_slice(&chunk);
-                }
-                Ok(true)
-            })
-            .await;
-            if !matches!(read_ok, Ok(Ok(true))) {
-                continue;
-            }
-            if let Some(assets) = SsrAssets::parse(&bytes) {
-                let mut guard = store.inner.write();
-                guard.assets = Arc::new(assets);
-                guard.etag = next_etag;
+            if let Some(line) = note_ssr_assets_check(&app, system_now(), check) {
+                log(&line);
             }
         }
     });
@@ -636,8 +768,9 @@ pub struct NodeIndex {
     pub nodes: FxHashMap<String, IndexedNode>,
     backlinks: FxHashMap<String, Vec<ShownLink>>,
     coverage_by_record: FxHashMap<String, Vec<String>>,
-    follow_ups_by_source: FxHashMap<String, Vec<DerivedLead>>,
-    follow_up_by_id: FxHashMap<String, DerivedLead>,
+    follow_ups: Arc<FollowUpLeads>,
+    /// Places in `follow_ups`.
+    follow_ups_by_source: FxHashMap<crate::checker::interned::Id, Vec<u32>>,
     finding_ids: FxHashSet<String>,
     people_logins: HashMap<i64, String>,
     reviews_by_subject: FxHashMap<String, Vec<Arc<RecordFile>>>,
@@ -683,13 +816,13 @@ impl NodeIndex {
             }
             let mut links: Vec<DeclaredLink> = rec
                 .get("links")
-                .and_then(Value::as_array)
+                .and_then(Json::as_array)
                 .into_iter()
                 .flatten()
                 .filter_map(|v| {
                     let typ = v.get("type")?.as_str()?.to_owned();
                     let target = v.get("target")?.as_str()?.to_owned();
-                    let note = v.get("note").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+                    let note = v.get("note").and_then(Json::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
                     Some(DeclaredLink { typ, target, note })
                 })
                 .collect();
@@ -798,12 +931,10 @@ impl NodeIndex {
         }
 
         // Precompute follow-ups.
-        let derived_follow_ups = derive_follow_ups(repo);
-        let mut follow_up_by_id: FxHashMap<String, DerivedLead> = FxHashMap::default();
-        let mut follow_ups_by_source: FxHashMap<String, Vec<DerivedLead>> = FxHashMap::default();
-        for f in derived_follow_ups {
-            follow_up_by_id.insert(f.id.clone(), f.clone());
-            follow_ups_by_source.entry(f.source.clone()).or_default().push(f);
+        let follow_ups = follow_up_leads(repo);
+        let mut follow_ups_by_source: FxHashMap<_, Vec<u32>> = FxHashMap::default();
+        for (i, f) in follow_ups.0.iter().enumerate() {
+            follow_ups_by_source.entry(f.source).or_default().push(i as u32);
         }
 
         // Precompute reviews & decisions by subject.
@@ -846,8 +977,8 @@ impl NodeIndex {
             nodes,
             backlinks,
             coverage_by_record,
+            follow_ups,
             follow_ups_by_source,
-            follow_up_by_id,
             finding_ids,
             people_logins,
             reviews_by_subject,
@@ -858,7 +989,7 @@ impl NodeIndex {
 
     pub fn href_for(&self, id: &str) -> Option<String> {
         if id.starts_with("LEAD-auto-") {
-            let f = self.follow_up_by_id.get(id)?;
+            let f = self.follow_ups.get(id)?;
             return if has_lead_page(f) { Some(format!("/leads/{id}/")) } else { self.href_for(&f.source) };
         }
         if id.starts_with("FND-") && id[4..].bytes().all(|b| b.is_ascii_digit()) && !id[4..].is_empty() {
@@ -930,7 +1061,7 @@ fn load_live_task(ctx: &Ctx, node: &IndexedNode, baseline_current: &str) -> Res<
             } else {
                 "open"
             };
-            let s = node.record.get("slots").and_then(Value::as_f64).unwrap_or(1.0);
+            let s = node.record.get("slots").and_then(Json::as_f64).unwrap_or(1.0);
             (fallback.to_owned(), s)
         }
     };
@@ -1011,7 +1142,7 @@ fn derive_status(ctx: &Ctx, repo: &Arc<RepoContent>, index: &NodeIndex, node: &I
             return (Some(status.to_owned()), false);
         }
     }
-    let fallback = if node.record.get("deprecated") == Some(&Value::Bool(true)) { "deprecated" } else { "draft" };
+    let fallback = if node.record.get("deprecated").and_then(Json::as_bool) == Some(true) { "deprecated" } else { "draft" };
     (Some(fallback.to_owned()), false)
 }
 
@@ -1050,31 +1181,31 @@ fn render_person(ctx: &Ctx, index: &NodeIndex, id: i64, db_cache: &mut HashMap<i
     format!(r#"<a href="/people/{}/" data-person="{id}">{}</a>"#, esc_attr(&key), esc_html(&login))
 }
 
-fn render_agent(agent: &Value) -> String {
-    let tool = agent.get("tool").and_then(Value::as_str).unwrap_or("?");
-    let model = agent.get("model").and_then(Value::as_str).unwrap_or("?");
-    let autonomy = agent.get("autonomy").and_then(Value::as_str).unwrap_or("autonomy not declared");
-    let reviewed = match agent.get("operator_reviewed").and_then(Value::as_bool) {
+fn render_agent(agent: &Json) -> String {
+    let tool = agent.get("tool").and_then(Json::as_str).unwrap_or("?");
+    let model = agent.get("model").and_then(Json::as_str).unwrap_or("?");
+    let autonomy = agent.get("autonomy").and_then(Json::as_str).unwrap_or("autonomy not declared");
+    let reviewed = match agent.get("operator_reviewed").and_then(Json::as_bool) {
         Some(true) => ", operator reviewed",
         Some(false) => ", not operator reviewed",
         None => "",
     };
     let pv = agent
         .get("protocol_version")
-        .and_then(Value::as_str)
+        .and_then(Json::as_str)
         .filter(|s| !s.is_empty())
         .map(|s| format!(", protocol {}", esc_html(s)))
         .unwrap_or_default();
     let mut sub = String::new();
-    if let Some(arr) = agent.get("subagents").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+    if let Some(arr) = agent.get("subagents").and_then(Json::as_array).filter(|a| !a.is_empty()) {
         sub.push_str(r#"<span data-subagents>; subagents "#);
         for (i, s) in arr.iter().enumerate() {
             if i > 0 {
                 sub.push_str(", ");
             }
-            let m = s.get("model").and_then(Value::as_str).unwrap_or("?");
+            let m = s.get("model").and_then(Json::as_str).unwrap_or("?");
             let _ = write!(sub, r#"<span class="mono">{}</span>"#, esc_html(m));
-            if let Some(role) = s.get("role").and_then(Value::as_str).filter(|r| !r.is_empty()) {
+            if let Some(role) = s.get("role").and_then(Json::as_str).filter(|r| !r.is_empty()) {
                 let _ = write!(sub, " ({})", esc_html(role));
             }
         }
@@ -1373,7 +1504,7 @@ pub fn render_node_page(ctx: &Ctx, id: &str) -> Res<Option<String>> {
         }
         body_out.push_str("</dd></div>");
     }
-    let deprecated_tag = if node.record.get("deprecated") == Some(&Value::Bool(true)) {
+    let deprecated_tag = if node.record.get("deprecated").and_then(Json::as_bool) == Some(true) {
         r#" <span class="tag tag-warn">deprecated</span>"#
     } else {
         ""
@@ -1482,11 +1613,11 @@ pub fn render_node_page(ctx: &Ctx, id: &str) -> Res<Option<String>> {
     body_out.push_str(r#"<section aria-labelledby="facts-h"><h2 id="facts-h">Facts</h2><dl class="kv" data-facts>"#);
     if let Some(obj) = node.record.data.as_object() {
         for (k, v) in obj {
-            if SKIP_KEYS.contains(&k.as_str()) || headline_keys.contains(k.as_str()) || v.is_null() || v.as_str() == Some("") {
+            if SKIP_KEYS.contains(&k) || headline_keys.contains(k) || v.is_null() || v.as_str() == Some("") {
                 continue;
             }
             let _ = write!(body_out, "<div><dt>{}</dt><dd>", esc_html(&field_label(k)));
-            if PERSON_FIELDS.contains(&k.as_str()) && (v.is_i64() || v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_i64))) {
+            if PERSON_FIELDS.contains(&k) && (v.is_i64() || v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Json::is_i64))) {
                 let ids: Vec<i64> = if let Some(n) = v.as_i64() { vec![n] } else { numbers(Some(v)) };
                 for (i, pid) in ids.into_iter().enumerate() {
                     if i > 0 {
@@ -1555,7 +1686,7 @@ pub fn render_node_page(ctx: &Ctx, id: &str) -> Res<Option<String>> {
     // Follow-ups raised here.
     if let Some(fus) = index.follow_ups_by_source.get(id).filter(|l| !l.is_empty()) {
         body_out.push_str(r#"<section aria-labelledby="fu-h"><h2 id="fu-h">Follow-up questions raised here</h2><div class="table-scroll" tabindex="0" role="region" aria-label="Follow-up questions raised here"><table data-follow-ups><thead><tr><th scope="col" class="col-id-long">Follow-up</th><th scope="col">Question</th><th scope="col">Raised in</th><th scope="col">Touches</th><th scope="col">State</th><th scope="col">Suggested by</th></tr></thead><tbody>"#);
-        for f in fus {
+        for f in fus.iter().map(|&i| &index.follow_ups.0[i as usize]) {
             let href = index.href_for(&f.id).or_else(|| index.href_for(&f.source));
             let id_cell = match href {
                 Some(h) => format!(r#"<a href="{}" class="mono">{}</a>"#, esc_attr(&h), esc_html(&f.id)),
@@ -1590,16 +1721,16 @@ pub fn render_node_page(ctx: &Ctx, id: &str) -> Res<Option<String>> {
     }
 
     // Pinned references.
-    if let Some(pins) = node.record.get("pins").and_then(Value::as_array).filter(|p| !p.is_empty()) {
+    if let Some(pins) = node.record.get("pins").and_then(Json::as_array).filter(|p| !p.is_empty()) {
         body_out.push_str(r#"<section aria-labelledby="pins-h"><h2 id="pins-h">Pinned references</h2><div class="table-scroll" tabindex="0" role="region" aria-label="Pinned references"><table data-pins><thead><tr><th scope="col">Pin</th><th scope="col">Path</th><th scope="col">Symbol and lines</th><th scope="col">Blob</th><th scope="col">Source</th></tr></thead><tbody>"#);
         for p in pins {
-            let pin_id = p.get("pin").and_then(Value::as_str).unwrap_or("");
-            let via = p.get("via").and_then(Value::as_str).filter(|s| !s.is_empty());
-            let path = p.get("path").and_then(Value::as_str).filter(|s| !s.is_empty());
-            let sym = p.get("symbol").and_then(Value::as_str).filter(|s| !s.is_empty());
-            let lines = p.get("lines").and_then(Value::as_str).filter(|s| !s.is_empty());
-            let blob = p.get("blob").and_then(Value::as_str).filter(|s| !s.is_empty());
-            let permalink = p.get("permalink").and_then(Value::as_str).filter(|s| s.starts_with("https://"));
+            let pin_id = p.get("pin").and_then(Json::as_str).unwrap_or("");
+            let via = p.get("via").and_then(Json::as_str).filter(|s| !s.is_empty());
+            let path = p.get("path").and_then(Json::as_str).filter(|s| !s.is_empty());
+            let sym = p.get("symbol").and_then(Json::as_str).filter(|s| !s.is_empty());
+            let lines = p.get("lines").and_then(Json::as_str).filter(|s| !s.is_empty());
+            let blob = p.get("blob").and_then(Json::as_str).filter(|s| !s.is_empty());
+            let permalink = p.get("permalink").and_then(Json::as_str).filter(|s| s.starts_with("https://"));
             let via_html = via.map(|v| format!(r#"<span class="cell-note">via {}</span>"#, esc_html(v))).unwrap_or_default();
             let path_html = path.map(esc_html).unwrap_or_else(|| r#"<span class="muted">none</span>"#.to_owned());
             let sym_lines: Vec<&str> = [sym, lines].into_iter().flatten().collect();
@@ -1728,11 +1859,11 @@ pub fn render_node_page(ctx: &Ctx, id: &str) -> Res<Option<String>> {
     Ok(Some(render_base_shell(&ctx.config.site_origin, &here, &page_title, noindex, extra_scripts, &assets, active_nav, &body_out)))
 }
 
-fn scalar_text(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Bool(b) => if *b { "true".to_owned() } else { "false".to_owned() },
-        Value::Number(n) => n.to_string(),
+fn scalar_text(v: &Json) -> String {
+    match v.view() {
+        View::Text(s) => s.to_owned(),
+        View::Bool(b) => b.to_string(),
+        View::Number(n) => n.to_string(),
         _ => String::new(),
     }
 }

@@ -13,10 +13,10 @@ const on: ReplenishPolicy = { ...DEFAULT_REPLENISH_POLICY, enabled: true };
 
 describe("replenish policy", () => {
   it("the repository policy turns the rule on at 500 / 2000 with batches of 25, productive-area recycling and mission stratum weights, and a full batch pays question_batch_full", () => {
-    expect(policy.dispatch.version).toBe("dispatch-17");
+    expect(policy.dispatch.version).toBe("dispatch-19");
     expect(replenishPolicy(policy)).toEqual({
       enabled: true, low_water: 500, target: 2000, questions_per_task: 25, max_open_sourcing_tasks: 20, per_person_concurrent: 1,
-      per_person_tasks_per_day: 10, per_person_area_cooldown_hours: 24, priority: 96, area_pool: 12, area_kinds: ["SPC", "COD", "IMP", "CON"], min_area_lines: 5,
+      per_person_tasks_per_day: 10, per_person_area_cooldown_hours: 24, priority: 60, area_pool: 12, area_kinds: ["SPC", "COD", "IMP", "CON"], min_area_lines: 5,
       close_after_declined: 2, check_interval_seconds: 60, recycle_productive_areas: true,
       excluded_pin_keys: [
         "impl-rue", "impl-chialisp", "net-explorer", "rel-golf", "rel-camus", "rel-ff",
@@ -27,8 +27,21 @@ describe("replenish policy", () => {
     });
     // The knob this block replaces is gone; no code ever read it.
     expect(policy.dispatch).not.toHaveProperty("seed_autospawn_when_general_slots_below");
-    expect(policy.points).toMatchObject({ version: "points-12", question_batch_full: 125 });
+    expect(policy.points).toMatchObject({ version: "points-13", question_batch_full: 125 });
     expect(policy.points.question_batch_full).toBeLessThan(policy.points.answer_accepted as number);
+  });
+  it("ranks a sourcing task under asked questions and implementer focus, and keeps it a directed question (dispatch-19)", () => {
+    // Next-task sorts a class by priority and draws among the first random_top_candidates, so at this priority a
+    // sourcing task is handed out only when a caller has fewer than that many open questions above it.
+    const { priority } = replenishPolicy(policy);
+    const rate = (key: string) => (policy.rates[key] as { priority: number }).priority;
+    expect(priority).toBeLessThan(rate("questions"));
+    expect(priority).toBeLessThan(rate("implementer_focus"));
+    // Still directed: before bulk work, and review debt does not withhold it. The number equals review_priority, which
+    // changes nothing: finding reviews are an earlier class and are never compared with a question.
+    expect(priority).toBeGreaterThanOrEqual(policy.dispatch.directed_priority_min as number);
+    expect(priority).toBeGreaterThan(policy.dispatch.bulk_lead_research_priority_cap as number);
+    expect(policy.dispatch.directed_kinds).toContain("lead-research");
   });
   it("is off without the block, and only `enabled: true` turns it on", () => {
     const without = { dispatch: { version: "dispatch-4" } } as unknown as Policy;

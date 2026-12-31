@@ -3,6 +3,7 @@ import {
   AbortMultipartUploadCommand, CompleteMultipartUploadCommand, CreateMultipartUploadCommand, DeleteObjectCommand, DeleteObjectsCommand, GetObjectCommand,
   HeadObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client, UploadPartCommand,
 } from "@aws-sdk/client-s3";
+import type { Readable } from "node:stream";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type { HeadableObjectStore, ReadableObjectStore, StreamingObjectStore, VersionedObjectStore } from "../ports.ts";
@@ -39,6 +40,19 @@ export class S3OperationError extends Schema.TaggedError<S3OperationError>()(
     cause: Schema.Defect(),
   },
 ) {}
+
+/**
+ * Cause of a `batch_delete_failed` error: S3 answered one DeleteObjects call but reported errors for some keys.
+ * `failedKeys` are the keys of that call that were not deleted; the other keys of the call were. `errorCount` can
+ * exceed their number when an error entry names no key. A caller that needs an exact account passes at most 1,000
+ * keys, so the whole request is one call.
+ */
+export class DeleteObjectsKeyError extends Error {
+  constructor(message: string, readonly failedKeys: readonly string[], readonly errorCount: number) {
+    super(message);
+    this.name = "DeleteObjectsKeyError";
+  }
+}
 
 /** Classifies an S3 SDK error by HTTP status code and error name. */
 export function classifyS3Error(error: unknown): S3ErrorKind {
@@ -97,7 +111,7 @@ export interface S3ObjectStoreEffect {
   putStreamEffect(bucket: string, key: string, body: ReadableStream<Uint8Array>, opts?: { contentType?: string; partBytes?: number }): Effect.Effect<number, S3OperationError>;
   getEffect(bucket: string, key: string): Effect.Effect<Buffer | undefined, S3OperationError>;
   putEffect(bucket: string, key: string, body: string | Buffer, opts?: { contentType?: string; cacheControl?: string; contentEncoding?: string }): Effect.Effect<void, S3OperationError>;
-  putIfAbsentEffect(bucket: string, key: string, body: string | Buffer, opts?: { contentType?: string; contentEncoding?: string }): Effect.Effect<boolean, S3OperationError>;
+  putIfAbsentEffect(bucket: string, key: string, body: string | Buffer | Readable, opts?: { contentType?: string; contentEncoding?: string; contentLength?: number }): Effect.Effect<boolean, S3OperationError>;
   getVersionedEffect(bucket: string, key: string): Effect.Effect<{ body: Buffer; etag: string } | undefined, S3OperationError>;
   putIfMatchEffect(bucket: string, key: string, body: string | Buffer, etag: string, opts?: { contentType?: string; cacheControl?: string; contentEncoding?: string }): Effect.Effect<boolean, S3OperationError>;
   deleteEffect(bucket: string, key: string): Effect.Effect<void, S3OperationError>;
@@ -284,11 +298,12 @@ export function makeS3ObjectStoreEffect(client: SdkClient = new S3Client({})): S
   );
 
   const putIfAbsentEffect = Effect.fn("S3ObjectStore.putIfAbsent")(
-    function* (bucket: string, key: string, body: string | Buffer, opts: { contentType?: string; contentEncoding?: string } = {}) {
+    // A stream body (e.g. a file) needs `contentLength`: the SDK cannot size it and S3 refuses a PUT without a length.
+    function* (bucket: string, key: string, body: string | Buffer | Readable, opts: { contentType?: string; contentEncoding?: string; contentLength?: number } = {}) {
       yield* sendS3Command(
         "S3ObjectStore.putIfAbsent",
         bucket,
-        () => client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: opts.contentType, ContentEncoding: opts.contentEncoding, IfNoneMatch: "*" })),
+        () => client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: opts.contentType, ContentEncoding: opts.contentEncoding, ContentLength: opts.contentLength, IfNoneMatch: "*" })),
         key,
       );
       return true;
@@ -378,7 +393,11 @@ export function makeS3ObjectStoreEffect(client: SdkClient = new S3Client({})): S
           return yield* toS3OperationError(
             "S3ObjectStore.deleteBatch",
             bucket,
-            new Error(`s3: DeleteObjects failed for ${errors.length} key(s): ${sample}`),
+            new DeleteObjectsKeyError(
+              `s3: DeleteObjects failed for ${errors.length} key(s): ${sample}`,
+              errors.flatMap((e) => (e.Key === undefined ? [] : [e.Key])),
+              errors.length,
+            ),
             undefined,
             "batch_delete_failed",
           );

@@ -1,6 +1,7 @@
 //! Pin citation checks (02 §7.1, §7.4; REQ-1104). Mirrors checker/src/pins.ts.
 //! Not ported: `checkPinCitations` and `checkBaselineCurrent`, which read the whole repository for the gate.
-use super::issues::{Issue, err, flag};
+use crate::checker::packed_json::AnyJson;
+use super::{issues::{Issue, err, flag}, model::RepoContent};
 use crate::{js, util::Object};
 use indexmap::IndexMap;
 use serde_json::Value;
@@ -49,35 +50,61 @@ impl IndexedPin {
     }
 }
 
+/// Pins by ID.
+pub type PinMap = HashMap<String, IndexedPin>;
+
+/// The pins of one content.
+pub fn pin_map(repo: &RepoContent) -> Arc<PinMap> {
+    repo.memo.get(|| build_pin_map(repo.pins.iter().map(|p| &*p.data)))
+}
+
 /// The front matter of pins, by ID.
-pub fn build_pin_map<'a>(pins: impl IntoIterator<Item = &'a Value> + Clone) -> HashMap<String, IndexedPin> {
-    let commit_key = |d: &'a Value| { let text = |k: &str| d.get(k).and_then(Value::as_str); Some((text("key")?, text("repo")?, text("commit")?)) };
+pub fn build_pin_map<'a, V: AnyJson + 'a>(pins: impl IntoIterator<Item = &'a V> + Clone) -> HashMap<String, IndexedPin> {
+    let commit_key = |d: &'a V| { let text = |k: &str| d.field(k).and_then(AnyJson::text); Some((text("key")?, text("repo")?, text("commit")?)) };
     let mut by_commit: HashMap<_, IndexMap<String, String>> = HashMap::new();
     for d in pins.clone() {
         let Some(key) = commit_key(d) else { continue };
         let merged = by_commit.entry(key).or_default();
-        for (p, blob) in d.get("paths").and_then(Value::as_object).into_iter().flatten().filter_map(|(p, b)| Some((p, b.as_str()?))) {
-            if merged.get(p).is_none_or(|b| b == "unverified") {
-                merged.insert(p.clone(), blob.to_owned());
-            }
-        }
+        let Some(paths) = d.field("paths") else { continue };
+        paths.each_field(&mut |p, blob| if let Some(blob) = blob.text() && merged.get(p).is_none_or(|b| b == "unverified") {
+            merged.insert(p.to_owned(), blob.to_owned());
+        });
     }
     let by_commit: HashMap<_, Arc<_>> = by_commit.into_iter().map(|(k, paths)| (k, Arc::new(paths))).collect();
     pins.into_iter().filter_map(|d| {
         let same_commit_paths = commit_key(d).and_then(|k| by_commit.get(&k)).cloned().unwrap_or_default();
-        Some((d.get("id")?.as_str()?.to_owned(), IndexedPin { data: d.clone(), same_commit_paths }))
+        Some((d.field("id")?.text()?.to_owned(), IndexedPin { data: d.copy(), same_commit_paths }))
     }).collect()
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PinCitationOptions {
+    /// When true (new finding submissions; issues #145906, #145193), require `blob` whenever the baseline pin manifest
+    /// records a verified hex blob for the referenced path, and require `permalink` on every pin citation entry.
+    pub require_blob_and_permalink: bool,
+}
+
 /// Check one node's `pins[]` citations (the entries that are objects) against the pre-indexed baseline pin map.
-pub fn check_node_pin_citations(path: &str, baseline: Option<&str>, refs: &[&Value], pins: &HashMap<String, IndexedPin>) -> Vec<Issue> {
+pub fn check_node_pin_citations(path: &str, baseline: Option<&str>, refs: &[&impl AnyJson], pins: &HashMap<String, IndexedPin>) -> Vec<Issue> {
+    check_node_pin_citations_with_opts(path, baseline, refs, pins, PinCitationOptions::default())
+}
+
+/// Check one node's `pins[]` citations with optional finding-submission metadata enforcement (`pin.blob-required`, `pin.permalink-required`).
+pub fn check_node_pin_citations_with_opts(
+    path: &str,
+    baseline: Option<&str>,
+    refs: &[&impl AnyJson],
+    pins: &HashMap<String, IndexedPin>,
+    opts: PinCitationOptions,
+) -> Vec<Issue> {
     static PIN_ID: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new("^PIN-(R[0-9]+|EXT)-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$").unwrap());
     static SCHEME_HOST: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^https?://[^/]*").unwrap());
     static OWNER_REPO: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^[^/\s]+/[^/\s]+$").unwrap());
+    static VERIFIED_BLOB: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^(?:[0-9a-f]{40}|[0-9a-f]{64})$").unwrap());
     let mut issues = vec![];
     for (i, r) in refs.iter().enumerate() {
         // Schema reports a pin ID that is no text.
-        let Some(id) = r.get("pin").and_then(Value::as_str) else { continue };
+        let Some(id) = r.field("pin").and_then(AnyJson::text) else { continue };
         let at = format!("pins[{i}] ({id})");
         let Some(pin) = pins.get(id) else {
             issues.push(err(path, "pin.unknown", format!("{at}: no such pin file in baseline/")));
@@ -86,7 +113,8 @@ pub fn check_node_pin_citations(path: &str, baseline: Option<&str>, refs: &[&Val
         if let Some(of) = PIN_ID.captures(id).map(|m| m.get(1).unwrap().as_str()) && of != "EXT" && let Some(b) = baseline.filter(|b| !b.is_empty() && *b != of) {
             issues.push(err(path, "pin.baseline-mismatch", format!("{at}: pin belongs to {of}, but the node's baseline is {b} (02 §7.4)")));
         }
-        let (file, blob) = (r.get("path").and_then(Value::as_str), r.get("blob"));
+        let (file, blob) = (r.field("path").and_then(AnyJson::text), r.field("blob"));
+        let blob_missing = blob.is_none() || blob.and_then(AnyJson::text).is_some_and(|s| js::trim(s).is_empty());
         let written = js::text_of(blob);
         if let Some(file) = file {
             let has_paths = pin.paths().is_some_and(|p| !p.is_empty()) || !pin.same_commit_paths.is_empty();
@@ -114,12 +142,17 @@ pub fn check_node_pin_citations(path: &str, baseline: Option<&str>, refs: &[&Val
                     issues.push(flag(path, "pin.blob-unverified", format!("{at}: {id} records no verified blob for {file}, so blob {written} cannot be checked")));
                 }
                 Some("unverified") => {}
-                Some(recorded) => if blob.is_some_and(|b| b.as_str() != Some(recorded)) {
+                Some(recorded) if blob_missing => {
+                    if opts.require_blob_and_permalink && VERIFIED_BLOB.is_match(recorded) {
+                        issues.push(err(path, "pin.blob-required", format!("{at}: finding pin citation for {file} must include blob {recorded} recorded in {id} (02 §7.4)")));
+                    }
+                }
+                Some(recorded) => if blob.is_some_and(|b| b.text() != Some(recorded)) {
                     issues.push(err(path, "pin.blob-mismatch", format!("{at}: blob {written} does not match {recorded} recorded in {id} (02 §7.4)")));
                 }
             }
         }
-        if let Some(link) = r.get("permalink").and_then(Value::as_str) {
+        if let Some(link) = r.field("permalink").and_then(AnyJson::text).filter(|s| !js::trim(s).is_empty()) {
             let parsed = url::Url::parse(link).ok();
             let raw_before_q = link.split(['?', '#']).next().unwrap_or("");
             let raw_path = SCHEME_HOST.replace(raw_before_q, "");
@@ -161,6 +194,8 @@ pub fn check_node_pin_citations(path: &str, baseline: Option<&str>, refs: &[&Val
                     }
                 }
             }
+        } else if opts.require_blob_and_permalink {
+            issues.push(err(path, "pin.permalink-required", format!("{at}: finding pin citation must include a pinned https://github.com/ permalink (02 §7.4)")));
         }
     }
     issues
@@ -396,5 +431,63 @@ mod tests {
         assert_eq!(check(&[other_commit], &[
             json!({ "pin": "PIN-R4-libshrincs-full", "path": "proof/internal/ssprove/fxmss/theorem.v", "blob": "081ee5e110f0844bff59a243c5ce9a1c3ad1a829" }),
         ]).iter().map(String::as_str).collect::<Vec<_>>(), ["flag:pin.blob-unverified"]);
+    }
+
+    #[test]
+    fn require_blob_and_permalink_enforces_verified_blobs_and_permalinks_only() {
+        let verified_blob = "a".repeat(40);
+        let pin_verified = net_pin(json!({
+            "src/existing.cpp": verified_blob,
+            "src/unverified.cpp": "unverified",
+        }));
+        let pin_whole_tree = flock_pin();
+        let map = build_pin_map([&pin_verified, &pin_whole_tree]);
+        let strict = PinCitationOptions { require_blob_and_permalink: true };
+        let run = |refs: &[Value]| -> Vec<String> {
+            let ref_slices: Vec<&Value> = refs.iter().collect();
+            check_node_pin_citations_with_opts("findings/FND-099999/finding.md", Some("R4"), &ref_slices, &map, strict)
+                .into_iter()
+                .map(|i| format!("{}:{}", i.level.text(), i.rule))
+                .collect()
+        };
+
+        // Missing both blob and permalink on a verified path emits both errors.
+        assert_eq!(
+            run(&[json!({ "pin": "PIN-R4-net-node", "path": "src/existing.cpp" })]),
+            vec!["error:pin.blob-required", "error:pin.permalink-required"]
+        );
+
+        // Providing both verified blob and pinned permalink passes cleanly.
+        let permalink = format!("https://github.com/{NET_REPO}/blob/{NET_COMMIT}/src/existing.cpp#L1-L10");
+        assert!(run(&[json!({
+            "pin": "PIN-R4-net-node",
+            "path": "src/existing.cpp",
+            "blob": verified_blob,
+            "permalink": permalink,
+        })]).is_empty());
+
+        // Unverified manifest entry does not require blob, only permalink.
+        let unverified_link = format!("https://github.com/{NET_REPO}/blob/{NET_COMMIT}/src/unverified.cpp#L1");
+        assert_eq!(
+            run(&[json!({ "pin": "PIN-R4-net-node", "path": "src/unverified.cpp" })]),
+            vec!["error:pin.permalink-required"]
+        );
+        assert!(run(&[json!({
+            "pin": "PIN-R4-net-node",
+            "path": "src/unverified.cpp",
+            "permalink": unverified_link,
+        })]).is_empty());
+
+        // Whole-tree pin (`paths: {}`) with no supplementary blob does not require blob, only permalink.
+        let whole_link = format!("https://github.com/{FLOCK_REPO}/blob/{FLOCK_COMMIT}/src/other.rs#L1");
+        assert_eq!(
+            run(&[json!({ "pin": "PIN-R4-impl-flockroot", "path": "src/other.rs" })]),
+            vec!["error:pin.permalink-required"]
+        );
+        assert!(run(&[json!({
+            "pin": "PIN-R4-impl-flockroot",
+            "path": "src/other.rs",
+            "permalink": whole_link,
+        })]).is_empty());
     }
 }

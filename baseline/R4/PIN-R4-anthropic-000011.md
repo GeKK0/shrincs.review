@@ -2,7 +2,7 @@
 id: "PIN-R4-anthropic-000011"
 type: "baseline-pin"
 title: "Anthropic crypto-notes 000011-bitcoin-upgrade (P2MR, SHRINCS, P-521, FAEST/NAEST & Lean 4 suite)"
-summary: "Independent technical analysis of the Bitcoin cryptography upgrade (P2MR, disabling, Tripwire, backup wallets, hybrids, validation, channels, shared signatures, SHRINCS 0.2.0 security/devices/vectors, FAEST/NAEST, and Lean 4 proofs) across 322 pinned files."
+summary: "Independent technical analysis of the Bitcoin cryptography upgrade (P2MR, disabling, Tripwire, backup wallets, hybrids, validation, channels, shared signatures, SHRINCS 0.2.0 security/devices/vectors, FAEST/NAEST, and Lean 4 proofs) across 329 pinned files."
 key: "anthropic-000011"
 baseline: "R4"
 lane: "spec"
@@ -334,6 +334,13 @@ paths:
   "notes/000011-bitcoin-upgrade/scripts/vectors/wider.py": "082f5ae339da37264d78f832299e196823441cbd"
   "notes/000011-bitcoin-upgrade/scripts/weights.out": "e5e1538496d7b80eb833d885727bb27350fef939"
   "notes/000011-bitcoin-upgrade/scripts/weights.py": "e9475be85b124440797df893778aa571f320630d"
+  "tools/check/README.md": "ac758a4aaa751537c8311e377e2ed358c3211712"
+  "tools/check/dynamic.py": "c07968e38a287cb5951d1d3ab41db9f36f905002"
+  "tools/check/lib.sh": "3a2dff61275bf73200fcd8544234bd0830ab8f15"
+  "tools/check/record.py": "fb0551082e885afc32415c9727984641861a05c4"
+  "tools/check/scripts.py": "3a386bf6ed19deddfabdf44746019187a8655f61"
+  "tools/check/text.py": "ec92f544e5930a7c021cfbaa47bb8b87cb2f0e01"
+  "tools/check/usage.py": "781eedf64e1a1d89970f219b61f45918ab9fe71b"
 license: "MIT"
 family: "-"
 tier: "Tier-1"
@@ -346,16 +353,16 @@ unverified: []
 
 # PIN-R4-anthropic-000011: Anthropic `crypto-notes` 000011-bitcoin-upgrade
 
-Read-only commit-pinned reference to `anthropics/crypto-notes` (`notes/000011-bitcoin-upgrade`, 322 files: 17 chapters, 12 appendices, `SOUNDNESS.md`, 92 Lean 4 files, 160 scripts/vectors, 23 stored check/mutant results, and 10 figures). Targets `SHRINCS/shrincs-bip` at commit `9a04e765197b8699ba694a9e4be7e29d257aae34` (3 commits ahead of `PIN-R4-bip` render `4a01ad5`, 4 commits behind `PIN-R4-bip-src` `aba7b30`).
+Read-only commit-pinned reference to `anthropics/crypto-notes` (`notes/000011-bitcoin-upgrade` plus shared `tools/check/*` helpers sourced by `check.sh`, 329 files: 17 chapters, 12 appendices, `SOUNDNESS.md`, 92 Lean 4 files, 160 scripts/vectors, 23 stored check/mutant results, 10 figures, and 7 shared `tools/check/*` harness files). Targets `SHRINCS/shrincs-bip` at commit `9a04e765197b8699ba694a9e4be7e29d257aae34` (3 commits ahead of `PIN-R4-bip` render `4a01ad5`, 4 commits behind `PIN-R4-bip-src` `aba7b30`).
 
 ## Pin
 
 - Repository: `anthropics/crypto-notes` (read-only per protocol F4/F5; zero writes outside `shrincsnet`)
 - Commit: `a9d52cd52f439085d5bcb306a8c318cd258878e9` (SHA-1 object format, 40 hex digits)
 - Constant-time claim: `false` (signers are explicitly marked experimental and non-constant-time)
-- Verified paths: all 322 files under `notes/000011-bitcoin-upgrade/` listed in front matter `paths:`
+- Verified paths: all 322 files under `notes/000011-bitcoin-upgrade/` plus 7 shared `tools/check/*` helpers listed in front matter `paths:` (329 total)
 
-## Key Files (Subset of 322 Verified Blobs)
+## Key Files (Subset of 329 Verified Blobs)
 
 | Path | Blob SHA-1 |
 |---|---|

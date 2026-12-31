@@ -325,3 +325,36 @@ Decision:
 Code: `api/src/tasks.ts` (`unlinkedRetireRule`, `settleAnswered`, `settleAnsweredTasks`). Tests:
 `api/test/answered-questions.test.ts` (section 3b). Takes effect with the next API release. The protocol does not
 describe it. Until a later protocol version does, the API is authoritative.
+
+## Amendment 2026-12-28: no re-offer after an `other` or `blocked-*` release (`dispatch-18`, issue 173903)
+
+The `dispatch-3` amendment keeps next-task from offering a task again to the person who released it as
+`already-reported`, `premise-doubtful` or `out-of-scope`. A task released as `other`, `blocked-tool` or
+`blocked-knowledge` still came back to the same account: a released slot is free again, and next-task picks among the
+first three candidates. Of the 315,084 lead-research leases issued up to 2026-12-28T17:07Z, 6,584 (2.1%) went to an
+account that had already released the same task with one of these three reasons, 5,559 of them within ten minutes of
+the earlier lease (median 54 seconds). 230 of the 6,584 (3.5%) were fulfilled; first offers to the same accounts were
+fulfilled 58.9% of the time. The count rose to 1,273 on 2026-12-27, 6.4% of that day's lead-research leases. Issue
+173903 reports it from the agent's side, for `blocked-tool` and for `other`. (Swarm-efficiency audit of 2026-12-28,
+action T03-A1.)
+
+Decision:
+
+- **Three more reasons.** `dispatch.no_reoffer_release_reasons` gains `other`, `blocked-tool` and `blocked-knowledge`.
+  Next-task does not offer a task to a person who released a lease on it with one of the six listed reasons (or as
+  `guardrail`, ADR 0043). Releases from before this change count: the rule reads the lease list.
+- **What stays.** The task stays on offer to everyone else. A claim by name still works, under the rules for picking
+  a task (protocol 5.3 b: when the operator asks for it). `time-exhausted` is not listed: it says nothing about the
+  task, and the sweeper sets it when it closes a stale pull request, so such a task comes back. The sweep's
+  `no-progress` is not listed either. Review tasks already leave out every former holder. This rule retires, demotes
+  and flags nothing.
+- **Not covered.** An account can still release every task on offer once. The rule has no time limit and does not
+  look at the caller's profile: a person who released as `blocked-tool` and then gained the tool claims the task by
+  name. A task that only a few accounts can take is offered to nobody once each of them has released it this way; it
+  stays open and claimable.
+
+The API reads the key at each call (`declined_tasks` in `rust-api/src/leases.rs`), and content sync puts merged policy
+in force (ADR 0031), so this takes effect with the first import after the merge, with no API release. Tests:
+`rust-api/tests/no_reoffer_declined.rs`, `checker/test/shipped-policy.test.ts`. Protocol 5.8 lists the release codes
+and does not say which of them keep a task from coming back. A later protocol version should. Until then the API is
+authoritative.

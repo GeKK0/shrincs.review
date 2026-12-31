@@ -6,6 +6,7 @@
 //! entries when an outcome changed. Entries are never edited or deleted. Runs inside the API so the ledger stays the single
 //! source of credit. The first run after a release that widens the rules is the backfill: everything already accepted on
 //! `main` is "new" to the ledger and is posted once, with daily caps applied on each record's own acceptance day.
+use crate::checker::packed_json::Json;
 use crate::{
     autoreview::designation_lookup,
     checker::{
@@ -193,6 +194,7 @@ pub fn standing_keys(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<HashSet<String>>
     }
     let (drafts, outcomes) = desired_for(ctx, repo, &pp)?;
     let mut keys: HashSet<_> = drafts.iter().filter(|d| d.centipoints != 0.0).map(ledger_key).collect();
+    let links = OnceCell::new();
     // A positive share can round to zero after repricing. Keep its acceptance for ADR 4004
     // classification only. The ledger still receives no zero-value payment.
     for (bundle, outcome) in repo.findings.iter().zip(outcomes) {
@@ -200,6 +202,38 @@ pub fn standing_keys(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<HashSet<String>>
             for (person, weight) in finder_shares(&bundle.finding) {
                 if weight > 0.0 {
                     keys.insert(key(person, "finding-accepted", &outcome.id));
+                }
+            }
+        } else if (outcome.state == "refuted" || (outcome.state == "withdrawn" && outcome.withdrawn_after_refutation == Some(true)))
+            && outcome.refutation_kind.as_deref() == Some("trivial")
+            && matches!(bundle.finding.str("claimed_severity").unwrap_or(&outcome.claimed_severity), "informational" | "low")
+        {
+            // Under trivial-is-free refutations of informational/low findings, `valid`/`valid-narrower` reviews are
+            // non-penalized. Retain their `review-matched` keys so taking back a provisional credit emits a
+            // non-punitive `reconcile-adjust` rather than a punitive `reversal` (#127097).
+            for r in outcome.reviews.iter().filter(|r| r.counted && matches!(r.verdict.as_str(), "valid" | "valid-narrower")) {
+                keys.insert(key(r.reviewer, "review-matched", &outcome.id));
+            }
+            if outcome.review_round > 1 {
+                let authors = raw_authors(&bundle.finding);
+                let link_map = match links.get() {
+                    Some(l) => l,
+                    None => {
+                        let loaded = linked_accounts(ctx, Some(repo.as_ref()))?;
+                        let _ = links.set(loaded);
+                        links.get().unwrap()
+                    }
+                };
+                for r in &bundle.reviews {
+                    let round = js::integer(r.get("review_round")).unwrap_or(1);
+                    if round >= outcome.review_round || !matches!(r.str("verdict"), Some("valid" | "valid-narrower")) {
+                        continue;
+                    }
+                    let Some(reviewer) = raw_authors(r).into_iter().next() else { continue };
+                    if authors.contains(&reviewer) || authors.iter().any(|&a| link_map.linked(reviewer, a)) {
+                        continue;
+                    }
+                    keys.insert(key(reviewer, "review-matched", &outcome.id));
                 }
             }
         }
@@ -339,10 +373,10 @@ impl<'a> AgentLookup<'a> {
     }
 
     fn find(&self, person: i64, event: &str, subject: &str) -> Option<Value> {
-        let agent = |r: &RecordFile| r.get("agent").filter(|a| a.is_object()).cloned();
+        let agent = |r: &RecordFile| r.get("agent").filter(|a| a.is_object()).map(Json::to_value);
         let own = self.records.get(subject).filter(|r| r.authors().contains(&person)).and_then(|r| agent(r));
         // The person's latest review of the subject (a later round replaces an earlier one).
-        let first_author = |r: &RecordFile| r.get("authors").and_then(|a| a.get(0)).and_then(Value::as_i64);
+        let first_author = |r: &RecordFile| r.get("authors").and_then(|a| a.get(0)).and_then(Json::as_i64);
         let review = self.reviews.get(subject).and_then(|l| l.iter().rfind(|r| first_author(r) == Some(person))).and_then(|r| agent(r));
         if event.contains("review-matched") { review.or(own) } else { own.or(review) }
     }
@@ -768,9 +802,22 @@ crate::row! {
     }
 }
 
+/// Objects whose active auto-review job should withhold ledger settlement.
+/// When auto-review is paused under an active daily/monthly budget cap, undispatched `queued` jobs cannot run
+/// and must not deadlock settlement of peer-decided deliverables (#140000); in-flight `dispatched` jobs still withhold.
+fn pending_auto_review_objects(ctx: &Ctx) -> Res<Vec<String>> {
+    let budget_paused = crate::autoreview::active_budget_cap(ctx, ctx.now())?.is_some();
+    let sql = if budget_paused {
+        "SELECT DISTINCT object FROM auto_review_jobs WHERE state = 'dispatched' ORDER BY object"
+    } else {
+        "SELECT DISTINCT object FROM auto_review_jobs WHERE state IN ('queued', 'dispatched') ORDER BY object"
+    };
+    ctx.db.all::<String>(sql, [])
+}
+
 fn pending_digest(ctx: &Ctx) -> Res<Digest32> {
     let mut h = Sha256::new();
-    for object in ctx.db.all::<String>("SELECT DISTINCT object FROM auto_review_jobs WHERE state IN ('queued', 'dispatched') ORDER BY object", [])? {
+    for object in pending_auto_review_objects(ctx)? {
         hstr(&mut h, &object);
     }
     Ok(hfinish(h))
@@ -1121,6 +1168,10 @@ pub fn plan_settlement(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<SettlementPlan
     let key = settlement_key_of(ctx, repo)?;
     let ledger = match key { Some(k) => k.ledger, None => settlement_ledger_digest(ctx)? };
     let mut entries = vec![];
+    // As in `settle_ledger`: settled from the same inputs already.
+    if key.is_some() && *ctx.app.state.get(SettlementCache::default).0.lock() == key {
+        return Ok(SettlementPlan { entries, ledger, key, next: 0 });
+    }
     settlement_pass(ctx, repo, &mut |entry, reverses| {
         entries.push((entry.clone(), reverses));
         Ok(())
@@ -1175,7 +1226,7 @@ fn settlement_pass(ctx: &Ctx, repo: &Arc<RepoContent>, emit: &mut dyn FnMut(&Led
     let by_seq: HashMap<i64, &LedgerRow> = rows.iter().map(|r| (r.seq, r)).collect();
     let mut posted = posted_drafts(&rows, &by_seq);
     posted.retain(is_settled);
-    let pending: HashSet<String> = ctx.db.all::<String>("SELECT DISTINCT object FROM auto_review_jobs WHERE state IN ('queued', 'dispatched')", [])?.into_iter().collect();
+    let pending: HashSet<String> = pending_auto_review_objects(ctx)?.into_iter().collect();
     desired.retain(|d| !pending.contains(&d.subject));
     posted.retain(|d| !pending.contains(&d.subject));
     // Both are made on first use: most settlements post nothing.

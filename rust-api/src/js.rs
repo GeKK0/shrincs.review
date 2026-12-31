@@ -1,6 +1,7 @@
 //! JavaScript semantics the TypeScript relies on: JSON text, numbers, dates, UTF-16 lengths, URI decoding, sorting.
 //! Every function here gives the same result as the built-in it is named after. Use these instead of the Rust
 //! equivalents wherever a result is stored, hashed, sent or compared.
+use crate::checker::packed_json::{AnyJson, View};
 use serde_json::Value;
 use std::{borrow::Cow, cmp::Ordering, collections::HashMap, sync::{Arc, LazyLock}};
 
@@ -47,7 +48,7 @@ fn is_low(unit: u16) -> bool {
     (0xdc00..0xe000).contains(&unit)
 }
 /// Only characters from U+100000 up have this byte: without it a text is the same in both forms.
-fn may_hold_halves(b: &[u8]) -> bool {
+pub fn may_hold_halves(b: &[u8]) -> bool {
     b.contains(&0xf4)
 }
 
@@ -189,11 +190,17 @@ pub fn to_number(s: &str) -> f64 {
     if t.is_empty() {
         return 0.0;
     }
-    let radix = |p: &str, r| t.strip_prefix(p).or_else(|| t.strip_prefix(&p.to_uppercase())).map(|d| {
-        if d.is_empty() || !d.chars().all(|c| c.is_digit(r)) { return f64::NAN }
-        d.chars().fold(0.0, |n, c| n * f64::from(r) + f64::from(c.to_digit(r).unwrap()))
-    });
-    if let Some(n) = radix("0x", 16).or_else(|| radix("0o", 8)).or_else(|| radix("0b", 2)) {
+    // Every radix prefix starts with `0`; the letter may be either case, as in `Number("0X10")`.
+    let radix = |lower: u8, r: u32| -> Option<f64> {
+        let b = t.as_bytes();
+        if b.len() < 2 || b[0] != b'0' || !b[1].eq_ignore_ascii_case(&lower) { return None; }
+        let d = &t[2..];
+        if d.is_empty() || !d.chars().all(|c| c.is_digit(r)) { return Some(f64::NAN) }
+        Some(d.chars().fold(0.0, |n, c| n * f64::from(r) + f64::from(c.to_digit(r).unwrap())))
+    };
+    if t.as_bytes().first() == Some(&b'0')
+        && let Some(n) = radix(b'x', 16).or_else(|| radix(b'o', 8)).or_else(|| radix(b'b', 2))
+    {
         return n;
     }
     match t {
@@ -210,61 +217,62 @@ pub fn serialize_num<S: serde::Serializer>(n: &f64, s: S) -> Result<S::Ok, S::Er
 }
 
 /// `Number(v)` of a JSON value; a missing key (`undefined`) is NaN.
-pub fn number_of(v: Option<&Value>) -> f64 {
-    match v {
-        None => f64::NAN,
-        Some(Value::Null) => 0.0,
-        Some(Value::Bool(b)) => f64::from(u8::from(*b)),
-        Some(Value::Number(n)) => n.as_f64().unwrap_or(f64::NAN),
-        Some(Value::String(s)) => to_number(s),
-        Some(Value::Array(a)) => match a.as_slice() {
-            [] => 0.0,
-            [one @ (Value::String(_) | Value::Number(_))] => number_of(Some(one)),
-            [Value::Null] => 0.0,
+pub fn number_of<V: AnyJson>(v: Option<&V>) -> f64 {
+    let Some(v) = v else { return f64::NAN };
+    match v.view() {
+        View::Null => 0.0,
+        View::Bool(b) => f64::from(u8::from(b)),
+        View::Number(n) => n.as_f64().unwrap_or(f64::NAN),
+        View::Text(s) => to_number(s),
+        View::List([]) => 0.0,
+        View::List([one]) => match one.view() {
+            View::Text(_) | View::Number(_) => number_of(Some(one)),
+            View::Null => 0.0,
             _ => f64::NAN,
         },
-        Some(Value::Object(_)) => f64::NAN,
+        View::List(_) | View::Fields => f64::NAN,
     }
 }
 
 /// `${v}` of a JSON value: what a missing key, a number or a list gives in a template.
-pub fn text_of(v: Option<&Value>) -> Cow<'_, str> {
-    match v {
-        None => "undefined".into(),
-        Some(Value::String(s)) => Cow::Borrowed(s),
-        Some(Value::Array(a)) => a.iter().map(|x| if x.is_null() { "".into() } else { text_of(Some(x)) }).collect::<Vec<_>>().join(",").into(),
-        Some(Value::Object(_)) => "[object Object]".into(),
-        Some(v) => stringify(v).into(),
+pub fn text_of<V: AnyJson>(v: Option<&V>) -> Cow<'_, str> {
+    let Some(v) = v else { return "undefined".into() };
+    match v.view() {
+        View::Text(s) => Cow::Borrowed(s),
+        View::List(a) => a.iter().map(|x| if matches!(x.view(), View::Null) { "".into() } else { text_of(Some(x)) }).collect::<Vec<_>>().join(",").into(),
+        View::Fields => "[object Object]".into(),
+        _ => stringify(v).into(),
     }
 }
 
 /// `Boolean(v)`.
-pub fn truthy(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
+pub fn truthy<V: AnyJson>(v: Option<&V>) -> bool {
+    match v.map(V::view) {
+        None | Some(View::Null) => false,
+        Some(View::Bool(b)) => b,
+        Some(View::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0),
+        Some(View::Text(s)) => !s.is_empty(),
         Some(_) => true,
     }
 }
 
 /// `String(v)`; a missing key (`undefined`) is "undefined".
-pub fn string_of(v: Option<&Value>) -> String {
-    match v {
+pub fn string_of<V: AnyJson>(v: Option<&V>) -> String {
+    match v.map(V::view) {
         None => "undefined".into(),
-        Some(Value::Null) => "null".into(),
-        Some(Value::Bool(b)) => b.to_string(),
-        Some(Value::Number(n)) => number_text(n.as_f64().unwrap_or(f64::NAN)),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(a)) => a.iter().map(|x| if x.is_null() { String::new() } else { string_of(Some(x)) }).collect::<Vec<_>>().join(","),
-        Some(Value::Object(_)) => "[object Object]".into(),
+        Some(View::Null) => "null".into(),
+        Some(View::Bool(b)) => b.to_string(),
+        Some(View::Number(n)) => number_text(n.as_f64().unwrap_or(f64::NAN)),
+        Some(View::Text(s)) => s.to_owned(),
+        Some(View::List(a)) => a.iter().map(|x| if matches!(x.view(), View::Null) { String::new() } else { string_of(Some(x)) }).collect::<Vec<_>>().join(","),
+        Some(View::Fields) => "[object Object]".into(),
     }
 }
 
 /// `typeof v === "number" && Number.isInteger(v)`.
-pub fn integer(v: Option<&Value>) -> Option<i64> {
-    let n = v?.as_f64()?;
+pub fn integer<V: AnyJson>(v: Option<&V>) -> Option<i64> {
+    let View::Number(n) = v?.view() else { return None };
+    let n = n.as_f64()?;
     (n.fract() == 0.0 && n.abs() <= MAX_SAFE).then_some(n as i64)
 }
 
@@ -383,13 +391,13 @@ pub fn write_number(n: &serde_json::Number, out: &mut String) {
     if n.is_f64() { out.push_str(ryu_js::Buffer::new().format(n.as_f64().unwrap())) } else { out.push_str(&n.to_string()) }
 }
 
-pub fn write(v: &Value, out: &mut String) {
-    match v {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => write_number(n, out),
-        Value::String(s) => quote(s, out),
-        Value::Array(a) => {
+pub fn write<V: AnyJson>(v: &V, out: &mut String) {
+    match v.view() {
+        View::Null => out.push_str("null"),
+        View::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        View::Number(n) => write_number(&n, out),
+        View::Text(s) => quote(s, out),
+        View::List(a) => {
             out.push('[');
             for (i, x) in a.iter().enumerate() {
                 if i > 0 { out.push(',') }
@@ -397,21 +405,22 @@ pub fn write(v: &Value, out: &mut String) {
             }
             out.push(']');
         }
-        Value::Object(o) => {
+        View::Fields => {
             out.push('{');
-            for (i, (k, x)) in o.iter().enumerate() {
-                if i > 0 { out.push(',') }
+            let mut first = true;
+            v.each_field(&mut |k, x| {
+                if !std::mem::take(&mut first) { out.push(',') }
                 quote(k, out);
                 out.push(':');
                 write(x, out);
-            }
+            });
             out.push('}');
         }
     }
 }
 
 /// `JSON.stringify(v)`.
-pub fn stringify(v: &Value) -> String {
+pub fn stringify<V: AnyJson>(v: &V) -> String {
     let mut out = String::with_capacity(128);
     write(v, &mut out);
     out
@@ -979,7 +988,8 @@ mod tests {
     #[test]
     fn numbers() {
         assert_eq!(["", " 12 ", "0x10", "1e3", ".5"].map(to_number), [0.0, 12.0, 16.0, 1000.0, 0.5]);
-        assert!(["abc", "1_0", "inf", "nan", "1 2", "--1"].iter().all(|s| to_number(s).is_nan()));
+        assert_eq!(["0X10", "0o17", "0O17", "0b11", "0B11", " 0x1f "].map(to_number), [16.0, 15.0, 15.0, 3.0, 3.0, 31.0]);
+        assert!(["abc", "1_0", "inf", "nan", "1 2", "--1", "0x", "0X", "0b2", "0o8", "0xz"].iter().all(|s| to_number(s).is_nan()));
         assert_eq!((round(2.5), round(-2.5), round(0.49999999999999994), round(4503599627370497.0)), (3.0, -2.0, 0.0, 4503599627370497.0));
         assert!(min(1.0, f64::NAN).is_nan() && max(f64::NAN, 1.0).is_nan() && (min(1.0, 2.0), max(1.0, 2.0)) == (1.0, 2.0));
     }

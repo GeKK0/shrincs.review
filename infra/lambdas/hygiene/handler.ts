@@ -34,10 +34,16 @@ export interface PrDetails {
   draft?: boolean;
   /** GitHub's count of changed files; the file listing stops at 3000. Unknown counts as incomplete. */
   changed_files?: number;
+  /** When the pull request was opened (GitHub `created_at`, ISO 8601): the gate's submission time. */
+  created_at?: string;
+  /** When the pull request metadata was last updated (GitHub `updated_at`, ISO 8601; #172441). */
+  updated_at?: string;
 }
 
 export interface GithubPort {
   getPr(number: number): Promise<PrDetails>;
+  /** Uncached PR metadata fetch used right before publishing gate results (#172441). Optional for test fakes. */
+  getPrFresh?(number: number): Promise<PrDetails>;
   listCommits(number: number): Promise<CommitInput[]>;
   listFiles(number: number): Promise<PrFile[]>;
   /** File text at a commit; undefined when missing or not text. */
@@ -71,6 +77,8 @@ export interface LeaseVerifyResponse {
   valid: boolean;
   reason: string;
   in_grace?: boolean;
+  /** Server lease state (`active`, `fulfilled`, etc.; issue #132295). */
+  state?: string;
   holder_tier?: string;
   kind?: string;
   /** The lease's task (absent from an older API: the branch's task is then not bound to it). */
@@ -209,6 +217,11 @@ function describePortError(error: unknown): { error_tag?: string; status?: numbe
   };
 }
 
+function leaseStateOf(r: LeaseVerifyResponse): LeaseVerification["lease_state"] {
+  if (r.state === "fulfilled") return "fulfilled";
+  return r.in_grace ? "grace" : "active";
+}
+
 const verify = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetails, contents: Record<string, string>): Effect.fn.Return<LeaseVerification> {
   const b = parseBranch(pr.head_ref);
   if (b?.kind === "review" && b.review) return yield* verifyReview(deps, pr, b.review, contents);
@@ -220,14 +233,15 @@ const verify = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetails, co
   const kind = r.kind as TaskKind | undefined;
   const taskSubject = typeof r.subject === "string" ? r.subject : undefined;
   const taskTargets = Array.isArray(r.task_targets) && r.task_targets.length > 0 ? r.task_targets.filter((t): t is string => typeof t === "string" && t.length > 0) : undefined;
-  if (r.reason === "finding-id-not-reserved") return { status: "active", lease: b.lease, owns_finding_id: false, task_kind: kind, task_subject: taskSubject, ...(taskTargets ? { task_targets: taskTargets } : {}), reserved_ids: reservedFor(r) };
+  if (r.reason === "finding-id-not-reserved") return { status: "active", lease_state: leaseStateOf(r), lease: b.lease, owns_finding_id: false, task_kind: kind, task_subject: taskSubject, ...(taskTargets ? { task_targets: taskTargets } : {}), reserved_ids: reservedFor(r) };
   if (!r.valid) return { status: "none", lease: b.lease, task_kind: kind, task_subject: taskSubject, ...(taskTargets ? { task_targets: taskTargets } : {}) };
   if (!branchTaskMatchesLease(b.task, r)) return { status: "none", lease: b.lease, task_kind: kind, task_subject: taskSubject, ...(taskTargets ? { task_targets: taskTargets } : {}) };
   // Review form 1 (protocol 6.4) puts a review on a `t/` branch: it is bound to the lease's subject like an `r/` one.
   for (const review of reviewRecordIds(contents)) {
     if (!reviewMatchesLeaseSubject(review, contents, r)) return { status: "none", lease: b.lease, task_kind: kind, task_subject: taskSubject, ...(taskTargets ? { task_targets: taskTargets } : {}) };
   }
-  return { status: r.in_grace ? "grace" : "active", lease: b.lease, owns_finding_id: b.finding ? true : undefined, task_kind: kind, task_subject: taskSubject, ...(taskTargets ? { task_targets: taskTargets } : {}), reserved_ids: reservedFor(r) };
+  // `task` is the lookup's own value, for the notice's expected title and `Task:` trailer (gate.ts `expectedValueNotes`).
+  return { status: r.in_grace ? "grace" : "active", lease_state: leaseStateOf(r), lease: b.lease, ...(typeof r.task === "string" ? { task: r.task } : {}), owns_finding_id: b.finding ? true : undefined, task_kind: kind, task_subject: taskSubject, ...(taskTargets ? { task_targets: taskTargets } : {}), reserved_ids: reservedFor(r) };
 });
 
 /** A task ID a `t/` branch can name (checker/src/pr.ts `BRANCHES`). Synthetic tasks (`<MIS-id>#misalignment`) cannot. */
@@ -285,7 +299,7 @@ const verifyReview = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetai
   const kind = r.kind as TaskKind | undefined;
   if (!r.valid || !(r.reserved_ids ?? []).includes(review)) return { status: "none", lease, task_kind: kind };
   if (!reviewMatchesLeaseSubject(review, contents, r)) return { status: "none", lease, task_kind: kind };
-  return { status: r.in_grace ? "grace" : "active", lease, task_kind: kind, reserved_ids: reservedFor(r) };
+  return { status: r.in_grace ? "grace" : "active", lease_state: leaseStateOf(r), lease, task_kind: kind, reserved_ids: reservedFor(r) };
 });
 
 /** Lease kinds that issue review records; their reviews must always be bound to a lease subject. */
@@ -344,8 +358,14 @@ export function evaluatePr(deps: HygieneDeps, event: "pull_request" | "merge_gro
 }
 
 export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, event: "pull_request" | "merge_group", number: number, mergeGroupSha?: string) {
+  const pr = yield* port(() => deps.github.getPr(number));
+  return yield* evaluateFetchedPrEffect(deps, event, pr, mergeGroupSha);
+});
+
+/** `evaluatePrEffect` on a PR already read from GitHub in this run. */
+const evaluateFetchedPrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, event: "pull_request" | "merge_group", pr: PrDetails, mergeGroupSha?: string) {
   const gh = deps.github;
-  const pr = yield* port(() => gh.getPr(number));
+  const number = pr.number;
   const [commits, files, rawApprovals, person] = yield* Effect.all([
     port(() => gh.listCommits(number)), port(() => gh.listFiles(number)), port(() => gh.listApprovals(number)),
     Effect.result(port(() => deps.api.person(pr.author_id, number))),
@@ -420,13 +440,16 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
     && unreservedRecordIds(files, contents, new Set()).length > 0;
   const filesIncomplete = pr.changed_files === undefined || files.length < pr.changed_files;
   const overlayPaths = [...new Set(files.flatMap((f) => (f.previous ? [f.path, f.previous] : [f.path])))];
-  const [lease, held, tree] = yield* Effect.all([
+  // Task API lookups finish before the tree validation starts: a cold base-archive load builds its snapshot
+  // synchronously (adapters.ts ensurePrepared) and blocks the event loop for 100-400 s, so lookups run beside it hit
+  // their per-attempt timeouts and became lease-unverified waits that the reconciler re-runs.
+  const [lease, held] = yield* Effect.all([
     verify(deps, pr, contents),
     needsHolderIds
       ? Effect.result(port(() => deps.api.heldIds!(pr.author_id)))
       : Effect.succeed(undefined),
-    Effect.result(port(() => deps.validateTree(pr, changed.map((f) => f.path), mergeGroupSha, tiers, { overlayPaths, filesIncomplete }))),
-  ], { concurrency: 3 });
+  ], { concurrency: 2 });
+  const tree = yield* Effect.result(port(() => deps.validateTree(pr, changed.map((f) => f.path), mergeGroupSha, tiers, { overlayPaths, filesIncomplete })));
   if (Result.isFailure(tree)) return yield* Effect.fail(tree.failure);
   const treeIssues = tree.success;
   let holderReservedIds: string[] | undefined;
@@ -452,8 +475,9 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
     orchestratorBotUserId: deps.orchestratorBotUserId,
     queueHeadChanged,
     now: new Date(deps.nowMs?.() ?? Date.now()).toISOString(),
+    ...(pr.created_at !== undefined ? { submittedAt: pr.created_at } : {}),
   }, deps.policy);
-  return { pr, decision, lease };
+  return { pr, decision, lease, commitCount: commits.length };
 });
 
 const GITHUB_REPO_URL_RE = /^https:\/\/github\.com\/([A-Za-z0-9-]+\/[A-Za-z0-9._-]+)\/?$/;
@@ -465,7 +489,7 @@ export function prChecksDetailsUrl(repoUrl: string, prNumber: number): string | 
   return m ? `https://github.com/${m[1]}/pull/${prNumber}/checks` : undefined;
 }
 
-/** Check-run text is built only from structured fields (REQ-577): reason codes, rule IDs and paths. */
+/** Check-run text is built only from structured fields (REQ-577): reason codes, rule IDs, paths and the gate's fixed-format notes. */
 export function checkOutput(d: GateDecision): { title: string; summary: string } {
   const lines = [`status: ${d.summary.status}`, `reasons: ${d.summary.reasons.join(", ")}`, `errors: ${d.summary.error_count}`, `flags: ${d.summary.flag_count}`];
   for (const n of d.notes) lines.push(`note: ${n}`);
@@ -524,6 +548,7 @@ export interface HygieneResult {
     | "check-event"
     | "merge-pending"
     | "head-changed"
+    | "pr-closed"
     | "rate-limited"
     | "budget-exhausted"
     | "diff-timeout"
@@ -641,7 +666,7 @@ export const handleHygieneEffect = Effect.fnUntraced(function* (event: Normalize
     if (event.kind === "pull_request_review.submitted" && event.review.state.toLowerCase() === "commented") return res;
     const current = yield* port(() => deps.github.getPr(n));
     if (current.state !== undefined && current.state !== "open") return res;
-    return yield* handlePrGate(deps, n, event.kind);
+    return yield* handlePrGate(deps, n, event.kind, current);
   }
   if (event.merge_group) {
     if (event.kind !== "merge_group.checks_requested") return res;
@@ -690,8 +715,30 @@ export const handleHygieneEffect = Effect.fnUntraced(function* (event: Normalize
   return yield* handlePrGate(deps, event.pr.number, event.kind);
 });
 
-const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: number, kind: string) {
-  const { pr, decision, lease } = yield* evaluatePrEffect(deps, "pull_request", number);
+const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: number, kind: string, fetched?: PrDetails) {
+  const current = fetched ?? (yield* port(() => deps.github.getPr(number)));
+  // The event's PR state is from when it was sent. Under throttling events waited long enough for the train to merge
+  // the PR first; evaluating a closed PR has no merge result, so it validated the whole head tree beside the warm
+  // base. On 2026-12-26 7 of 7 sampled full-tree runs were already-merged PRs, and those runs ran hygiene out of memory.
+  if (current.state !== undefined && current.state !== "open") {
+    return { evaluated: [], closed: [], intake: [], skipped: "pr-closed" } satisfies HygieneResult;
+  }
+  const { pr, decision, lease, commitCount } = yield* evaluateFetchedPrEffect(deps, "pull_request", current);
+  // Issue #172441: re-fetch lightweight PR metadata immediately before publishing check/labels/close/comment so a
+  // stale evaluation does not overwrite or close a PR after a newer push, edit, or close has already landed.
+  if (deps.github.getPrFresh) {
+    const fresh = yield* port(() => deps.github.getPrFresh!(pr.number));
+    if (fresh.state !== undefined && fresh.state !== "open") {
+      return { evaluated: [], closed: [], intake: [], skipped: "pr-closed" } satisfies HygieneResult;
+    }
+    if (
+      fresh.head_sha !== pr.head_sha ||
+      (fresh.body ?? "") !== (pr.body ?? "") ||
+      fresh.title !== pr.title
+    ) {
+      return { evaluated: [], closed: [], intake: [], skipped: "head-changed" } satisfies HygieneResult;
+    }
+  }
   const res: HygieneResult = { evaluated: [pr.number], closed: [], intake: [] };
   // The open-PR limit is admission-only. All other holds, including an unreachable lease
   // service, are binding on a queued entry. Never issue a queue success from a PR event.
@@ -727,6 +774,8 @@ const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: num
         decision,
         lease: lease.lease,
         leaseActive: lease.status === "active" || lease.status === "grace",
+        leaseState: lease.lease_state,
+        commitCount,
         closed: true,
       });
       // The close goes ahead even when the explanation could not be posted; the failure is logged.
@@ -750,6 +799,8 @@ const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: num
       decision,
       lease: lease.lease,
       leaseActive: lease.status === "active" || lease.status === "grace",
+      leaseState: lease.lease_state,
+      commitCount,
       closed: false,
     });
     yield* commentOrLog(deps, pr.number, comment, "feedback");

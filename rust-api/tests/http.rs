@@ -101,7 +101,7 @@ fn no_token_is_stored() {
     assert_eq!(st, 200, "{s}");
     let mut all = String::new();
     for t in ["sessions", "audit", "meta", "device_flows", "idempotency"] {
-        all += &js::stringify(&api.env.rows(&format!("SELECT * FROM {t}")).into());
+        all += &js::stringify::<Value>(&api.env.rows(&format!("SELECT * FROM {t}")).into());
     }
     assert!(!all.contains(&poll_token), "poll_token is in the database");
     for k in ["access_token", "refresh_token"] {
@@ -128,7 +128,7 @@ fn no_token_is_stored() {
     drop(ctx2);
     let mut all2 = String::new();
     for t in ["sessions", "audit", "meta", "device_flows", "idempotency"] {
-        all2 += &js::stringify(&env2.rows(&format!("SELECT * FROM {t}")).into());
+        all2 += &js::stringify::<Value>(&env2.rows(&format!("SELECT * FROM {t}")).into());
     }
     assert!(!all2.contains(&poll2), "pending poll_token leaked into database");
     assert!(!all2.contains("gho_plaintext_must_not_appear_in_sqlite"), "pending GitHub token leaked into database");
@@ -372,7 +372,7 @@ fn the_ledger_can_be_made_again() {
     let root = tmp.join("content");
     settled_content(&root);
     let env = Api::on(&root).env;
-    let ledger = |db| js::stringify(&Db::hold(db).all::<Value>("SELECT * FROM ledger ORDER BY seq", []).unwrap().into());
+    let ledger = |db| js::stringify::<Value>(&Db::hold(db).all::<Value>("SELECT * FROM ledger ORDER BY seq", []).unwrap().into());
     let before = ledger(&env.db);
     assert!(before.contains("graph-accepted") && before.contains("CON-one-time-signature") && before.contains("finding-accepted"), "{before}");
     let again = |db, id: &str| { let ctx = env.app.ctx(Db::hold(db)); import_repo(&ctx, id, "system:import", ctx.repo.clone(), true).unwrap(); };
@@ -397,7 +397,7 @@ fn a_throughput_profile_changes_no_points() {
     let (plain, fast) = (tmp.join("plain"), tmp.join("fast"));
     settled_content(&plain);
     copy(&plain, &fast);
-    let ledger = |root: &Path| js::stringify(&Db::hold(&Api::on(root).env.db).all::<Value>("SELECT person, centipoints, event, subject FROM ledger ORDER BY seq", []).unwrap().into());
+    let ledger = |root: &Path| js::stringify::<Value>(&Db::hold(&Api::on(root).env.db).all::<Value>("SELECT person, centipoints, event, subject FROM ledger ORDER BY seq", []).unwrap().into());
     let without = ledger(&plain);
     let people = Db::hold(&Api::on(&plain).env.db).all::<i64>("SELECT DISTINCT person FROM ledger", []).unwrap();
     assert!(people.len() > 2);
@@ -646,27 +646,45 @@ fn write_overload_counters_and_incidents_are_additive() {
         assert_eq!((code, body["reason"].as_str()), (503, Some("writes-overloaded")), "{body}");
     };
 
-    // 1st refusal: components degraded, write_overload present with refusals_1m == 1, no sustained incident yet.
+    // 1st isolated refusal: write_overload telemetry records refusals_1m == 1, while components stay ok and incidents stays empty (#128844).
     refuse();
     let (_, st1) = api.get(&Who::Nobody, "/api/v1/status");
-    assert_eq!(st1["components"][0]["state"], "degraded");
-    assert_eq!(st1["components"][1]["state"], "degraded");
+    assert_eq!(st1["components"][0]["state"], "ok");
+    assert_eq!(st1["components"][1]["state"], "ok");
     assert_eq!(st1["write_overload"]["refusals_1m"], json!(1));
     assert_eq!(st1["write_overload"]["refusals_5m"], json!(1));
     assert_eq!(st1["incidents"], json!([]));
     let (_, live1) = api.get(&Who::Nobody, "/api/v1/status/live");
     assert_eq!(live1["service"]["write_overload"]["refusals_1m"], json!(1));
 
-    // Advance past 15 s public status cache (still inside 30 s burst window), trigger 2nd refusal -> sustained incident.
+    // Advance past 15 s public status cache (still inside 30 s burst window), trigger 2nd refusal -> components degraded & sustained incident.
     api.pass(15_001);
     refuse();
     let (_, st2) = api.get(&Who::Nobody, "/api/v1/status");
+    assert_eq!(st2["components"][0]["state"], "degraded");
+    assert_eq!(st2["components"][1]["state"], "degraded");
     assert_eq!(st2["write_overload"]["refusals_5m"], json!(2));
     let incidents = st2["incidents"].as_array().unwrap();
     assert_eq!(incidents.len(), 1, "{st2}");
-    assert!(incidents[0]["summary"].as_str().unwrap().contains("Task API writes overloaded"));
+    assert!(incidents[0]["summary"].as_str().unwrap().contains("Task API writes overloaded: 2 write(s) refused in the last 5 minutes"));
     let (_, live2) = api.get(&Who::Nobody, "/api/v1/status/live");
     assert_eq!(live2["service"]["write_overload"]["refusals_5m"], json!(2));
+
+    // Issue #218499: sustain refusals across >5 minutes so cumulative episode refusals > refusals_5m;
+    // the incident summary must still report the exact 5-minute window count matching write_overload.refusals_5m.
+    for _ in 0..15 {
+        api.pass(25_000);
+        refuse();
+    }
+    let (_, st_long) = api.get(&Who::Nobody, "/api/v1/status");
+    let refusals_5m = st_long["write_overload"]["refusals_5m"].as_u64().unwrap();
+    assert!(refusals_5m < 17, "5m ring must roll off refusals older than 5 minutes: {st_long}");
+    let expected_phrase = format!("Task API writes overloaded: {refusals_5m} write(s) refused in the last 5 minutes");
+    assert!(
+        st_long["incidents"][0]["summary"].as_str().unwrap().contains(&expected_phrase),
+        "expected {expected_phrase:?} in {}",
+        st_long["incidents"][0]["summary"],
+    );
 
     // After 30 s recovery window, write_overload is omitted and incidents are cleared again.
     api.pass(30_000);
@@ -676,6 +694,17 @@ fn write_overload_counters_and_incidents_are_additive() {
     assert_eq!(st3["components"][0]["state"], "ok");
     let (_, live3) = api.get(&Who::Nobody, "/api/v1/status/live");
     assert!(live3["service"].get("write_overload").is_none(), "{live3}");
+
+    // The day keeps what `write_overload` has forgotten: all 17, without a class, as SQLite was busy under a request that had its turn.
+    assert!(live0["service"].get("write_refusals").is_none(), "{live0}");
+    let all = json!([{ "reason": "sqlite-busy", "count": 17 }]);
+    assert_eq!(live3["service"]["write_refusals"], json!({ "1h": all, "24h": all }), "{live3}");
+    api.pass(62 * 60_000);
+    let (_, live4) = api.get(&Who::Nobody, "/api/v1/status/live");
+    assert_eq!(live4["service"]["write_refusals"], json!({ "1h": [], "24h": all }), "{live4}");
+    api.pass(24 * 60 * 60_000);
+    let (_, live5) = api.get(&Who::Nobody, "/api/v1/status/live");
+    assert!(live5["service"].get("write_refusals").is_none(), "{live5}");
 }
 
 #[test]

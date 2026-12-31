@@ -529,6 +529,13 @@ export interface NullResultDecayTier {
   centipoints: number;
 }
 
+export interface NullResultDailyCurveTier {
+  /** Cumulative UTC-day centipoints ceiling for this bracket (ascending). */
+  up_to: number;
+  /** Marginal payout multiplier for centipoints earned inside this bracket, in (0, 1]. */
+  multiplier: number;
+}
+
 export interface LowFindingDecayTier {
   /** Exclusive upper bound on prior accepted informational/low findings by the same author on the same anchor target; null = unbounded tail. */
   max_prior: number | null;
@@ -621,6 +628,16 @@ export interface PointsPolicy {
   failed_refutation_daily_cap?: number;
   null_result_accepted: number;
   null_result_daily_cap?: number;
+  /** Optional `YYYY-MM-DD` UTC acceptance-day cutoff from which the points-13 evidence-tiered daily curve applies. */
+  null_result_daily_curve_since?: string;
+  /** Per-person, per-UTC-day cap on prose/source-only null results once `null_result_daily_curve` is active (points-13). */
+  null_result_prose_daily_cap?: number;
+  /** Receipt `method` values qualifying a graveyard null result as evidence-backed (points-13; default `["runner", "proof"]`). */
+  null_result_verified_methods?: EvidenceMethod[];
+  /** Base award multiplier on evidence-backed null results once `null_result_daily_curve` is active (points-13). */
+  null_result_verified_multiplier?: number;
+  /** Diminishing-returns daily payout brackets for null results (points-13). */
+  null_result_daily_curve?: NullResultDailyCurveTier[];
   null_result_target_decay?: NullResultDecayTier[];
   /** Per-author, per-anchor-target saturation decay on accepted informational & low findings (points-9). Optional. */
   low_finding_target_decay?: LowFindingDecayTier[];

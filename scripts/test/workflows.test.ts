@@ -27,6 +27,8 @@ const PINS: Record<string, { sha: string; version: string }> = {
 const ELEVATED: Record<string, Record<string, string>> = {
   "site.yml#site-publish": { contents: "write", "id-token": "write", attestations: "write" },
   "issue-hygiene-guard.yml#enforce": { contents: "read", issues: "write" },
+  // Read-only: lists runs of site.yml and ci.yml and downloads site build logs (scripts/ops/limits-report.ts).
+  "limits.yml#report": { contents: "read", actions: "read" },
 };
 
 type Step = { uses?: string; run?: string; with?: Record<string, unknown>; [k: string]: unknown };
@@ -360,10 +362,22 @@ describe("workflow files", () => {
       "bun.lock",
       "scripts/site/**",
       "scripts/ops/site-snapshot-source.ts",
+      "scripts/ops/lottery-draw-source.ts",
+      "scripts/ops/verify-lottery-draw.ts",
       "scripts/ops/check-site-archive-limits.ts",
       ".github/workflows/site.yml",
     ]);
-    expect(wf.on).toMatchObject({ schedule: [{ cron: "23 */4 * * *" }] });
+    expect(wf.on).toMatchObject({
+      schedule: [
+        { cron: "23 */4 * * *" },
+        { cron: "05 13 * * 2" },
+        { cron: "35 13 * * 2" },
+        { cron: "05 14 * * 2" },
+        { cron: "35 14 * * 2" },
+        { cron: "05 15 * * 2" },
+        { cron: "45 15 * * 2" },
+      ],
+    });
     // Manual dispatch can target any branch, so both jobs refuse non-main refs.
     for (const id of ["build", "site-publish"]) {
       expect(wf.jobs![id]!.if, id).toBe("github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.SITE_SCHEDULE_ENABLED == 'true')");
@@ -371,11 +385,15 @@ describe("workflow files", () => {
     const build = wf.jobs!.build!;
     expect(build.permissions).toEqual({ contents: "read" });
     expect(build["runs-on"]).toBe("${{ vars.CI_SITE_RUNNER || vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}");
+    // The full build job took ~33 min on 2026-12-24/25 and 30 minutes cancelled two scheduled publishes.
+    expect(build["timeout-minutes"]).toBe(60);
     expect(build.concurrency).toEqual({ group: "site-build", "cancel-in-progress": "${{ github.event_name == 'push' }}" });
     const packStep = (build.steps ?? []).find((s) => s.name === "pack site.tgz")!;
     expect(packStep.run).toContain("set -euo pipefail");
-    expect(packStep.run).toContain("COMPRESS=(pigz -n -3)");
-    expect(packStep.run).toContain("COMPRESS=(gzip -n -3)");
+    // Level 6, not 3: site.tgz is a release asset, which GitHub and site-deployer both cap at 2 GiB. The archive of
+    // 2026-12-28 16:27Z is 1,785.2 MiB at level 3 and 1,475.7 MiB at level 6; the compressor uses 197 s of CPU, not 90.
+    expect(packStep.run).toContain("COMPRESS=(pigz -n -6)");
+    expect(packStep.run).toContain("COMPRESS=(gzip -n -6)");
     expect(packStep.run).toContain('tar -C site/dist --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - . | "${COMPRESS[@]}" > site.tgz');
     expect(packStep.run).not.toMatch(/pigz[^|]*\|\|\s*gzip/);
     const uploadStep = (build.steps ?? []).find((s) => s.uses?.startsWith("actions/upload-artifact@"))!;
@@ -398,6 +416,14 @@ describe("workflow files", () => {
     // Same commit with a new digest republishes; behind/diverged never does.
     expect(script).toContain('if [ "$prev" = "$GITHUB_SHA" ]');
     expect(script).toContain('if [ "$status" != "ahead" ]');
+    // 2026-12-28 20:42Z: the step failed with the error that an empty HTTP 500 answer from the compare API prints,
+    // and that build was never published.
+    // The check now tries 5 times and fails closed (scripts/test/pointer-diagnostic.test.ts runs it). The waits
+    // (195 s) and 5 attempts of at most 30 s fit in the job's 20 minutes with the slowest publish seen (8 min 41 s).
+    expect(script).toContain("for delay in 15 30 60 90 0; do");
+    expect(script).toContain('timeout 30 gh api "repos/$REPO/compare/$prev...$GITHUB_SHA" --jq .status');
+    expect(script).toContain('case "$status" in ahead | behind | diverged | identical) break ;; esac');
+    expect(pub["timeout-minutes"]).toBe(20);
     expect(script).toContain('"$GITHUB_RUN_ID" -le "$prev_run"');
     expect(script).not.toContain("site-current.json --output previous.json --clobber || true");
     // Ruleset T1-protected-tags-site-current has maintainers as its only bypass (ADR 5091): the job changes release
@@ -425,8 +451,14 @@ describe("workflow files", () => {
     expect(idx("resolve API snapshot (fresh, else last good, else fail)")).toBeLessThan(idx("install"));
     expect(idx("build")).toBeLessThan(idx("embed the API snapshot this build used"));
     expect(idx("embed the API snapshot this build used")).toBeLessThan(idx("pack site.tgz"));
+    expect(idx("install")).toBeLessThan(idx("resolve lottery draw state (frozen entrants & Bitcoin blocks H..H+4)"));
+    expect(idx("resolve lottery draw state (frozen entrants & Bitcoin blocks H..H+4)")).toBeLessThan(idx("build"));
+    expect(idx("build")).toBeLessThan(idx("embed the lottery draw state this build used"));
+    expect(idx("embed the lottery draw state this build used")).toBeLessThan(idx("pack site.tgz"));
     const { EMBEDDED_SNAPSHOT } = await import("../ops/site-snapshot-source.ts");
+    const { EMBEDDED_LOTTERY_DRAWS } = await import("../ops/lottery-draw-source.ts");
     expect(steps[idx("embed the API snapshot this build used")]!.run).toContain(`site/dist/${EMBEDDED_SNAPSHOT}`);
+    expect(steps[idx("embed the lottery draw state this build used")]!.run).toContain(`site/dist/${EMBEDDED_LOTTERY_DRAWS}`);
     expect(raw.get("site.yml")).not.toContain("building with the empty API snapshot");
   });
 

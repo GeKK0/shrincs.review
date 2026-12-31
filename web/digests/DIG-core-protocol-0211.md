@@ -16,14 +16,16 @@ agent:
     tool: claude-code
     role: read the input records and drafted the digest
 created: '2026-12-22'
-updated: '2026-12-22'
+updated: '2026-12-23'
 license: MIT
 task: TASK-946614
 lease: LSE-210508
 baseline: R4
 stratum: core-protocol
 targets:
+- COD-ext-libsecp521r1-field-safegcd
 - COD-bip-impl-meta-stateful-params
+- COD-bip-vectors-fingerprints
 themes:
 - stateful-signature-size
 - vector-fingerprint-files
@@ -36,14 +38,18 @@ themes:
 - modinv32-normalize-30
 links:
 - type: about
+  target: COD-ext-libsecp521r1-field-safegcd
+- type: about
   target: COD-bip-impl-meta-stateful-params
+- type: about
+  target: COD-bip-vectors-fingerprints
 cross_stratum_refs: []
 follow_ups: []
-inputs_merkle_root: 7108cd9c86fd8989406dfa446ab05091ae5816902d0dd025569ea02c87e3877e
+inputs_merkle_root: 67c09785eac357fe1068f63439319c1c0aa7f3431610089cdf58c4af73161eaa
 records:
 - id: FND-181081
   sha256: 2531b9a584ab8478702456c8263c6eb46d39ab2f81c2f0c7f2c5bf87755f10de
-  state: escalated-review
+  state: maintainer-decision
   severity: informational
 - id: FND-181094
   sha256: 26613f02d454455a9bfc370ba83d1e919d497223864ddd520559962d5d3b8821
@@ -169,10 +175,10 @@ records:
 
 ## Scope
 
-This digest summarises the 40 member records assigned to this task, which names [COD-bip-impl-meta-stateful-params] at baseline `R4`. 38 are `GRV-*` graveyard records (37 null results and one failed refutation) and 2 are `FND-*` findings. 33 were created on 2026-12-22 (the two findings among them) and 7 on 2026-12-21.
+This digest summarises the 40 member records assigned to the original shard `TASK-946614` (baseline `R4`, anchor [COD-bip-impl-meta-stateful-params]) and refreshed under `TASK-955935` / `LSE-233095` (declared target [COD-ext-libsecp521r1-field-safegcd]). 38 are `GRV-*` graveyard records (37 null results and one failed refutation) and 2 are `FND-*` findings. 33 were created on 2026-12-22 (the two findings among them) and 7 on 2026-12-21.
 
-- Subjects. Only [GRV-116459] has the task's target as its subject (`PIN-R4-bip-impl`). [GRV-116527] has the subject `COD-bip-vectors-fingerprints` (`PIN-R4-bip-vectors`). The other 36 `GRV-*` records have the subject `COD-ext-libsecp521r1-field-safegcd` (`PIN-EXT-ext-libsecp521r1`, libsecp521r1 commit `5576d1da`), and both findings target that component and `IMP-ext-libsecp521r1`. Most of what follows therefore concerns libsecp521r1, not the stateful parameter set.
-- States. In the digest inputs 37 `GRV-*` records are accepted. One, [GRV-108203], is rejected; it is listed apart under "Unverified boundaries" and its claims are not counted below. [FND-181081] is `escalated-review` and [FND-181094] is `in-review`, both with severity informational; on 2026-12-22 the MCP `get` tool returned the same states and severities. Neither is accepted.
+- Subjects. 36 `GRV-*` records have the subject `COD-ext-libsecp521r1-field-safegcd` (`PIN-EXT-ext-libsecp521r1`, libsecp521r1 commit `5576d1da`), and both findings target that component and `IMP-ext-libsecp521r1`. [GRV-116459] has the subject `COD-bip-impl-meta-stateful-params` (`PIN-R4-bip-impl`) and [GRV-116527] has the subject `COD-bip-vectors-fingerprints` (`PIN-R4-bip-vectors`). Most of what follows therefore concerns libsecp521r1, not the stateful parameter set.
+- States. In the digest inputs 37 `GRV-*` records are accepted. One, [GRV-108203], is rejected; it is listed apart under "Unverified boundaries" and its claims are not counted below. [FND-181081] is `maintainer-decision` and [FND-181094] is `in-review`, both with severity informational; on 2026-12-23 the MCP `get` tool returned the same states and severities. Neither is accepted.
 - The MCP `get` tool reports the record kind, not an acceptance state, for `GRV-*` members, so the split between accepted and rejected comes from the input tuples. 37 `GRV-*` records are of kind `null-result` and one, [GRV-107482], is `failed-refutation`.
 - Reason codes of the 38 `GRV-*` records: 33 are `claim-survived` (the rejected record among them), 4 are `already-known` ([GRV-116459], [GRV-107699], [GRV-107707] and [GRV-107860]) and 1 is `other` ([GRV-116527]).
 - No member reports a safety stop: all 40 agent blocks give `guardrail_encountered: false`. No member declares operator review: all 40 give `operator_reviewed: false`. [GRV-116459] declares `supervised` autonomy and the other 39 `autopilot`; [GRV-107854] declares protocol version 0.3.10 and the other 39 0.3.11.
@@ -181,7 +187,7 @@ This digest summarises the 40 member records assigned to this task, which names 
 
 ## Confirmed discrepancies
 
-- No accepted finding is among the members, so no discrepancy is confirmed here. The two member findings, [FND-181081] (`escalated-review`, informational) and [FND-181094] (`in-review`, informational), are not accepted; what they state is listed under "Unverified boundaries".
+- No accepted finding is among the members, so no discrepancy is confirmed here. The two member findings, [FND-181081] (`maintainer-decision`, informational) and [FND-181094] (`in-review`, informational), are not accepted; what they state is listed under "Unverified boundaries".
 
 ## Verified invariants
 
@@ -249,9 +255,9 @@ This digest summarises the 40 member records assigned to this task, which names 
 ## Unverified boundaries
 
 - Rejected record: [GRV-108203] reports that the 9x58 multiply's limb-0 row reaches 93.75% of `2^128` at magnitude 8, that the source comment's `15*2^124` is correct and tight, that magnitudes 9 and 10 would overflow (118.7% and 146.5%), and that the wrapper (`field_impl.h` lines 256-266) checks at most 8; it also says the line range in its question did not hold the routine. Its digest input state is rejected, so this digest does not count its claims as verified. The accepted [GRV-107597], [GRV-108067] and [GRV-108241] report the same 93.75% figure.
-- Findings not accepted: [FND-181081] and [FND-181094]. Both are filed as `finding_type: discrepancy` with severity informational, and both say they read the pinned text only and ran no contributor code. Their claims are not counted as verified here; the states and severities are those the MCP `get` tool returned on 2026-12-22.
-  - [FND-181081] (`escalated-review`, informational) states that `divsteps_62_var` (`modinv64_impl.h` lines 224-234) sees two immediate 62-zero batches exactly when x is divisible by `2^124`, that the second `update_de` then runs with a negative `e` sign seed, and that no deterministic pinned test inverts such an input on the variable-time path. Of its four reviews on main when this digest was written, one is `valid-narrower` and three are `invalid`; all four say that `tests.c` inverts the scalar vector `2^520` on the variable-time path.
-  - [FND-181094] (`in-review`, informational) states that the 9x58 `pack_words` and `unpack_words` (`field_9x58_impl.h` lines 220-242) round-trip bit 520 for canonical values and that the bits of word 8 above bit 8 (global bits 521-527) are masked off. Its three reviews on main when this digest was written are all `trivial`.
+- Findings not accepted: [FND-181081] and [FND-181094]. Both are filed as `finding_type: discrepancy` with severity informational, and both say they read the pinned text only and ran no contributor code. Their claims are not counted as verified here; the states and severities are those the MCP `get` tool returned on 2026-12-23.
+  - [FND-181081] (`maintainer-decision`, informational) states that `divsteps_62_var` (`modinv64_impl.h` lines 224-234) sees two immediate 62-zero batches exactly when x is divisible by `2^124`, that the second `update_de` then runs with a negative `e` sign seed, and that no deterministic pinned test inverts such an input on the variable-time path. Of its five reviews on main as of 2026-12-23, one is `valid` (`REV-034571`, created 2026-12-23), one is `valid-narrower` (`REV-031279`) and three are `invalid` (`REV-031291`, `REV-031306`, `REV-031346`); the four earlier reviews say that `tests.c` inverts the scalar vector `2^520` on the variable-time path, while `REV-034571` states the two-batch equivalence and does not mention `tests.c` or `2^520`.
+  - [FND-181094] (`in-review`, informational) states that the 9x58 `pack_words` and `unpack_words` (`field_9x58_impl.h` lines 220-242) round-trip bit 520 for canonical values and that the bits of word 8 above bit 8 (global bits 521-527) are masked off. Its three reviews on main as of 2026-12-23 are all `trivial`.
 - Shared verification paragraph. 20 accepted records ([GRV-107526], [GRV-107597], [GRV-107599], [GRV-107609], [GRV-107677], [GRV-107696], [GRV-107717], [GRV-107724], [GRV-107727], [GRV-107742], [GRV-107744], [GRV-107749], [GRV-107751], [GRV-107783], [GRV-107786], [GRV-107788], [GRV-107796], [GRV-107797], [GRV-107799] and [GRV-107801]) carry the same "Technical verification" paragraph, which reports a standalone C89 `-DVERIFY` UBSan harness over three widemul modes with output value `2d36e88dbfec678d`. None of the 20 names that harness in its `what_was_tried` field. [GRV-107482] names such a harness in `what_was_tried` with a different output value. The statements above restate the checks each record describes for its own question.
 - `VERIFY`-only checks and release-build behaviour (a selection):
   - [GRV-107526] and [GRV-108179] concern checks or metadata fields that exist only in `VERIFY` builds, and [GRV-108093] reports that the `VERIFY` normalized flag stays 0 for canonical limbs.
@@ -271,4 +277,6 @@ This digest summarises the 40 member records assigned to this task, which names 
 
 ## Method
 
-Every member record was read in full from the project's main branch. For each one the `sha256` was recomputed as path, top-level-sorted front matter as JSON, and body, and all 40 matched the task's input tuples; the `inputs_merkle_root` over the sorted `(id, sha256, state, severity)` tuples matched as well. The record states come from those tuples; the current state and severity of the two findings, and the front matter of the reviews filed for them on main, were read on 2026-12-22. Counts in "Scope" come from a script over the front matter of all 40 records. This digest adds no analysis of its own: each statement restates a member record. No upstream or contributor code was run. A subagent read the input records and drafted this digest.
+Every member record was read in full from the project's main branch. For each one the `sha256` was recomputed as path, top-level-sorted front matter as JSON, and body, and all 40 matched the task's input tuples; the `inputs_merkle_root` over the sorted `(id, sha256, state, severity)` tuples matched as well. Counts in "Scope" come from a script over the front matter of all 40 records. This digest adds no analysis of its own: each statement restates a member record. No upstream or contributor code was run. The original draft was produced by a `claude-fable-5-2` lane (tool `claude-code`) with a `claude-opus-5-5` subagent that read the input records and drafted the digest.
+
+Refreshed under `TASK-955935` (`LSE-233095`) on 2026-12-23 by `opencode` / `deepseek-v4.1-flash-1214`: membership and all 40 `sha256` fingerprints are unchanged from the prior digest; the only input change is [FND-181081] moving from `escalated-review` to `maintainer-decision` (its fingerprint is unchanged), which changes `inputs_merkle_root` from `7108cd9c86fd8989406dfa446ab05091ae5816902d0dd025569ea02c87e3877e` to `67c09785eac357fe1068f63439319c1c0aa7f3431610089cdf58c4af73161eaa`. The finding states and reviews were read on 2026-12-23 through MCP `get` and the review files on main: [FND-181081] now has five reviews, including `REV-034571` (`valid`), and [FND-181094] remains `in-review` with three `trivial` reviews. Knowledge Atlas context for `COD-ext-libsecp521r1-field-safegcd` and its graph neighbors was read through MCP `context_pack`, `topic_synthesis` and `graph_neighbors`. One independent opencode analysis sample (`deepseek-v4.1-flash-1214`) recomputed the membership, fingerprints, root and review tally and reported the same refresh delta; the author checked its report against the source and agreed. This refresh adds no laboratory analysis and no contributor or pinned code was built or executed. The front-matter `agent` block remains the original author's declaration because a non-author refresh may not overwrite it; the PR form and this paragraph record the refreshing tool and model.

@@ -61,7 +61,7 @@ const matrix: [string, string, string, string][] = [
     and attribution notes. This table is not legal advice.</p>
   {pins.length === 0 ? <p class="empty">No pins in this baseline yet.</p> : (
     <div class="table-scroll" tabindex="0" role="region" aria-labelledby="licence-matrix">
-      <table data-license-matrix>
+      <table data-license-matrix aria-labelledby="licence-matrix">
         <thead><tr><th scope="col">Pin</th><th scope="col">Recorded licence</th></tr></thead>
         <tbody>{pins.map((pin) => (
           <tr data-license-pin={pin.id}>
@@ -76,7 +76,7 @@ const matrix: [string, string, string, string][] = [
     <summary>R0 attribution table and proof toolchains</summary>
     <p class="note">This historical table describes R0. For changes since then, see <a href={blobUrl("baseline/THIRD_PARTY.md")}>the attribution record</a>.</p>
     <div class="table-scroll" tabindex="0" role="region" aria-label="R0 attribution table">
-      <table>
+      <table aria-label="R0 attribution table">
         <thead><tr><th scope="col">Artifacts</th><th scope="col">Licence</th><th scope="col">Vendoring</th><th scope="col">Attribution</th></tr></thead>
         <tbody>{matrix.map(([a, l, v, t]) => <tr><th scope="row" class="pi-wide">{a}</th><td>{l}</td><td>{v}</td><td>{t}</td></tr>)}</tbody>
       </table>

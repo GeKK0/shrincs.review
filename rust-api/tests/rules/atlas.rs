@@ -40,8 +40,10 @@ pub fn compare(first: &Value, c: &Value) -> Found {
     let outcomes: Option<Vec<FindingOutcome>> = c.get("outcomes").map(|o| serde_json::from_value(o.clone()).unwrap());
     let statuses: Option<&Object> = c.get("nodeStatuses").and_then(Value::as_object);
     let live: Option<HashMap<String, String>> = c.get("live").map(|l| serde_json::from_value::<Vec<(String, String)>>(l.clone()).unwrap().into_iter().collect());
+    // Made like one without the states: what both share must change nothing.
+    let other = build_knowledge_atlas(&repo, BuildAtlasOptions { policy: Some(Arc::new(policy.clone())), ..Default::default() }).unwrap();
     let a = build_knowledge_atlas(&repo, BuildAtlasOptions {
-        policy: Some(Arc::new(policy.clone())), outcomes: outcomes.as_deref(), node_statuses: statuses, live_task_states: live.as_ref(), compute_all_shas: c["computeAllShas"] == true, ..Default::default()
+        like: Some(&other), policy: Some(Arc::new(policy.clone())), outcomes: outcomes.as_deref(), node_statuses: statuses, live_task_states: live.as_ref(), compute_all_shas: c["computeAllShas"] == true, ..Default::default()
     }).unwrap();
     let list = |k: &str| c[k].as_array().unwrap().iter();
     let strings = |v: &Value| -> Vec<String> { serde_json::from_value(v.clone()).unwrap() };
@@ -49,6 +51,7 @@ pub fn compare(first: &Value, c: &Value) -> Found {
         let (targets, pins) = (strings(&l["targets"]), strings(&l["pins"]));
         build_lease_knowledge_context(&ctx, atlas, &LeaseKnowledgeInput {
             task_id: l["taskId"].as_str().unwrap(), targets: &targets, pins: &pins, subject: l["subject"].as_str(), site_origin: "https://x", independent: l["independent"] == true, built_at: l["builtAt"].as_str(),
+            ..Default::default()
         }, "b0unda4z").unwrap()
     }).collect() };
     let (leases, no_atlas) = (contexts(Some(&a)), contexts(None));

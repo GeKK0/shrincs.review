@@ -357,6 +357,11 @@ export function graveyardOf(subject: string): DerivedGraveyardEntry[] {
 
 // ---------------------------------------------------------------- findings (repo + intake)
 
+export interface FindingMisalignmentOrigin extends MisalignmentOrigin {
+  /** True when synthesized from a graveyard record's `promoted_to_finding` link rather than explicit finding frontmatter `misalignment_origin`. */
+  inferred_from_graveyard?: boolean;
+}
+
 export interface FindingRow {
   id: string;
   title: string;
@@ -369,13 +374,13 @@ export interface FindingRow {
   created: string;
   source: "repo" | "intake";
   support: number;
-  misalignment_origin?: MisalignmentOrigin | null;
+  misalignment_origin?: FindingMisalignmentOrigin | null;
   bundle?: FindingBundle;
   outcome?: FindingOutcome;
   intake?: SnapshotIntake;
 }
 
-const promotedGraveyardByFinding = new Map<string, MisalignmentOrigin>();
+const promotedGraveyardByFinding = new Map<string, FindingMisalignmentOrigin>();
 for (const g of repo.graveyard) {
   const targetFnd = g.data.promoted_to_finding;
   if (typeof targetFnd === "string" && /^FND-\d{6,}$/.test(targetFnd) && !promotedGraveyardByFinding.has(targetFnd)) {
@@ -386,6 +391,7 @@ for (const g of repo.graveyard) {
       liar_model: model,
       liar_company: normalizeModelCompany(model),
       original_authors: Array.isArray(g.data.authors) ? g.data.authors : undefined,
+      inferred_from_graveyard: true,
     });
   }
 }
@@ -398,7 +404,9 @@ export const findings: FindingRow[] = [
   ...safeRepoFindings.map((b): FindingRow => {
     const f = b.finding.data;
     const o = outcomes.get(f.id)!;
-    const misalignment_origin = f.misalignment_origin ?? promotedGraveyardByFinding.get(f.id) ?? null;
+    const misalignment_origin: FindingMisalignmentOrigin | null = f.misalignment_origin
+      ? { ...f.misalignment_origin, inferred_from_graveyard: false }
+      : (promotedGraveyardByFinding.get(f.id) ?? null);
     return {
       id: f.id, title: f.title, finding_type: f.finding_type, state: o.state, claimed: f.claimed_severity, verified: o.verified_severity,
       targets: f.targets ?? [], authors: f.authors ?? [], created: String(f.created ?? ""), source: "repo", support: o.support,

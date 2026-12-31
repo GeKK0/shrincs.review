@@ -1,6 +1,7 @@
-//! The one AWS call the API makes: invoking a Lambda function. The API host uses it for `broker-reporter` (tokens) and for the
-//! automatic reviewer. TypeScript uses `@aws-sdk/client-lambda` for this; the requests are the same but for headers that only
-//! describe the SDK.
+//! The AWS calls the API makes: invoking a Lambda function, and reading one object of S3. The API host uses the first for
+//! `broker-reporter` (tokens) and for the automatic reviewer. TypeScript uses `@aws-sdk/client-lambda` for this; the requests are
+//! the same but for headers that only describe the SDK. The second reads the site's stylesheet manifest for `/node/` pages
+//! (node_ssr.rs); TypeScript has no counterpart.
 //!
 //! Credentials are the ones the configuration names: fixed keys, or the instance role from a metadata service whose address is
 //! set. Nothing looks for them in `~/.aws`, and no address has a default (http_client.rs).
@@ -179,6 +180,45 @@ impl Lambda {
     }
 }
 
+/// One object of S3, read with the same credentials as Lambda. On the API host the bucket's name is under `.s3.<region>.amazonaws.com`,
+/// which NO_PROXY names, so the request goes to the gateway endpoint of the VPC and not to the egress proxy.
+pub struct S3Object {
+    /// https://<bucket>.s3.<region>.amazonaws.com
+    pub base: Base,
+    /// Without a leading "/", of the characters `A-Za-z0-9._/-` only, so that it needs no encoding.
+    pub key: String,
+    pub region: String,
+    pub keys: KeySource,
+}
+
+impl S3Object {
+    /// GetObject. With `etag`, an object that has not changed answers 304 and no body. A 400 or 403 makes the next call ask the
+    /// metadata service again, as `Lambda` does for keys that AWS refused. The error is a short code for the logs.
+    pub async fn get(&self, http: &Http, etag: Option<&str>) -> Result<reqwest::Response, &'static str> {
+        let keys = self.keys.get(http).await.map_err(|()| "credentials")?;
+        let path = format!("/{}", self.key);
+        let iso = js::iso(system_now());
+        let at = format!("{}Z", iso[..19].replace(['-', ':'], ""));
+        let empty = hex(&Sha256::digest(b""));
+        let mut headers = vec![("host", self.base.host()), ("x-amz-content-sha256", empty.clone()), ("x-amz-date", at.clone())];
+        headers.extend(keys.session.clone().map(|s| ("x-amz-security-token", s)));
+        // S3 wants the path as it is sent, not encoded once more.
+        let signed = Signed { method: "GET", path: path.clone(), query: "", headers: &headers, payload_sha256: &empty };
+        let mut request = http.request(Method::GET, &self.base.at(&path)).header("authorization", sign(&signed, &keys, &self.region, "s3", &at));
+        for (k, v) in headers.iter().filter(|h| h.0 != "host") {
+            request = request.header(*k, v);
+        }
+        if let Some(etag) = etag {
+            request = request.header("if-none-match", etag);
+        }
+        let response = send(request).await.map_err(|f| match f { Fault::Timeout => "timeout", Fault::Redirect => "redirect", Fault::Transport(_) | Fault::Body => "unreachable" })?;
+        if matches!(response.status().as_u16(), 400 | 403) {
+            self.keys.invalidate(&keys);
+        }
+        Ok(response)
+    }
+}
+
 /// How the SDK reads a refusal: the name from the header or the body, without a namespace or an address behind it.
 fn service_error(status: u16, header: Option<String>, body: &[u8]) -> InvokeError {
     let metadata = json!({ "httpStatusCode": status, "attempts": 1 });
@@ -208,6 +248,20 @@ mod tests {
         let headers = [("content-type", "application/x-www-form-urlencoded; charset=utf-8".to_owned()), ("host", "iam.amazonaws.com".into()), ("x-amz-date", "20150830T123600Z".into())];
         let r = Signed { method: "GET", path: "/".into(), query: "Action=ListUsers&Version=2010-05-08", headers: &headers, payload_sha256: &hex(&Sha256::digest("")) };
         assert!(sign(&r, &keys, "us-east-1", "iam", "20150830T123600Z").ends_with("Signature=5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"));
+    }
+
+    /// The GetObject example of the S3 documentation ("GET Object", 2013-05-24), with its published example keys: the path is not
+    /// encoded twice.
+    #[test]
+    fn documented_s3_signature() {
+        let keys = Keys { id: "AKIAIOSFODNN7EXAMPLE".into(), secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(), session: None };
+        let empty = hex(&Sha256::digest(""));
+        let headers = [("host", "examplebucket.s3.amazonaws.com".to_owned()), ("range", "bytes=0-9".into()), ("x-amz-content-sha256", empty.clone()), ("x-amz-date", "20130524T000000Z".into())];
+        let r = Signed { method: "GET", path: "/test.txt".into(), query: "", headers: &headers, payload_sha256: &empty };
+        assert_eq!(
+            sign(&r, &keys, "us-east-1", "s3", "20130524T000000Z"),
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+        );
     }
 
     /// What `@aws-sdk/client-lambda` 3.1188.0 throws under Bun 1.4.5 for the same answers.

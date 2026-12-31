@@ -1,8 +1,26 @@
 import { describe, expect, it } from "vitest";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
-import { DEFAULT_RESYNC_COOLDOWN_MS, HEALTHZ_ATTEMPTS, HEALTHZ_RETRY_DELAY_MS, MAX_ISSUE_PAGES, ReconcilerRunError, failedDeliveries, parseCheckpoint, reconcile, reconcileOnce } from "../reconciler/handler.ts";
-import { REQUIRED_ENV, configFromEnv } from "../reconciler/main.ts";
-import { RedeliveryRefusedError, type HookDelivery, type ReconcilerDeps } from "../reconciler/ports.ts";
+import {
+  DEFAULT_MAX_ISSUE_PAGES,
+  DEFAULT_MAX_MISSING_GATE_PAGES,
+  DEFAULT_MAX_MISSING_GATE_PER_RUN,
+  DEFAULT_MISSING_GATE_COOLDOWN_MS,
+  DEFAULT_MISSING_GATE_GRACE_MS,
+  DEFAULT_RESYNC_COOLDOWN_MS,
+  HEALTHZ_ATTEMPTS,
+  HEALTHZ_RETRY_DELAY_MS,
+  MAX_ISSUE_PAGES,
+  POST_RECOVERY_RESYNC_COOLDOWN_MS,
+  ReconcilerRunError,
+  failedDeliveries,
+  parseCheckpoint,
+  reconcile,
+  reconcileOnce,
+} from "../reconciler/handler.ts";
+import { REQUIRED_ENV, configFromEnv, isUnsupportedBrokerActionError, makeReconcilerHandler } from "../reconciler/main.ts";
+import { makeLogger } from "../lib/env.ts";
+import { FunctionError } from "../lib/ports.ts";
+import { RedeliveryRefusedError, type HookDelivery, type MissingGatePull, type ReconcilerDeps } from "../reconciler/ports.ts";
 import { Clock } from "./dispatcher-fakes.ts";
 
 const d = (id: number, guid: string, status: number, at: string): HookDelivery => ({ id: String(id), guid, delivered_at: at, redelivery: false, status_code: status, event: "pull_request", action: "opened" });
@@ -231,7 +249,7 @@ describe("reconciler", () => {
     expect(warns).toContain("reconciler.deliveries-truncated");
   });
 
-  it("stops listIssues pagination at MAX_ISSUE_PAGES to avoid an infinite loop on broker page clamping", async () => {
+  it("stops listIssues pagination at DEFAULT_MAX_ISSUE_PAGES and clamps per-label pages at MAX_ISSUE_PAGES", async () => {
     const { deps } = setup([], { reachable: true, pageSize: 2 });
     const seen: { label: string; page: number }[] = [];
     const warns: string[] = [];
@@ -242,9 +260,10 @@ describe("reconciler", () => {
       return [{ number: 1000 + page }, { number: 2000 + page }];
     };
     const r = await reconcile(deps);
-    expect(seen).toHaveLength(MAX_ISSUE_PAGES);
-    expect(seen.filter((s) => s.label === "hygiene:lease-unverified").map((s) => s.page)).toEqual([1, 2, 3, 4, 5]);
-    expect(seen.filter((s) => s.label === "hygiene:author-unverified").map((s) => s.page)).toEqual([1, 2, 3, 4, 5]);
+    const expectedPages = Array.from({ length: MAX_ISSUE_PAGES }, (_, i) => i + 1);
+    expect(seen).toHaveLength(DEFAULT_MAX_ISSUE_PAGES);
+    expect(seen.filter((s) => s.label === "hygiene:lease-unverified").map((s) => s.page)).toEqual(expectedPages);
+    expect(seen.filter((s) => s.label === "hygiene:author-unverified").map((s) => s.page)).toEqual(expectedPages);
     expect(r.resynced).toEqual([]);
     expect(r.truncated).toBe(true);
     expect(warns).toContain("reconciler.resync-pages-capped");
@@ -307,7 +326,7 @@ describe("reconciler", () => {
     const r1 = await reconcile(deps);
     expect(r1.resynced).toEqual([1, 2]);
     expect(r1.truncated).toBe(true);
-    // 15 minutes later (< 30m cooldown): PRs 1 & 2 are skipped, so PRs 3 & 4 get their turn.
+    // 15 minutes later (< 30m steady-state cooldown): PRs 1 & 2 are skipped, so PRs 3 & 4 get their turn.
     clock.advance(15 * 60_000);
     const r2 = await reconcile(deps);
     expect(r2.resynced).toEqual([3, 4]);
@@ -316,6 +335,23 @@ describe("reconciler", () => {
     clock.advance(DEFAULT_RESYNC_COOLDOWN_MS);
     const r3 = await reconcile(deps);
     expect(r3.resynced).toEqual([1, 2]);
+  });
+
+  it("shortens the initial retry cooldown to POST_RECOVERY_RESYNC_COOLDOWN_MS after a Task API outage", async () => {
+    const issues = [{ number: 1, pull_request: {} }];
+    let reachable = true;
+    const { deps, clock } = setup([], { issues });
+    deps.taskApiReachable = async () => reachable;
+    // Initial steady-state resync at t=0.
+    expect((await reconcile(deps)).resynced).toEqual([1]);
+    // Task API goes down at t=5m, recording api_was_down in checkpoint.
+    clock.advance(5 * 60_000);
+    reachable = false;
+    expect((await reconcile(deps)).api_reachable).toBe(false);
+    // Task API recovers at t=10m (< 30m steady-state cooldown, == 10m post-recovery cooldown): PR 1 retries immediately!
+    clock.advance(5 * 60_000);
+    reachable = true;
+    expect((await reconcile(deps)).resynced).toEqual([1]);
   });
 
   it("gives every held PR a turn before any PR is asked a second time (issue 13252)", async () => {
@@ -351,18 +387,175 @@ describe("reconciler", () => {
     expect((await reconcile(deps)).resynced).toEqual([3, 1]);
   });
 
-  it("main parses configuration with raised throughput defaults (maxResyncPerRun 150, maxRedeliveriesPerRun 200)", async () => {
+  it("main parses configuration with raised hold-recovery and missing-gate backfill defaults", async () => {
     const env = Object.fromEntries(REQUIRED_ENV.map((k) => [k, "x"]));
     expect(configFromEnv(env)).toMatchObject({
       lookbackHours: 24,
       maxRedeliveriesPerRun: 200,
-      maxResyncPerRun: 150,
+      maxResyncPerRun: 400,
+      maxIssuePages: DEFAULT_MAX_ISSUE_PAGES,
+      resyncCooldownMs: POST_RECOVERY_RESYNC_COOLDOWN_MS,
+      maxMissingGatePerRun: DEFAULT_MAX_MISSING_GATE_PER_RUN,
+      maxMissingGatePages: DEFAULT_MAX_MISSING_GATE_PAGES,
+      missingGateGraceMs: DEFAULT_MISSING_GATE_GRACE_MS,
+      missingGateCooldownMs: DEFAULT_MISSING_GATE_COOLDOWN_MS,
       checkpointKey: "reconciler/checkpoint.json",
+      missingGateBackfillEnabled: false,
     });
-    expect(configFromEnv({ ...env, MAX_RESYNC_PER_RUN: "25", MAX_REDELIVERIES_PER_RUN: "50" })).toMatchObject({
+    expect(configFromEnv({ ...env, MAX_RESYNC_PER_RUN: "25", MAX_REDELIVERIES_PER_RUN: "50", MAX_ISSUE_PAGES: "12", RESYNC_COOLDOWN_MS: "300000", ENABLE_MISSING_GATE_BACKFILL: "true" })).toMatchObject({
       maxRedeliveriesPerRun: 50,
       maxResyncPerRun: 25,
+      maxIssuePages: 12,
+      resyncCooldownMs: 300_000,
+      missingGateBackfillEnabled: true,
     });
+  });
+
+  it("backfills aged open non-draft PRs with zero shrincs-gate runs using checkpointed per-(PR, SHA) cooldowns and bounded concurrency", async () => {
+    const { deps, calls, clock, stored } = setup([]);
+    const oldAt = new Date(clock.now().getTime() - DEFAULT_MISSING_GATE_GRACE_MS - 60_000).toISOString();
+    const freshAt = new Date(clock.now().getTime() - 60_000).toISOString();
+    const pulls: MissingGatePull[] = [
+      { number: 101, head_sha: "a".repeat(40), base_ref: "main", head_ref: "t/TASK-1/1", updated_at: oldAt, gate_run_count: 0 },
+      { number: 102, head_sha: "b".repeat(40), base_ref: "main", head_ref: "t/TASK-1/2", updated_at: oldAt, gate_run_count: 0, draft: true },
+      { number: 103, head_sha: "c".repeat(40), base_ref: "main", head_ref: "t/TASK-1/3", updated_at: freshAt, gate_run_count: 0 },
+      { number: 104, head_sha: "d".repeat(40), base_ref: "main", head_ref: "t/TASK-1/4", updated_at: oldAt, gate_run_count: 1 },
+      { number: 105, head_sha: "e".repeat(40), base_ref: "main", head_ref: "t/TASK-1/5", updated_at: oldAt, gate_run_count: 0 },
+      { number: 106, head_sha: "f".repeat(40), base_ref: "main", head_ref: "t/TASK-1/6", updated_at: oldAt, gate_run_count: 0 },
+    ];
+    deps.config.maxMissingGatePerRun = 2;
+    deps.config.missingGateConcurrency = 2;
+    let active = 0;
+    let peak = 0;
+    deps.broker.listOpenPullsForGateBackfill = async ({ page }) => ({
+      pulls: page === 1 ? pulls : [],
+      has_more: false,
+    });
+    deps.invokeHygiene = async (ev) => {
+      active++;
+      peak = Math.max(peak, active);
+      await Promise.resolve();
+      calls.hygiene.push(ev);
+      active--;
+    };
+
+    // Run 1: PRs 101 and 105 dispatched (draft 102, fresh 103, already-gated 104 skipped; 106 deferred by maxMissingGatePerRun=2).
+    const r1 = await reconcile(deps);
+    expect(r1.missing_gate_backfilled.sort((a, b) => a - b)).toEqual([101, 105]);
+    expect(r1.truncated).toBe(true);
+    expect(peak).toBeLessThanOrEqual(2);
+    expect(calls.hygiene[0]).toMatchObject({ kind: "pull_request.synchronize", pr: { number: 101, head_sha: "a".repeat(40), state: "open" } });
+    expect(Object.keys(parseCheckpoint(stored()).missing_gate_backfilled ?? {}).sort()).toEqual([
+      `101:${"a".repeat(40)}`,
+      `105:${"e".repeat(40)}`,
+    ]);
+
+    // Run 2 (5m later, still in 15m cooldown): 101 & 105 stay cooled down; deferred 106 and now-aged 103 (6m >= 5m grace) get dispatched.
+    clock.advance(5 * 60_000);
+    const r2 = await reconcile(deps);
+    expect(r2.missing_gate_backfilled.sort((a, b) => a - b)).toEqual([103, 106]);
+    expect(r2.truncated).toBe(false);
+
+    // Pushing a new commit to PR 101 bypasses the old SHA's cooldown immediately.
+    pulls[0] = { ...pulls[0]!, head_sha: "9".repeat(40) };
+    const r3 = await reconcile(deps);
+    expect(r3.missing_gate_backfilled).toEqual([101]);
+  });
+
+  it("isolates failed missing-gate backfill invokes and degrades cleanly on FunctionError when an older broker lacks list-missing-gate-prs", async () => {
+    const { deps } = setup([]);
+    const oldAt = "2026-12-10T11:00:00Z";
+    deps.broker.listOpenPullsForGateBackfill = async () => ({
+      pulls: [
+        { number: 201, head_sha: "1".repeat(40), updated_at: oldAt, gate_run_count: 0 },
+        { number: 202, head_sha: "2".repeat(40), updated_at: oldAt, gate_run_count: 0 },
+      ],
+      has_more: false,
+    });
+    deps.invokeHygiene = async (ev) => {
+      if (ev.pr?.number === 201) throw new Error("lambda throttled");
+    };
+    const r = await reconcileOnce(deps);
+    expect(r.missing_gate_backfilled).toEqual([202]);
+    expect(r.errors).toEqual(["missing-gate pr 201: Error: lambda throttled"]);
+
+    const fnErr = new FunctionError("broker-reconciler", "Unhandled", {
+      errorType: "Error",
+      errorMessage: "BrokerRequestError: reconciler broker supports only list-deliveries, redeliver, list-lease-unverified and list-author-unverified",
+    });
+    expect(isUnsupportedBrokerActionError(fnErr)).toBe(true);
+    expect(isUnsupportedBrokerActionError(new FunctionError("broker-reconciler", "Unhandled", { errorType: "Error", errorMessage: "timeout" }))).toBe(false);
+
+    // Older broker-reconciler rejecting `list-missing-gate-prs` wrapped in AWS Lambda FunctionError logs a warning and succeeds.
+    const env = {
+      AWS_REGION: "us-east-1",
+      CONTENT_REPO: "shrincsnet/shrincs.review",
+      TASK_API_BASE: "https://api.example.test",
+      INTERNAL_HMAC_SECRET_ARN: "arn:aws:secretsmanager:us-east-1:1:secret:x",
+      BROKER_FUNCTION_NAME: "broker-reconciler",
+      HYGIENE_FUNCTION_NAME: "hygiene",
+      CHECKPOINT_BUCKET: "cp-bucket",
+      ENABLE_MISSING_GATE_BACKFILL: "true",
+    };
+    const warns: string[] = [];
+    const actions: string[] = [];
+    const handler = makeReconcilerHandler(env, {
+      secrets: { getString: async () => "secret" },
+      invoker: {
+        invoke: async (_fn, payload) => {
+          const action = (payload as { action?: string }).action ?? "";
+          actions.push(action);
+          if (action === "list-deliveries") return { deliveries: [], truncated: false } as never;
+          if (action === "list-missing-gate-prs") throw fnErr;
+          return { issues: [] } as never;
+        },
+        invokeAsync: async () => {},
+      },
+      store: {
+        get: async () => undefined,
+        put: async () => {},
+        putIfAbsent: async () => true,
+        delete: async () => {},
+        list: async () => [],
+      },
+      fetch: async () => new Response(JSON.stringify({ ok: false }), { status: 503 }),
+      sleep: async () => {},
+      now: () => new Date("2026-12-10T12:00:00Z"),
+      logger: makeLogger({}, (line, level) => {
+        if (level === "warn") warns.push((JSON.parse(line) as { msg: string }).msg);
+      }),
+    });
+    const res = await handler();
+    expect(res.missing_gate_backfilled).toEqual([]);
+    expect(res.errors).toEqual([]);
+    expect(actions).toContain("list-missing-gate-prs");
+    expect(warns).toContain("reconciler.missing-gate-backfill-unsupported");
+
+    // When ENABLE_MISSING_GATE_BACKFILL is unset, list-missing-gate-prs is not invoked at all.
+    actions.length = 0;
+    const disabledHandler = makeReconcilerHandler({ ...env, ENABLE_MISSING_GATE_BACKFILL: undefined }, {
+      secrets: { getString: async () => "secret" },
+      invoker: {
+        invoke: async (_fn, payload) => {
+          actions.push((payload as { action?: string }).action ?? "");
+          return { deliveries: [], truncated: false } as never;
+        },
+        invokeAsync: async () => {},
+      },
+      store: {
+        get: async () => undefined,
+        put: async () => {},
+        putIfAbsent: async () => true,
+        delete: async () => {},
+        list: async () => [],
+      },
+      fetch: async () => new Response(JSON.stringify({ ok: false }), { status: 503 }),
+      sleep: async () => {},
+      now: () => new Date("2026-12-10T12:00:00Z"),
+      logger: makeLogger({}, () => {}),
+    });
+    await disabledHandler();
+    expect(actions).not.toContain("list-missing-gate-prs");
   });
 
   it("retries taskApiReachable up to 3 times with 2 s sleeps before skipping resync", async () => {

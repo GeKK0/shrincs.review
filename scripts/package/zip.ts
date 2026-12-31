@@ -1,6 +1,6 @@
 // Deterministic ZIP writer (there is no `zip` binary on the admin machine). Entries are sorted by name, every entry
 // gets the same fixed DOS timestamp and fixed attributes, so the same inputs always give the same bytes.
-import { deflateRawSync } from "node:zlib";
+import { deflateRaw, deflateRawSync } from "node:zlib";
 
 export interface ZipEntry {
   name: string;
@@ -29,24 +29,43 @@ export function crc32(data: Uint8Array): number {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-export function createZip(entries: ZipEntry[]): Buffer {
+interface PreparedZipEntry {
+  name: string;
+  raw: Buffer;
+  mode: number;
+}
+
+function prepareZipEntries(entries: ZipEntry[]): PreparedZipEntry[] {
   const sorted = [...entries].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const seen = new Set<string>();
-  const parts: Buffer[] = [];
-  const centrals: Buffer[] = [];
-  let offset = 0;
-  for (const e of sorted) {
+  return sorted.map((e) => {
     if (!e.name || e.name.startsWith("/") || e.name.includes("\\") || e.name.split("/").includes("..")) throw new Error(`bad zip entry name: ${e.name}`);
     if (seen.has(e.name)) throw new Error(`duplicate zip entry: ${e.name}`);
     seen.add(e.name);
+    return { name: e.name, raw: Buffer.from(e.data), mode: e.mode ?? 0o644 };
+  });
+}
+
+function deflateRawAsync(raw: Buffer): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    deflateRaw(raw, { level: 9 }, (err, out) => (err ? reject(err) : resolve(out)));
+  });
+}
+
+function assembleZip(prepared: PreparedZipEntry[], deflated: Buffer[]): Buffer {
+  const parts: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+  for (let i = 0; i < prepared.length; i++) {
+    const e = prepared[i]!;
     const name = Buffer.from(e.name, "utf8");
-    const raw = Buffer.from(e.data);
-    const deflated = deflateRawSync(raw, { level: 9 });
-    const useDeflate = deflated.length < raw.length;
-    const body = useDeflate ? deflated : raw;
+    const raw = e.raw;
+    const compressed = deflated[i]!;
+    const useDeflate = compressed.length < raw.length;
+    const body = useDeflate ? compressed : raw;
     const method = useDeflate ? 8 : 0;
     const crc = crc32(raw);
-    if (body.length > 0xfffffffe || raw.length > 0xfffffffe || offset > 0xfffffffe || sorted.length > 0xfffe) throw new Error("zip64 is not supported");
+    if (body.length > 0xfffffffe || raw.length > 0xfffffffe || offset > 0xfffffffe || prepared.length > 0xfffe) throw new Error("zip64 is not supported");
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4); // version needed to extract
@@ -73,7 +92,7 @@ export function createZip(entries: ZipEntry[]): Buffer {
     central.writeUInt32LE(raw.length, 24);
     central.writeUInt16LE(name.length, 28);
     // extra length, comment length, disk number, internal attributes: all 0
-    central.writeUInt32LE(((0o100000 | (e.mode ?? 0o644)) << 16) >>> 0, 38); // regular file + permission bits
+    central.writeUInt32LE(((0o100000 | e.mode) << 16) >>> 0, 38); // regular file + permission bits
     central.writeUInt32LE(offset, 42);
     centrals.push(central, name);
     offset += local.length + name.length + body.length;
@@ -81,9 +100,21 @@ export function createZip(entries: ZipEntry[]): Buffer {
   const cd = Buffer.concat(centrals);
   const end = Buffer.alloc(22);
   end.writeUInt32LE(0x06054b50, 0);
-  end.writeUInt16LE(sorted.length, 8);
-  end.writeUInt16LE(sorted.length, 10);
+  end.writeUInt16LE(prepared.length, 8);
+  end.writeUInt16LE(prepared.length, 10);
   end.writeUInt32LE(cd.length, 12);
   end.writeUInt32LE(offset, 16);
   return Buffer.concat([...parts, cd, end]);
+}
+
+export function createZip(entries: ZipEntry[]): Buffer {
+  const prepared = prepareZipEntries(entries);
+  return assembleZip(prepared, prepared.map((e) => deflateRawSync(e.raw, { level: 9 })));
+}
+
+/** Same bytes as `createZip`, with compression off the event loop so several archives can be built in parallel. */
+export async function createZipAsync(entries: ZipEntry[]): Promise<Buffer> {
+  const prepared = prepareZipEntries(entries);
+  const deflated = await Promise.all(prepared.map((e) => deflateRawAsync(e.raw)));
+  return assembleZip(prepared, deflated);
 }

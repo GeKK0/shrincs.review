@@ -2,11 +2,12 @@
 //! same files, same order.
 //! A symbolic link is followed only when its target exists within the checkout: content is written by contributors.
 //! Not ported: collecting issues instead of stopping, which only the command-line tools do. The record cache is `load_repo_after`.
-use super::{frontmatter::{parse_front_matter, parse_yaml}, model::{FindingBundle, GovernanceRoster, RecordFile, Records, RepoContent}, policy::{DEFAULT_STRATA_POLICY, Policy}, text::locale_cmp, yaml};
+use super::{frontmatter::{parse_front_matter, parse_yaml}, packed_json::{Body, Packed}, shelf::Shelf, model::{FindingBundle, GovernanceRoster, RecordFile, Records, RepoContent}, policy::{DEFAULT_STRATA_POLICY, Policy}, text::locale_cmp, yaml};
 use crate::js;
 use rayon::prelude::*;
 use regex::Regex;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::Arc};
 
 struct Checkout<'a> {
@@ -15,15 +16,8 @@ struct Checkout<'a> {
     real: Option<PathBuf>,
     /// Records of other content, by path, to share those that are the same.
     known: HashMap<&'a str, &'a Arc<RecordFile>>,
-}
-
-/// Equal with the same order of keys: some records are hashed as they are written.
-fn same(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Object(a), Value::Object(b)) => a.len() == b.len() && a.iter().zip(b).all(|((k, v), (l, w))| k == l && same(v, w)),
-        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(v, w)| same(v, w)),
-        _ => a == b,
-    }
+    /// Where the front matter and the bodies of new records go: apart, because every search reads the first and few read the second.
+    shelves: [Option<Arc<Shelf>>; 2],
 }
 
 /// The identity of a directory, to visit each once when links lead back.
@@ -46,9 +40,25 @@ pub fn read_content(root: &Path, file: &str) -> std::io::Result<Vec<u8>> {
     read_within(&root.canonicalize()?, &root.join(file))
 }
 
+/// A file found by `walk`, with the path to read it from. A regular file is read at its own path: it lies beneath real
+/// directories (or a symbolic link to a directory whose real path `contained` checked) below a start directory that
+/// `files` checked to resolve within the checkout, and `DirEntry::file_type` does not follow the last link. That a regular
+/// file reached through real directories cannot escape the checkout is the same TOCTOU window as `diskCheckoutFor` of
+/// checker/src/loader.ts. A symbolic link is read at the real path `contained` resolved for it.
+struct Walked {
+    path: PathBuf,
+    /// The resolved path of a symbolic link, already checked to be within the checkout.
+    real: Option<PathBuf>,
+}
+
+/// The same text without room to grow. A new one: the allocator leaves a text that only shrinks in its old block.
+fn exact_text(s: String) -> String {
+    if s.capacity() == s.len() { s } else { s.as_str().to_owned() }
+}
+
 impl<'a> Checkout<'a> {
     fn new(root: &'a Path) -> Checkout<'a> {
-        Checkout { root, real: root.canonicalize().ok(), known: HashMap::new() }
+        Checkout { root, real: root.canonicalize().ok(), known: HashMap::new(), shelves: [None, None] }
     }
     fn path(&self, p: &Path) -> String {
         p.strip_prefix(self.root).unwrap_or(p).to_string_lossy().into_owned()
@@ -60,32 +70,71 @@ impl<'a> Checkout<'a> {
     fn contained(&self, p: &Path) -> Option<PathBuf> {
         p.canonicalize().ok().filter(|real| self.real.as_ref().is_some_and(|root| real.starts_with(root)))
     }
+    /// Whether `p` is a directory within the checkout, for a `p` whose parent directory is already known to resolve
+    /// within it. `symlink_metadata` does not follow the last link, so only a link needs `contained`.
+    fn dir_within(&self, p: &Path) -> bool {
+        match std::fs::symlink_metadata(p) {
+            Ok(m) if m.is_dir() => self.real.is_some(),
+            Ok(_) => self.exists(p),
+            Err(_) => false,
+        }
+    }
     fn read(&self, p: &Path) -> Result<Vec<u8>, String> {
         let read = match &self.real { Some(root) => read_within(root, p), None => Err(std::io::ErrorKind::NotFound.into()) };
         read.map_err(|e| format!("{}: {e}", self.path(p)))
     }
+    /// Reads `read`, the already resolved path of the file displayed as `p`.
+    fn read_at(&self, p: &Path, read: &Path) -> Result<Vec<u8>, String> {
+        std::fs::read(read).map_err(|e| format!("{}: {e}", self.path(p)))
+    }
+    fn read_walked(&self, w: &Walked) -> Result<Vec<u8>, String> {
+        self.read_at(&w.path, w.real.as_deref().unwrap_or(&w.path))
+    }
     fn text(&self, p: &Path) -> Result<String, String> {
         Ok(js::from_utf8(&self.read(p)?).into_owned())
     }
-    fn record(&self, p: &Path) -> Result<Arc<RecordFile>, String> {
+    fn text_walked(&self, w: &Walked) -> Result<String, String> {
+        Ok(js::from_utf8(&self.read_walked(w)?).into_owned())
+    }
+    fn record_bytes(&self, p: &Path, bytes: &[u8]) -> Result<Arc<RecordFile>, String> {
         let path = self.path(p);
-        let (data, body) = parse_front_matter(&js::from_utf8(&self.read(p)?), &path)?;
-        if let Some(old) = self.known.get(path.as_str()).filter(|old| old.body == body && same(&old.data, &data)) {
+        // Reading the front matter again would give what `known` has: with 350,000 files, 28 s of processor time in each import.
+        let hash: [u8; 32] = Sha256::digest(bytes).into();
+        let known = self.known.get(path.as_str());
+        if let Some(old) = known.filter(|old| old.body.is_of(&hash)) {
             return Ok(Arc::clone(old));
         }
-        Ok(Arc::new(RecordFile { path, data, body }))
+        let (data, body) = parse_front_matter(&js::from_utf8(bytes), &path)?;
+        if let Some(old) = known.filter(|old| *old.body == *body && old.data.same(&data)) {
+            return Ok(Arc::clone(old));
+        }
+        Ok(Arc::new(RecordFile { path: exact_text(path), data: Packed::on(&data, self.shelves[0].as_ref()), body: Body::on(body, self.shelves[1].as_ref()).of_file(hash) }))
+    }
+    fn record_at(&self, p: &Path, read: &Path) -> Result<Arc<RecordFile>, String> {
+        let bytes = self.read_at(p, read)?;
+        self.record_bytes(p, &bytes)
+    }
+    fn record_walked(&self, w: &Walked) -> Result<Arc<RecordFile>, String> {
+        let bytes = self.read_walked(w)?;
+        self.record_bytes(&w.path, &bytes)
     }
 
     /// The files below `dir` that `keep` takes, depth first, each directory in the order of its names.
-    fn files(&self, dir: &str, keep: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
-        let (mut out, dir) = (vec![], self.root.join(dir));
-        if self.exists(&dir) {
-            self.walk(&dir, keep, &mut None, &mut out);
-        }
+    fn files(&self, dir: &str, keep: &dyn Fn(&Path) -> bool) -> Vec<Walked> {
+        let dir = self.root.join(dir);
+        if self.exists(&dir) { self.walk_into(&dir, keep) } else { Vec::new() }
+    }
+    /// The files below `dir`, whose parent directory is known to resolve within the checkout.
+    fn files_under(&self, dir: &Path, keep: &dyn Fn(&Path) -> bool) -> Vec<Walked> {
+        if self.dir_within(dir) { self.walk_into(dir, keep) } else { Vec::new() }
+    }
+    fn walk_into(&self, dir: &Path, keep: &dyn Fn(&Path) -> bool) -> Vec<Walked> {
+        let mut out = vec![];
+        self.walk(dir, keep, &mut None, &mut out);
         out
     }
     /// `visited`: the directories seen so far, kept from the first link to a directory on.
-    fn walk(&self, dir: &Path, keep: &dyn Fn(&Path) -> bool, visited: &mut Option<HashSet<(u64, u64)>>, out: &mut Vec<PathBuf>) {
+    fn walk(&self, dir: &Path, keep: &dyn Fn(&Path) -> bool, visited: &mut Option<HashSet<(u64, u64)>>, out: &mut Vec<Walked>) {
         let Ok(read) = std::fs::read_dir(dir) else { return };
         let mut entries: Vec<_> = read.flatten().collect();
         // DirEntry::file_name allocates. A flat tasks/ can have 100,000 entries.
@@ -97,7 +146,7 @@ impl<'a> Checkout<'a> {
                     self.walk(&p, keep, visited, out);
                 }
             } else if t.is_file() {
-                if keep(&p) { out.push(p) }
+                if keep(&p) { out.push(Walked { path: p, real: None }) }
             } else if t.is_symlink() && let Some(real) = self.contained(&p) {
                 if real.is_dir() {
                     let seen = visited.get_or_insert_with(|| self.real.iter().map(PathBuf::as_path).chain([dir]).filter_map(identity).collect());
@@ -105,7 +154,7 @@ impl<'a> Checkout<'a> {
                         self.walk(&p, keep, visited, out);
                     }
                 } else if keep(&p) {
-                    out.push(p);
+                    out.push(Walked { path: p, real: Some(real) });
                 }
             }
         }
@@ -115,7 +164,13 @@ impl<'a> Checkout<'a> {
         self.matching_records(dir, &Regex::new(name).unwrap())
     }
     fn matching_records(&self, dir: &str, name: &Regex) -> Result<Records, String> {
-        in_order(self.files(dir, &|p| p.file_name().is_some_and(|n| name.is_match(&n.to_string_lossy()))).par_iter().map(|p| self.record(p)))
+        let keep = |p: &Path| p.file_name().is_some_and(|n| name.is_match(&n.to_string_lossy()));
+        in_order(self.files(dir, &keep).par_iter().map(|w| self.record_walked(w)))
+    }
+    /// Records below a directory whose parent is known to resolve within the checkout.
+    fn matching_records_under(&self, dir: &Path, name: &Regex) -> Result<Records, String> {
+        let keep = |p: &Path| p.file_name().is_some_and(|n| name.is_match(&n.to_string_lossy()));
+        in_order(self.files_under(dir, &keep).par_iter().map(|w| self.record_walked(w)))
     }
 
     fn findings(&self) -> Result<Vec<FindingBundle>, String> {
@@ -124,22 +179,46 @@ impl<'a> Checkout<'a> {
         if !self.exists(&base) {
             return Ok(vec![]);
         }
-        let mut dirs: Vec<String> = std::fs::read_dir(&base).into_iter().flatten().flatten()
-            .filter_map(|e| e.file_name().into_string().ok()).filter(|n| name.is_match(n)).collect();
+        // `real_dir`: the entry is a real directory, not a link. Only then is a child path safe to walk with the cheap
+        // `files_under`; a linked finding dir falls back to the canonicalizing `files`, as a symlink may lead elsewhere.
+        let mut dirs: Vec<(String, bool)> = std::fs::read_dir(&base).into_iter().flatten().flatten()
+            .filter_map(|e| {
+                let n = e.file_name().into_string().ok()?;
+                let real_dir = e.file_type().ok()?.is_dir();
+                name.is_match(&n).then_some((n, real_dir))
+            }).collect();
         dirs.sort();
         let review = Regex::new(r"^REV-[0-9]+\.md$").unwrap();
         let decision = Regex::new(r"^DEC-[0-9]+\.md$").unwrap();
-        in_order(dirs.par_iter().filter(|n| self.exists(&base.join(n).join("finding.md"))).map(|n| {
+        in_order(dirs.par_iter().filter_map(|(n, real_dir)| {
+            let finding = base.join(n).join("finding.md");
+            self.contained(&finding).map(|real| (n, *real_dir, finding, real))
+        }).map(|(n, real_dir, finding_path, finding_real)| {
             let dir = format!("findings/{n}");
-            let withdrawal = base.join(n).join("withdrawal.md");
-            Ok(FindingBundle {
-                finding: self.record(&base.join(n).join("finding.md"))?,
-                reviews: self.matching_records(&format!("{dir}/reviews"), &review)?,
-                decisions: self.matching_records(&format!("{dir}/decisions"), &decision)?,
-                withdrawal: if self.exists(&withdrawal) { Some(self.record(&withdrawal)?) } else { None },
-                evidence: self.files(&format!("{dir}/evidence"), &|_| true).iter().map(|p| self.path(p)).collect(),
-                dir,
-            })
+            let finding_dir = base.join(n);
+            let withdrawal = finding_dir.join("withdrawal.md");
+            let finding = self.record_at(&finding_path, &finding_real)?;
+            let reviews = if real_dir {
+                self.matching_records_under(&finding_dir.join("reviews"), &review)?
+            } else {
+                self.matching_records(&format!("{dir}/reviews"), &review)?
+            };
+            let decisions = if real_dir {
+                self.matching_records_under(&finding_dir.join("decisions"), &decision)?
+            } else {
+                self.matching_records(&format!("{dir}/decisions"), &decision)?
+            };
+            let withdrawal = match self.contained(&withdrawal) {
+                Some(real) => Some(self.record_at(&withdrawal, &real)?),
+                None => None,
+            };
+            let evidence = if real_dir {
+                self.files_under(&finding_dir.join("evidence"), &|_| true)
+            } else {
+                self.files(&format!("{dir}/evidence"), &|_| true)
+            };
+            let evidence = evidence.iter().map(|w| self.path(&w.path)).collect();
+            Ok(FindingBundle { finding, reviews, decisions, withdrawal, evidence, dir })
         }))
     }
 }
@@ -162,6 +241,10 @@ pub fn load_repo_after(root: &Path, before: Option<&RepoContent>) -> Result<Repo
         let findings = r.findings.iter().flat_map(|b| [&b.finding].into_iter().chain(&b.reviews).chain(&b.decisions).chain(&b.withdrawal));
         c.known = lists.into_iter().flatten().chain(findings).map(|f| (f.path.as_str(), f)).collect();
     }
+    // A later load has a few new records beside all the known ones: no file for each of these.
+    if c.known.is_empty() {
+        c.shelves = [Shelf::new(), Shelf::new()];
+    }
     let mut nodes = vec![];
     for (dir, name) in [
         ("graph", r"^(CON|SPC|COD|IMP|QST)-.+\.md$"), ("web/digests", r"^DIG-.+\.md$"), ("web/topics", r"^TOP-.+\.md$"), ("web/dossiers", r"^DOS-.+\.md$"),
@@ -170,12 +253,12 @@ pub fn load_repo_after(root: &Path, before: Option<&RepoContent>) -> Result<Repo
         nodes.extend(c.records(dir, name)?);
     }
     let adapter = Regex::new(r"/ADP-[^/]+/ADP-[^/]+\.md$").unwrap();
-    for p in c.files("crosstest/adapters", &|p| adapter.is_match(&p.to_string_lossy())) {
-        nodes.push(c.record(&p)?);
+    for w in c.files("crosstest/adapters", &|p| adapter.is_match(&p.to_string_lossy())) {
+        nodes.push(c.record_walked(&w)?);
     }
     let mut campaigns = vec![];
-    for p in c.files("campaigns", &|p| p.ends_with("campaign.yaml")) {
-        let (path, data) = (c.path(&p), parse_yaml(&c.text(&p)?)?);
+    for w in c.files("campaigns", &|p| p.ends_with("campaign.yaml")) {
+        let (path, data) = (c.path(&w.path), parse_yaml(&c.text_walked(&w)?)?);
         if !data.is_object() {
             return Err(format!("{path}: campaign.yaml must be a YAML mapping"));
         }

@@ -1,7 +1,7 @@
 //! Public catalog reads, including cacheable resource misses.
 use crate::{
     app::{Lane, Route, cached}, autoreview::{all_designations, claimed_severity_of, designation_row, public_designation}, context::Ctx, http_boundary::{Reply, TaskRequest},
-    internal::queue_snapshot, snapshot::{protocol_info, status_object}, js, task_catalog::{TaskCatalogQuery, all_tasks_public, one_task_public, read_task_catalog_page, task_summary_counts}, util::{Error, Object, Res},
+    internal::queue_snapshot, snapshot::{protocol_info, status_object}, js, task_catalog::{TaskCatalogQuery, each_task_public, one_task_public, read_task_catalog_page, task_summary_counts}, util::{Error, Object, Res},
 };
 use regex::Regex;
 use serde_json::{Value, json};
@@ -67,13 +67,29 @@ fn tasks(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
         let tasks = if query.kind.is_some() || query.state.is_some() || query.claimable || query.min_priority.is_some() || query.campaign.is_some() || query.compact {
             read_task_catalog_page(ctx, &query)?.1
         } else {
-            all_tasks_public(ctx, true)?
+            return every_task(ctx);
         };
         return Ok(Reply::json(200, &json!({ "generated_at": ctx.now_iso(), "tasks": tasks })));
     }
     let (total, tasks) = read_task_catalog_page(ctx, &query)?;
     let next = query.offset + tasks.len();
     Ok(Reply::json(200, &json!({ "generated_at": ctx.now_iso(), "total": total, "next_cursor": (next < total).then(|| format!("c{next}")), "tasks": tasks })))
+}
+
+/// `{ generated_at, tasks }` with all tasks, written as they are read.
+fn every_task(ctx: &Ctx) -> Res<Reply> {
+    let mut out = String::from("{\"generated_at\":");
+    js::quote(&ctx.now_iso(), &mut out);
+    out.push_str(",\"tasks\":[");
+    let empty = out.len();
+    each_task_public(ctx, true, |t| {
+        if out.len() > empty {
+            out.push(',');
+        }
+        js::write(&Value::Object(t), &mut out);
+    })?;
+    out.push_str("]}");
+    Ok(Reply { encoded: true, ..Reply::new(200, "application/json", out) })
 }
 
 fn tasks_summary(ctx: &Ctx, _: &TaskRequest) -> Res<Reply> {

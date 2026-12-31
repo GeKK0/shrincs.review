@@ -45,16 +45,26 @@ describe("baseline R4 (ADR 0046 — libshrincs primary cross-review target)", ()
       expect(r4.has(k), k).toBe(true);
       expect(pin(k).tier).toBe("Tier-1");
     }
-    expect(r4.size).toBe(38);
+    expect(r4.size).toBe(39);
     expect(r4.has("anthropic-000011")).toBe(true);
     expect(pin("anthropic-000011").repo).toBe("anthropics/crypto-notes");
     expect(pin("anthropic-000011").commit).toBe("a9d52cd52f439085d5bcb306a8c318cd258878e9");
     expect(r4.has("anthropic-000002")).toBe(true);
     expect(pin("anthropic-000002").repo).toBe("anthropics/crypto-notes");
     expect(pin("anthropic-000002").commit).toBe("a9d52cd52f439085d5bcb306a8c318cd258878e9");
+    expect(r4.has("anthropic-000015")).toBe(true);
+    expect(pin("anthropic-000015").repo).toBe("anthropics/crypto-notes");
+    expect(pin("anthropic-000015").commit).toBe("a9d52cd52f439085d5bcb306a8c318cd258878e9");
+    expect(Object.keys(pin("anthropic-000015").paths).length).toBe(473);
     for (const p of r4.values()) {
       expect(p.path).toBe(`baseline/R4/${p.data.id}.md`);
-      expect(p.data.date_pinned).toBe(p.data.key === "anthropic-000011" || p.data.key === "anthropic-000002" ? "2026-12-22" : "2026-12-14");
+      const expectedDate =
+        p.data.key === "anthropic-000015"
+          ? "2026-12-27"
+          : p.data.key === "anthropic-000011" || p.data.key === "anthropic-000002"
+            ? "2026-12-22"
+            : "2026-12-14";
+      expect(p.data.date_pinned).toBe(expectedDate);
       expect(p.data.changed_since_previous, p.data.id).toBeTruthy();
       expect(validateRecord("baseline-pin", p).filter((i) => i.level === "error"), p.path).toEqual([]);
     }

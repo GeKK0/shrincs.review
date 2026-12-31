@@ -1,4 +1,5 @@
 //! Derived status (REQ-311, REQ-411, REQ-5101, REQ-1108): rules over merged records and policy. Mirrors checker/src/derive.ts.
+use crate::checker::packed_json::Json;
 use super::{
     auto_review::{Designation, designation_advisory, designation_requires_confirmation, designation_state}, governance::{active_exception, conflicted_accounts}, model::{FindingBundle, RecordFile, RepoContent, SEVERITIES, TIERS},
     policy::Policy, text::locale_cmp,
@@ -207,7 +208,7 @@ fn tier_at_least(tier: &str, min: &str) -> bool {
 
 /// `record.data.authors ?? []` by position. An entry that is no whole number (the schema refuses it) is -1, which is nobody.
 pub fn raw_authors(record: &RecordFile) -> Vec<i64> {
-    record.get("authors").and_then(Value::as_array).map(|a| a.iter().map(|x| js::integer(Some(x)).unwrap_or(-1)).collect()).unwrap_or_default()
+    record.get("authors").and_then(Json::as_array).map(|a| a.iter().map(|x| js::integer(Some(x)).unwrap_or(-1)).collect()).unwrap_or_default()
 }
 
 pub fn review_round(r: &RecordFile) -> i64 {
@@ -246,8 +247,8 @@ pub fn classify_reviews(subject: &str, authors: &[i64], reviews: &[Arc<RecordFil
         let text = |key: &str| r.str(key).map(str::to_owned);
         let reviewer = raw_authors(r).first().copied().unwrap_or(0);
         let info = (dctx.people)(reviewer)?;
-        let human_badge = info.badge && matches!(r.data.pointer("/agent/autonomy").and_then(Value::as_str), Some("supervised" | "manual"))
-            && r.get("human_confirmed") == Some(&Value::Bool(true))
+        let human_badge = info.badge && matches!(r.data.pointer("/agent/autonomy").and_then(Json::as_str), Some("supervised" | "manual"))
+            && r.get("human_confirmed").and_then(Json::as_bool) == Some(true)
             && match &dctx.human_confirmed { Some(f) => f(r.id(), reviewer)?, None => true };
         let reason = if r.str("subject") != Some(subject) {
             Some("wrong-subject".to_owned())
@@ -271,7 +272,7 @@ pub fn classify_reviews(subject: &str, authors: &[i64], reviews: &[Arc<RecordFil
             id: r.id().to_owned(),
             verdict: text("verdict").unwrap_or_default(),
             duplicate_of: text("duplicate_of"),
-            level: r.data.pointer("/severity_assessment/level").and_then(Value::as_str).map(str::to_owned),
+            level: r.data.pointer("/severity_assessment/level").and_then(Json::as_str).map(str::to_owned),
             counted: reason.is_none(),
             reason,
             reviewer,
@@ -1018,7 +1019,7 @@ pub fn derive_graveyard(repo: &RepoContent, outcomes: &[FindingOutcome], release
 
 /// The targets of a record's `supersedes` links.
 fn supersedes(n: &RecordFile) -> impl Iterator<Item = &str> {
-    n.get("links").and_then(Value::as_array).into_iter().flatten().filter(|l| l.get("type").and_then(Value::as_str) == Some("supersedes"))
+    n.get("links").and_then(Json::as_array).into_iter().flatten().filter(|l| l.get("type").and_then(Json::as_str) == Some("supersedes"))
         .filter_map(|l| l.get("target")?.as_str())
 }
 
@@ -1072,8 +1073,10 @@ pub fn supersessions(repo: &RepoContent, dctx: Option<&DeriveContext>) -> Res<In
     // A record may only supersede work its own authors share: otherwise any accepted record could gain a `supersedes`
     // link in a later edit (no re-review) and deprecate other contributors' accepted records, reversing their points.
     let targets: HashSet<&str> = declaring.iter().flat_map(|n| supersedes(n)).collect();
-    let listed = |r: &RecordFile| r.get("authors").and_then(Value::as_array).cloned().unwrap_or_default();
-    let authors: HashMap<&str, Vec<Value>> = records().filter_map(|r| Some((r.str("id").filter(|id| targets.contains(id))?, listed(r)))).collect();
+    fn listed(r: &RecordFile) -> &[Json] {
+        r.get("authors").and_then(Json::as_array).unwrap_or_default()
+    }
+    let authors: HashMap<&str, &[Json]> = records().filter_map(|r| Some((r.str("id").filter(|id| targets.contains(id))?, listed(r)))).collect();
     // "Share" means the superseding record's first author, the one the gate ties to the pull request author, is an
     // author of the target. Later entries of `authors` are written by the submitter with no consent from the people
     // named, so listing a target's author there must not unlock deprecating that person's record.

@@ -1,4 +1,5 @@
 //! Errors, hashing and small helpers.
+use crate::checker::packed_json::{AnyJson, View};
 use crate::js;
 pub use crate::js::{DAY, HOUR, MIN, Ms, iso, utc_day};
 use hmac::{Hmac, Mac};
@@ -229,12 +230,14 @@ pub fn string_array(v: Option<&Value>) -> Option<Vec<String>> {
     v?.as_array()?.iter().map(|x| x.as_str().map(str::to_owned)).collect()
 }
 /// `Array.isArray(v) ? v.filter((x) => typeof x === "string") : []`.
-pub fn strings(v: Option<&Value>) -> Vec<String> {
-    v.and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+pub fn strings<V: AnyJson>(v: Option<&V>) -> Vec<String> {
+    let Some(View::List(a)) = v.map(V::view) else { return vec![] };
+    a.iter().filter_map(|x| match x.view() { View::Text(s) => Some(s.to_owned()), _ => None }).collect()
 }
 /// `Array.isArray(v) ? v.filter((x) => typeof x === "number") : []`, for whole numbers such as person IDs.
-pub fn numbers(v: Option<&Value>) -> Vec<i64> {
-    v.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default()
+pub fn numbers<V: AnyJson>(v: Option<&V>) -> Vec<i64> {
+    let Some(View::List(a)) = v.map(V::view) else { return vec![] };
+    a.iter().filter_map(|x| match x.view() { View::Number(n) => n.as_i64(), _ => None }).collect()
 }
 
 /// One request field that has more than one accepted name (the API's own name and the name protocol.txt gives).

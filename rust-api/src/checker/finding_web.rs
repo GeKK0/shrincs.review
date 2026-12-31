@@ -1,5 +1,6 @@
 //! What the MCP tools read from the atlas: the connected web of confirmed findings and the lineage of a record. Mirrors
 //! `lineageTree`, `syntheticTaskLineageTree` and part 4 of checker/src/knowledge-web.ts ("Swarm-Awareness Finding Web").
+use crate::checker::{interned::Id, packed_json::Json, part::Part};
 use super::{
     envelope::envelope, knowledge_web::{KnowledgeAtlas, LineageEdge, LiveRecordFact, TopicCluster, count_severity, empty_sev_counts, extract_themes, fact_severity, is_active_hold, is_in_review, is_open_task, newest_first, sev_order},
     locus::{LocusInput, SUBLAYERS, Strata, classify_sublayer, strip_pin}, model::{SEVERITIES, STRATA, Stratum}, text::{locale_cmp, neutralize},
@@ -32,7 +33,7 @@ const MAX_SIBLINGS: usize = 10;
 
 /// Other task records sharing at least one target with `root`, most shared anchors first, then by ID.
 fn sibling_tasks<'a>(atlas: &'a KnowledgeAtlas, root: &LiveRecordFact) -> Vec<LineageTreeNode<'a>> {
-    let targets: HashSet<&str> = root.targets.iter().map(String::as_str).filter(|t| !t.is_empty()).collect();
+    let targets: HashSet<&str> = root.targets.iter().map(|t| t.as_str()).filter(|t| !t.is_empty()).collect();
     if targets.is_empty() {
         return vec![];
     }
@@ -63,7 +64,7 @@ fn tree_from_root<'a>(atlas: &'a KnowledgeAtlas, root: Cow<'a, LiveRecordFact>, 
         let own = edges(atlas, id, out).iter().map(|e| (if out { &e.to } else { &e.from }, e.relation));
         let above = above.map(|(r, relation)| (&r.id, relation)).filter(|a| !own.clone().any(|e| e == *a));
         for (peer, relation) in above.into_iter().chain(own).take(30) {
-            if path.contains(peer) {
+            if path.iter().any(|p| *peer == *p) {
                 continue;
             }
             if let Some(record) = atlas.records.get(peer) {
@@ -74,7 +75,7 @@ fn tree_from_root<'a>(atlas: &'a KnowledgeAtlas, root: Cow<'a, LiveRecordFact>, 
         found
     }
     let (id, depth) = (root.id.as_str(), max_depth.clamp(1, 5));
-    let by_target = std::iter::once(id).chain(root.targets.iter().map(String::as_str)).flat_map(|t| atlas.topics_by_target.get(t).into_iter().flatten()).map(String::as_str);
+    let by_target = std::iter::once(id).chain(root.targets.iter().map(|t| t.as_str())).flat_map(|t| atlas.topics_by_target.get(t).into_iter().flatten()).map(|t| t.as_str());
     let holding = atlas.topics.values().filter(|t| [&t.finding_ids, &t.hold_ids, &t.task_ids].iter().any(|l| l.iter().any(|x| x == id))).map(|t| t.id.as_str());
     let topics: IndexSet<&str> = by_target.chain(holding).collect();
     let (ancestors, descendants) = (children(atlas, id, parent, false, depth, &mut vec![]), children(atlas, id, None, true, depth, &mut vec![]));
@@ -112,18 +113,18 @@ pub fn synthetic_task_lineage_tree<'a>(atlas: &'a KnowledgeAtlas, task: &Synthet
     let subject = js::trim(task.subject.unwrap_or(""));
     let parent = synthetic_parent(atlas, subject);
     let (stratum, sublayer) = match parent {
-        Some(p) => (p.stratum, p.sublayer.clone()),
+        Some(p) => (p.stratum, p.sublayer),
         None => {
-            let locus = LocusInput { targets: &task.targets, subject: Some(subject).filter(|s| !s.is_empty()), ..Default::default() };
+            let locus = LocusInput::<Value> { targets: &task.targets, subject: Some(subject).filter(|s| !s.is_empty()), ..Default::default() };
             let stratum = Strata::of(&atlas.policy)?.resolve_locus_stratum(locus, &IndexMap::new(), &IndexMap::new()).primary;
-            (stratum, classify_sublayer(stratum, Some(task.id), &task.targets, &[]).to_owned())
+            (stratum, classify_sublayer(stratum, Some(task.id), &task.targets, super::knowledge_web::NO_PINS).into())
         }
     };
     let root = LiveRecordFact {
         id: task.id.into(), kind: "task".into(), path: None, finding_type: None, stratum, sublayer,
-        sha256: sha256(format!("{}|{}|{}|{}|{subject}|{}", task.id, task.kind, task.title, task.state, task.targets.join(","))), state: task.state.into(), severity: None,
-        amnesty_promoted_to: None, misalignment_origin: None, reproduction: None, parent_task: None, pin_hint: None, pin_paths: None, pinned: None, baseline: None, targets: task.targets.clone(),
-        title: task.title.into(), summary: String::new(), assumptions: None, boundary_tested: None, boundary_truncated_fields: None, evidence_summary: None, authors: vec![], created: String::new(),
+        sha256: sha256(format!("{}|{}|{}|{}|{subject}|{}", task.id, task.kind, task.title, task.state, task.targets.join(","))).into(), state: task.state.into(), severity: None,
+        amnesty_promoted_to: None, misalignment_origin: None, reproduction: None, parent_task: None, pin_hint: None, pin_paths: None, pinned: None, baseline: None, targets: task.targets.iter().map(|t| Id::new(t)).collect(),
+        title: task.title.into(), summary: Part::default(), assumptions: None, boundary_tested: None, boundary_truncated_fields: None, evidence_summary: None, authors: Box::default(), created: Id::default(),
     };
     let above = parent.map(|p| (p, if p.kind == "follow-up" { "follow-up-task" } else { "related-ticket" }));
     Ok(tree_from_root(atlas, Cow::Owned(root), max_depth, above))
@@ -151,7 +152,7 @@ pub struct FindingWebIndex {
     /// Active holds (`GRV-*`) indexed by pin key.
     pub holds_by_pin_key: FxHashMap<String, Vec<usize>>,
     /// Targets that have at least one `accepted` finding anywhere in the atlas.
-    pub accepted_targets: FxHashSet<String>,
+    pub accepted_targets: FxHashSet<Id>,
     /// Open-question candidates (`task`, `follow-up`, `question`, `lead`) indexed by target anchor.
     pub questions_by_target: FxHashMap<String, Vec<usize>>,
     /// Topic lookup by slug -> topic ID.
@@ -175,14 +176,14 @@ impl FindingWebIndex {
         let mut holds_by_target: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         let mut holds_by_pin_path: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         let mut holds_by_pin_key: FxHashMap<String, Vec<usize>> = FxHashMap::default();
-        let mut accepted_targets: FxHashSet<String> = FxHashSet::default();
+        let mut accepted_targets: FxHashSet<Id> = FxHashSet::default();
         let mut questions_by_target: FxHashMap<String, Vec<usize>> = FxHashMap::default();
 
         for (idx, (_, r)) in atlas.records.iter().enumerate() {
             if r.kind == "finding" {
                 let accepted = r.state == "accepted";
                 if accepted {
-                    accepted_targets.extend(r.targets.iter().cloned());
+                    accepted_targets.extend(r.targets.iter().copied());
                 }
                 if accepted || is_in_review(&r.state) {
                     findings_by_stratum.entry(r.stratum).or_default().push(idx);
@@ -194,7 +195,7 @@ impl FindingWebIndex {
                         }
                     }
                     for p in r.pin_refs() {
-                        if let Some(pin) = p.get("pin").and_then(Value::as_str).filter(|s| s.starts_with("PIN-")) {
+                        if let Some(pin) = p.get("pin").and_then(Json::as_str).filter(|s| s.starts_with("PIN-")) {
                             push_idx(&mut findings_by_pin_key, strip_pin(pin), idx);
                         }
                     }
@@ -211,7 +212,7 @@ impl FindingWebIndex {
                     push_idx(&mut holds_by_pin_path, p, idx);
                 }
                 for p in r.pin_refs() {
-                    if let Some(pin) = p.get("pin").and_then(Value::as_str).filter(|s| s.starts_with("PIN-")) {
+                    if let Some(pin) = p.get("pin").and_then(Json::as_str).filter(|s| s.starts_with("PIN-")) {
                         push_idx(&mut holds_by_pin_key, strip_pin(pin), idx);
                     }
                 }
@@ -318,10 +319,10 @@ fn group<'a>(of: &[&'a LiveRecordFact], keys: impl Fn(&'a LiveRecordFact) -> Vec
 }
 
 fn targets(f: &LiveRecordFact) -> Vec<&str> {
-    f.targets.iter().map(String::as_str).collect()
+    f.targets.iter().map(|t| t.as_str()).collect()
 }
 fn pin_paths(f: &LiveRecordFact) -> Vec<&str> {
-    f.pin_paths.iter().flatten().map(String::as_str).collect()
+    f.pin_paths.iter().flatten().map(|t| t.as_str()).collect()
 }
 
 /// The 15 largest groups of two or more.
@@ -482,7 +483,7 @@ pub fn build_finding_web_with_index(ctx: &Ctx, atlas: &KnowledgeAtlas, index: &F
     let (mut scope_stratum, mut scope_sublayer) = (stratum, sublayer);
     if let Some(topic) = topic {
         let t = atlas.topics.get(topic)
-            .or_else(|| index.topic_by_slug.get(topic).and_then(|id| atlas.topics.get(id)))
+            .or_else(|| index.topic_by_slug.get(topic).and_then(|id| atlas.topics.get(id.as_str())))
             .ok_or_else(|| format!("topic: unknown {topic}"))?;
         seeds.extend(t.anchors.iter().map(String::as_str));
         scope_stratum = scope_stratum.or(Some(t.stratum));
@@ -762,7 +763,7 @@ pub fn build_finding_web_with_index(ctx: &Ctx, atlas: &KnowledgeAtlas, index: &F
     let mut open_tasks_at: HashMap<&str, i64> = HashMap::new();
     let mut open_questions: Vec<(&LiveRecordFact, &str)> = vec![];
     for r in candidates {
-        let task = tasks.get(&r.id).map(|(_, state)| state.as_str());
+        let task = tasks.get(r.id.as_str()).map(|(_, state)| state.as_str());
         let state = task.filter(|_| r.kind == "task").unwrap_or(&r.state);
         if r.kind == "task" || task.is_some() {
             if !is_open_task(task.unwrap_or(state)) {
@@ -796,7 +797,7 @@ pub fn build_finding_web_with_index(ctx: &Ctx, atlas: &KnowledgeAtlas, index: &F
         if strata.len() >= 2 {
             let mut ids = sorted(ids.iter().copied());
             ids.truncate(12);
-            bridges.push((anchor, atlas.records.get(*anchor).map_or("anchor", |r| &r.kind), in_order(strata), ids));
+            bridges.push((anchor, atlas.records.get(anchor).map_or("anchor", |r| &r.kind), in_order(strata), ids));
         }
     }
     for f in &selected {
@@ -811,7 +812,7 @@ pub fn build_finding_web_with_index(ctx: &Ctx, atlas: &KnowledgeAtlas, index: &F
     // 5d. Shared recurring themes across >= 2 selected findings
     let mut themes: IndexMap<String, IndexSet<&str>> = IndexMap::new();
     for f in &selected {
-        for theme in extract_themes([f.title.as_str(), &f.summary].into_iter().chain(f.assumptions.iter().flatten().map(String::as_str)), 10) {
+        for theme in extract_themes([&*f.title, &f.summary].into_iter().chain(f.assumptions.iter().flatten().map(String::as_str)), 10) {
             themes.entry(theme).or_default().insert(&f.id);
         }
     }
@@ -820,7 +821,7 @@ pub fn build_finding_web_with_index(ctx: &Ctx, atlas: &KnowledgeAtlas, index: &F
     let themes: Vec<Value> = themes.into_iter().take(12).map(|(theme, ids)| json!({ "theme": theme, "count": ids.len(), "finding_ids": first(&sorted(ids), 15) })).collect();
 
     // 6. Build compact clusters (by_anchor, by_pin_path, components)
-    let members = |ids: &[&str]| ids.iter().filter_map(|id| atlas.records.get(*id)).collect::<Vec<_>>();
+    let members = |ids: &[&str]| ids.iter().filter_map(|id| atlas.records.get(id)).collect::<Vec<_>>();
     let by_anchor_view: Vec<Value> = hubs(&by_anchor).into_iter().map(|(anchor, ids)| {
         let (r, of) = (atlas.records.get(anchor), members(ids));
         let mut v = json!({
@@ -847,7 +848,7 @@ pub fn build_finding_web_with_index(ctx: &Ctx, atlas: &KnowledgeAtlas, index: &F
         json!({
             "component_id": i, "size": of.len(), "highest_severity": severity_name(highest(of)), "cross_stratum": strata.len() >= 2, "strata": in_order(strata),
             "anchors": first(&sorted(anchors), 10), "pin_paths": first(&sorted(paths), 8),
-            "themes": extract_themes(of.iter().flat_map(|f| [f.title.as_str(), &f.summary]), 5), "finding_ids": of.iter().map(|f| &f.id).collect::<Vec<_>>(),
+            "themes": extract_themes(of.iter().flat_map(|f| [&*f.title, &f.summary]), 5), "finding_ids": of.iter().map(|f| &f.id).collect::<Vec<_>>(),
         })
     }).collect();
 
@@ -901,7 +902,7 @@ pub fn build_finding_web_with_index(ctx: &Ctx, atlas: &KnowledgeAtlas, index: &F
     let question_views: Vec<Value> = open_questions.iter().take(max_open_questions)
         .map(|(q, state)| {
             let mut v = json!({ "id": q.id, "kind": q.kind, "state": state });
-            if let Some((id, state)) = tasks.get(&q.id).filter(|_| q.kind == "follow-up") {
+            if let Some((id, state)) = tasks.get(q.id.as_str()).filter(|_| q.kind == "follow-up") {
                 v["task"] = json!({ "id": id, "state": state });
             }
             v["targets"] = first(&q.targets, 8);

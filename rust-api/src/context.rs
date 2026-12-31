@@ -109,6 +109,33 @@ fn drop_later(old: Content) {
     }
 }
 
+/// Guard for a heavy background job (`App::heavy_job`), recording memory watch metrics and MCP corpus rebuild state.
+#[must_use = "the job ends when it is dropped"]
+pub struct HeavyJob {
+    _inner: crate::memory_watch::HeavyJob,
+    mcp: Option<Arc<Mutex<McpHealthState>>>,
+}
+
+impl Drop for HeavyJob {
+    fn drop(&mut self) {
+        if let Some(mcp) = &self.mcp {
+            let mut state = mcp.lock();
+            state.active_rebuilds = state.active_rebuilds.saturating_sub(1);
+            if state.active_rebuilds == 0 {
+                state.rebuild_since = None;
+            }
+        }
+    }
+}
+
+/// A heavy background job's turn (`App::heavy_turn`), until dropped.
+#[must_use = "the turn ends when it is dropped"]
+pub struct HeavyTurn {
+    // Dropped first: the job's end is recorded before the next job can start.
+    _job: HeavyJob,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
 /// The clock and the random sources. The replay answers all three from the trace.
 pub trait Host: Send + Sync {
     fn now(&self) -> Ms;
@@ -291,6 +318,12 @@ impl Memo {
         }
     }
 
+    /// Lets go of a value that is needed no more. It is made again if somebody asks for it after all.
+    pub fn forget<T: Send + Sync + 'static>(&self) {
+        let slot = self.slots.lock().remove(&TypeId::of::<T>());
+        drop(slot);
+    }
+
     pub fn set<T: Send + Sync + 'static>(&self, v: T) {
         let slot = self.slot_for(TypeId::of::<T>());
         let next = SlotState::Ready(Arc::new(v));
@@ -338,9 +371,15 @@ pub struct App {
     pub mcp_work: Mutex<WorkBudgets>,
     pub cache: Mutex<SnapshotCache>,
     write_overload: Mutex<WriteOverloadState>,
+    write_errors: Mutex<WriteErrorState>,
+    mcp_health: Arc<Mutex<McpHealthState>>,
     turns: OnceLock<Weak<crate::turns::Turns>>,
     /// How long each kind of work held the writer, and how long HTTP writes waited for it, over the last five minutes.
     writer_holds: Mutex<WriterHolds>,
+    /// Memory around heavy jobs (`memory_watch`). Set by the server only.
+    pub(crate) memory_watch: OnceLock<Arc<crate::memory_watch::MemoryWatch>>,
+    /// One permit: heavy jobs take turns (`heavy_turn`).
+    heavy: Arc<tokio::sync::Semaphore>,
     /// Set when snapshots are built beside the requests (`readWorkers`), as in production.
     pub snapshots: OnceLock<SnapshotService>,
     /// State of one module, by type: `ctx.app.state.get(|| Mutex::new(Replays::default()))`.
@@ -361,6 +400,48 @@ pub(crate) struct WriteOverloadStats {
     pub saturated: bool,
 }
 
+impl WriteOverloadStats {
+    /// True when an active refusal burst meets the incident threshold so component state and `incidents` agree (#128844).
+    pub(crate) fn is_degraded(&self) -> bool {
+        self.since.is_some() && (self.refusals >= 2 || self.refusals_5m >= 3 || self.saturated)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WriteErrorStats {
+    pub since: Option<Ms>,
+    pub until: Option<Ms>,
+    pub errors: u64,
+    pub errors_1m: u64,
+    pub errors_5m: u64,
+}
+
+impl WriteErrorStats {
+    /// True when a sustained burst of write-path HTTP 503 `internal-error` responses is active (#130237).
+    pub(crate) fn is_degraded(&self) -> bool {
+        self.since.is_some() && (self.errors >= 2 || self.errors_5m >= 3)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct McpHealthStats {
+    pub rebuilding: bool,
+    pub rebuild_since: Option<Ms>,
+    pub rebuild_gen: u64,
+    pub still_building_since: Option<Ms>,
+    pub still_building_until: Option<Ms>,
+    pub still_building: u64,
+    pub still_building_1m: u64,
+    pub still_building_5m: u64,
+}
+
+impl McpHealthStats {
+    /// True while an MCP corpus rebuild is active or recent `still-building` refusals are ongoing (#169297).
+    pub(crate) fn is_degraded(&self) -> bool {
+        self.rebuilding || self.still_building_since.is_some()
+    }
+}
+
 struct WriteBurst {
     since: Ms,
     until: Ms,
@@ -368,25 +449,25 @@ struct WriteBurst {
     retry_after: f64,
 }
 
-struct WriteOverloadState {
-    active: Option<WriteBurst>,
+struct TimedBurst {
+    since: Ms,
+    until: Ms,
+    count: u64,
+}
+
+struct RingCounter {
     buckets: [u32; OVERLOAD_RING_SECS],
     last_sec: i64,
     initialized: bool,
 }
 
-impl Default for WriteOverloadState {
+impl Default for RingCounter {
     fn default() -> Self {
-        Self {
-            active: None,
-            buckets: [0; OVERLOAD_RING_SECS],
-            last_sec: 0,
-            initialized: false,
-        }
+        Self { buckets: [0; OVERLOAD_RING_SECS], last_sec: 0, initialized: false }
     }
 }
 
-impl WriteOverloadState {
+impl RingCounter {
     fn advance(&mut self, sec: i64) {
         if !self.initialized {
             self.last_sec = sec;
@@ -410,6 +491,12 @@ impl WriteOverloadState {
         self.last_sec = sec;
     }
 
+    fn record(&mut self, sec: i64) {
+        self.advance(sec);
+        let idx = sec.rem_euclid(OVERLOAD_RING_SECS as i64) as usize;
+        self.buckets[idx] = self.buckets[idx].saturating_add(1);
+    }
+
     fn sum_window(&self, sec: i64, window_secs: usize) -> u64 {
         if !self.initialized || sec < self.last_sec {
             return 0;
@@ -426,6 +513,29 @@ impl WriteOverloadState {
         }
         total
     }
+}
+
+#[derive(Default)]
+struct WriteOverloadState {
+    active: Option<WriteBurst>,
+    ring: RingCounter,
+    /// The refusals of the last day by class and reason. `ring` and `active` forget them after five minutes and 30 s.
+    day: Ring<ByKey<Refused>, DAY_MINUTES>,
+}
+
+#[derive(Default)]
+struct WriteErrorState {
+    active: Option<TimedBurst>,
+    ring: RingCounter,
+}
+
+#[derive(Default)]
+struct McpHealthState {
+    active_rebuilds: usize,
+    rebuild_since: Option<Ms>,
+    rebuild_gen: u64,
+    still_building: Option<TimedBurst>,
+    ring: RingCounter,
 }
 
 const HOLD_RING_SECS: usize = 300;
@@ -504,10 +614,143 @@ impl HoldRing {
     }
 }
 
+/// Buckets of one time unit each (a second, a minute), oldest first, for the last `KEEP` units. A unit in which nothing happened
+/// has none.
+pub(crate) struct Ring<B, const KEEP: usize> {
+    buckets: std::collections::VecDeque<(i64, B)>,
+}
+
+impl<B, const KEEP: usize> Default for Ring<B, KEEP> {
+    fn default() -> Self {
+        Ring { buckets: Default::default() }
+    }
+}
+
+impl<B: Default, const KEEP: usize> Ring<B, KEEP> {
+    /// The bucket of unit `t`, for something that happened in it.
+    pub(crate) fn at(&mut self, t: i64) -> &mut B {
+        // A clock that moved back (tests) starts over.
+        if self.buckets.back().is_some_and(|(u, _)| *u > t) {
+            self.buckets.clear();
+        }
+        while self.buckets.front().is_some_and(|(u, _)| *u <= t - KEEP as i64) {
+            self.buckets.pop_front();
+        }
+        if self.buckets.back().is_none_or(|(u, _)| *u != t) {
+            self.buckets.push_back((t, B::default()));
+        }
+        &mut self.buckets.back_mut().expect("the bucket of this unit").1
+    }
+
+    /// The buckets of the last `units` up to `t`.
+    pub(crate) fn last(&self, t: i64, units: usize) -> impl Iterator<Item = &B> {
+        self.buckets.iter().filter(move |(u, _)| *u > t - units as i64 && *u <= t).map(|(_, b)| b)
+    }
+}
+
+/// One time an Assign request took the writer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AssignRound {
+    /// How long it waited for its turn and the writer in this round.
+    pub turn_ms: u64,
+    /// How long it waited before this round for `prepare` (the knowledge atlas), with the writer given back. None in its first round.
+    pub prepare_ms: Option<u64>,
+}
+
+/// What Assign requests waited for: the writer, or the atlas. `waits` cannot tell: it has one entry for each round with the time
+/// since admission, so its count is the rounds, and its total has the wait of a first round again in every later one.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct AssignAgg {
+    /// Requests that took the writer for the first time.
+    pub requests: u64,
+    /// The wait for the turn and the writer, of each round: its count is the rounds.
+    pub turn: HoldAgg,
+    /// The wait for `prepare`, of each round after a first.
+    pub prepare: HoldAgg,
+}
+
+impl AssignAgg {
+    fn add(&mut self, r: AssignRound) {
+        self.turn.add(r.turn_ms);
+        match r.prepare_ms {
+            Some(ms) => self.prepare.add(ms),
+            None => self.requests += 1,
+        }
+    }
+
+    fn merge(&mut self, o: &AssignAgg) {
+        self.requests += o.requests;
+        self.turn.merge(&o.turn);
+        self.prepare.merge(&o.prepare);
+    }
+
+    fn to_json(self) -> Value {
+        serde_json::json!({
+            "requests": self.requests,
+            "rounds": self.turn.count,
+            "turn_wait": { "total_ms": self.turn.total_ms, "max_ms": self.turn.max_ms },
+            "prepare_wait": { "count": self.prepare.count, "total_ms": self.prepare.total_ms, "max_ms": self.prepare.max_ms },
+        })
+    }
+}
+
+/// How often, how long in all and the longest, by key. The keys are few (the causes of an atlas build, the reasons of a refusal).
+pub(crate) struct ByKey<K>(Vec<(K, HoldAgg)>);
+
+impl<K> Default for ByKey<K> {
+    fn default() -> Self {
+        ByKey(Vec::new())
+    }
+}
+
+impl<K: Copy + PartialEq> ByKey<K> {
+    /// One more of `key`, which took `ms`.
+    pub(crate) fn note(&mut self, key: K, ms: u64) {
+        self.add(key, &HoldAgg { count: 1, total_ms: ms, max_ms: ms });
+    }
+
+    fn add(&mut self, key: K, a: &HoldAgg) {
+        match self.0.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, kept)) => kept.merge(a),
+            None => self.0.push((key, *a)),
+        }
+    }
+
+    /// The sum of `buckets`, the most frequent key first. `label` orders keys that are as frequent.
+    pub(crate) fn sum<'a, L: Ord>(buckets: impl Iterator<Item = &'a ByKey<K>>, label: impl Fn(&K) -> L) -> Vec<(K, HoldAgg)>
+    where
+        K: 'a,
+    {
+        let mut all = ByKey::default();
+        for b in buckets {
+            for (key, a) in &b.0 {
+                all.add(*key, a);
+            }
+        }
+        all.0.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| label(&a.0).cmp(&label(&b.0))));
+        all.0
+    }
+}
+
+/// A day of minutes: for what happens too seldom to read from five minutes.
+const DAY_MINUTES: usize = 24 * 60;
+/// The class of a refused write, if it had one, and the reason (`App::record_write_refusal_of`).
+type Refused = (Option<crate::turns::Class>, &'static str);
+
+/// `{ "1h": [...], "24h": [...] }` of what `ring` counted up to minute `min`, with each entry made by `entry`.
+fn hour_and_day<K: Copy + PartialEq, L: Ord>(ring: &Ring<ByKey<K>, DAY_MINUTES>, min: i64, label: impl Fn(&K) -> L, entry: impl Fn(&K, &HoldAgg) -> Value) -> Value {
+    let list = |minutes: usize| ByKey::sum(ring.last(min, minutes), &label).iter().map(|(k, a)| entry(k, a)).collect::<Value>();
+    serde_json::json!({ "1h": list(60), "24h": list(DAY_MINUTES) })
+}
+
 #[derive(Default)]
 struct WriterHolds {
     holds: HoldRing,
     waits: HoldRing,
+    /// What the Assign requests among `waits` waited for.
+    assign: Ring<AssignAgg, HOLD_RING_SECS>,
+    /// Builds of the knowledge atlas for work packets, by cause.
+    atlas: Ring<ByKey<&'static str>, DAY_MINUTES>,
 }
 
 impl App {
@@ -515,12 +758,67 @@ impl App {
         App {
             host, outbound, loader, config: RwLock::new(config.into()), secrets: RwLock::new(secrets.into()), flags: RwLock::new(flags.into()), content: RwLock::new(content), publication: Mutex::default(),
             limiter: Default::default(), ip_limiter: Default::default(), mcp_work: Default::default(), cache: Default::default(), snapshots: OnceLock::new(), state: Memo::default(),
-            write_overload: Mutex::default(), turns: OnceLock::new(), writer_holds: Mutex::default(),
+            write_overload: Mutex::default(), write_errors: Mutex::default(), mcp_health: Arc::new(Mutex::default()), turns: OnceLock::new(), writer_holds: Mutex::default(), memory_watch: OnceLock::new(),
+            heavy: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
     pub(crate) fn attach_turns(&self, turns: &Arc<crate::turns::Turns>) {
         let _ = self.turns.set(Arc::downgrade(turns));
+    }
+
+    /// Runs an outbound call without holding any SQLite connection (used for pre-writer GitHub device-flow starts, #131707).
+    pub fn call_outbound(&self, dep: &str, function: &str, args: &[Value]) -> Res<Value> {
+        self.outbound.call(dep, function, args).map_err(|e| match e {
+            CallError::Api(e) => e.into(),
+            CallError::Other(_) | CallError::Pending => ApiError::new(Category::Unavailable, "internal-error").into(),
+            CallError::NotPorted(what) => Error::NotPorted(what),
+        })
+    }
+
+    /// Records `job` in the memory watch until the guard drops: when it ran, and how high the resident memory went meanwhile.
+    /// Also tracks active MCP corpus rebuilds (`mcp-corpus` / `mcp-corpus-beside`) for `/api/v1/status` observability (#169297).
+    pub fn heavy_job(&self, job: &'static str) -> HeavyJob {
+        let inner = crate::memory_watch::HeavyJob::start(self.memory_watch.get(), job);
+        let mcp = if matches!(job, "mcp-corpus" | "mcp-corpus-beside") {
+            let now = self.host.now();
+            let mut state = self.mcp_health.lock();
+            state.active_rebuilds = state.active_rebuilds.saturating_add(1);
+            state.rebuild_since.get_or_insert(now);
+            state.rebuild_gen = state.rebuild_gen.saturating_add(1);
+            Some(self.mcp_health.clone())
+        } else {
+            None
+        };
+        HeavyJob { _inner: inner, mcp }
+    }
+
+    /// Waits for the turn of a heavy background job: content sync, export and snapshot builds each add several GB of
+    /// resident memory for a minute or two, and the memory cgroup kills the API (`MemoryMax=24G`) when some of them overlap.
+    /// The job is recorded in the memory watch while it has the turn.
+    pub async fn heavy_turn(&self, job: &'static str) -> HeavyTurn {
+        // The semaphore is never closed, so the permit is always there.
+        let permit = self.heavy.clone().acquire_owned().await.ok();
+        HeavyTurn { _job: self.heavy_job(job), _permit: permit }
+    }
+
+    /// The turn, if no other heavy job has it.
+    pub fn try_heavy_turn(&self, job: &'static str) -> Option<HeavyTurn> {
+        let permit = self.heavy.clone().try_acquire_owned().ok()?;
+        Some(HeavyTurn { _job: self.heavy_job(job), _permit: Some(permit) })
+    }
+
+    /// For a thread outside the runtime: asks again every 250 ms until it has the turn, or until `give_up`.
+    pub fn heavy_turn_blocking(&self, job: &'static str, mut give_up: impl FnMut() -> bool) -> Option<HeavyTurn> {
+        loop {
+            if let Some(turn) = self.try_heavy_turn(job) {
+                return Some(turn);
+            }
+            if give_up() {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
     }
 
     /// One hold of the writer by `job` (a background job, a content-sync step, or `http:<METHOD> <route>`), in milliseconds.
@@ -529,14 +827,35 @@ impl App {
         self.writer_holds.lock().holds.add(sec, job.into(), ms);
     }
 
-    /// How long an HTTP write of `class` waited for the writer before it held it (or gave up), in milliseconds.
-    pub(crate) fn note_writer_wait(&self, class: &'static str, ms: u64) {
+    /// How long an HTTP write of `class` waited for the writer before it held it (or gave up), in milliseconds, counted from its
+    /// admission. `round`: for an Assign request that holds it now, what it waited for since its last round.
+    pub(crate) fn note_writer_wait(&self, class: &'static str, ms: u64, round: Option<AssignRound>) {
         let sec = self.host.now().div_euclid(1_000);
-        self.writer_holds.lock().waits.add(sec, class.to_owned(), ms);
+        let mut w = self.writer_holds.lock();
+        w.waits.add(sec, class.to_owned(), ms);
+        if let Some(round) = round {
+            w.assign.at(sec).add(round);
+        }
     }
 
-    /// The writer's holds and waits over the last minute and five minutes. None when nothing was recorded in five minutes (always so
-    /// outside the server: replay and the in-process tests answer requests without it).
+    /// One build of the knowledge atlas for work packets: why the one kept did not serve (`atlas_cache`), and how long it took.
+    pub(crate) fn note_atlas_build(&self, cause: &'static str, ms: u64) {
+        let min = self.host.now().div_euclid(60_000);
+        self.writer_holds.lock().atlas.at(min).note(cause, ms);
+    }
+
+    /// The builds of the knowledge atlas for work packets over the last hour and day, by cause, the most frequent first. An Assign
+    /// request that finds the atlas out of date waits for the build with the writer given back (`AssignAgg::prepare`). They are
+    /// counted since the process started.
+    pub fn atlas_build_stats(&self) -> Value {
+        let min = self.host.now().div_euclid(60_000);
+        let w = self.writer_holds.lock();
+        hour_and_day(&w.atlas, min, |cause| *cause, |cause, a| serde_json::json!({ "cause": cause, "count": a.count, "total_ms": a.total_ms, "max_ms": a.max_ms }))
+    }
+
+    /// The writer's holds and waits over the last minute and five minutes, and what the Assign requests among the waits waited for
+    /// (`AssignAgg`). None when nothing was recorded in five minutes (always so outside the server: replay and the in-process tests
+    /// answer requests without it).
     pub(crate) fn writer_hold_stats(&self) -> Option<Value> {
         let sec = self.host.now().div_euclid(1_000);
         let mut w = self.writer_holds.lock();
@@ -546,6 +865,8 @@ impl App {
             return None;
         }
         let (h1, h5, w1, w5) = (w.holds.window(sec, 60), w.holds.window(sec, HOLD_RING_SECS), w.waits.window(sec, 60), w.waits.window(sec, HOLD_RING_SECS));
+        let assign = |secs: usize| w.assign.last(sec, secs).fold(AssignAgg::default(), |mut all, a| { all.merge(a); all });
+        let (a1, a5) = (assign(60), assign(HOLD_RING_SECS));
         drop(w);
         let busy = |t: &[(String, HoldAgg)], secs: u64| {
             let ms: u64 = t.iter().map(|(_, a)| a.total_ms).sum();
@@ -560,16 +881,24 @@ impl App {
             "holds_5m": HoldAgg::top(&h5, WRITER_TOP),
             "waits_1m": HoldAgg::top(&w1, WRITER_TOP),
             "waits_5m": HoldAgg::top(&w5, WRITER_TOP),
+            "assign_1m": a1.to_json(),
+            "assign_5m": a5.to_json(),
         }))
     }
 
-    pub(crate) fn record_write_refusal(&self, saturated: bool, waiting: usize) -> (u64, f64) {
+    pub fn record_write_refusal(&self, saturated: bool, waiting: usize) -> (u64, f64) {
+        self.record_write_refusal_of(None, "unspecified", saturated, waiting)
+    }
+
+    /// `record_write_refusal` by a caller that knows the class of the write, if it has one yet, and why it is refused. Both are
+    /// kept for a day (`write_refusal_history`). The reasons are those of `Server::busy`, "regain" (a handler gave the writer back
+    /// for a call to the outside and did not get it again in time) and "sqlite-busy" (SQLite itself was locked).
+    pub(crate) fn record_write_refusal_of(&self, class: Option<crate::turns::Class>, reason: &'static str, saturated: bool, waiting: usize) -> (u64, f64) {
         let now = self.host.now();
         let sec = now.div_euclid(1_000);
         let mut overload = self.write_overload.lock();
-        overload.advance(sec);
-        let idx = sec.rem_euclid(OVERLOAD_RING_SECS as i64) as usize;
-        overload.buckets[idx] = overload.buckets[idx].saturating_add(1);
+        overload.ring.record(sec);
+        overload.day.at(now.div_euclid(60_000)).note((class, reason), 0);
         let until = now + 2 * crate::app::CACHE_MS;
         let refusals = match overload.active.as_mut() {
             Some(active) if (active.since..active.until).contains(&now) => {
@@ -589,12 +918,34 @@ impl App {
         (refusals, retry_after)
     }
 
-    /// Keep one cache key per burst until two public cache periods after its last refusal.
-    /// A new burst must not revive an old status generated just before recovery.
-    pub(crate) fn write_overload_since(&self) -> Option<Ms> {
+    /// Record a write refusal using live write-queue pressure from attached `Turns`, if present.
+    pub(crate) fn record_write_refusal_now(&self, class: Option<crate::turns::Class>, reason: &'static str) -> (u64, f64) {
+        let p = self.turns.get().and_then(Weak::upgrade).map(|t| t.pressure()).unwrap_or_default();
+        self.record_write_refusal_of(class, reason, p.saturated, p.waiting)
+    }
+
+    /// The refused writes of the last hour and day, by class and reason, the most frequent first. None when the day has none: they
+    /// are counted since the process started.
+    pub(crate) fn write_refusal_history(&self) -> Option<Value> {
+        let min = self.host.now().div_euclid(60_000);
         let overload = self.write_overload.lock();
-        let active = overload.active.as_ref()?;
-        (active.since..active.until).contains(&self.host.now()).then_some(active.since)
+        overload.day.last(min, DAY_MINUTES).next()?;
+        let label = |(class, reason): &Refused| (class.map(crate::turns::Class::label), *reason);
+        Some(hour_and_day(&overload.day, min, label, |(class, reason), a| {
+            let mut entry = serde_json::Map::new();
+            if let Some(class) = class {
+                entry.insert("class".into(), class.label().into());
+            }
+            entry.insert("reason".into(), (*reason).into());
+            entry.insert("count".into(), a.count.into());
+            entry.into()
+        }))
+    }
+
+    /// Cache-key tag for `/api/v1/status` covering both active write-overload telemetry and degraded transition (#128844).
+    pub(crate) fn write_overload_cache_tag(&self) -> Option<String> {
+        let stats = self.write_overload_stats();
+        stats.since.map(|since| format!("{since}:{}", u8::from(stats.is_degraded())))
     }
 
     /// Snapshot active write-overload burst, rolling 1m/5m refusal counts, and live write-queue pressure.
@@ -604,8 +955,8 @@ impl App {
         let now = self.host.now();
         let sec = now.div_euclid(1_000);
         let overload = self.write_overload.lock();
-        let refusals_1m = overload.sum_window(sec, 60);
-        let refusals_5m = overload.sum_window(sec, OVERLOAD_RING_SECS);
+        let refusals_1m = overload.ring.sum_window(sec, 60);
+        let refusals_5m = overload.ring.sum_window(sec, OVERLOAD_RING_SECS);
         match overload.active.as_ref().filter(|active| (active.since..active.until).contains(&now)) {
             Some(active) => WriteOverloadStats {
                 since: Some(active.since),
@@ -628,6 +979,110 @@ impl App {
                 saturated: pressure.saturated,
             },
         }
+    }
+
+    /// Record a write-path HTTP 503 `internal-error` failure in the rolling 5-minute window (#130237).
+    pub fn record_write_internal_error(&self) -> u64 {
+        let now = self.host.now();
+        let sec = now.div_euclid(1_000);
+        let mut errors = self.write_errors.lock();
+        errors.ring.record(sec);
+        let until = now + 2 * crate::app::CACHE_MS;
+        match errors.active.as_mut() {
+            Some(active) if (active.since..active.until).contains(&now) => {
+                active.until = until;
+                active.count = active.count.saturating_add(1);
+                active.count
+            }
+            _ => {
+                errors.active = Some(TimedBurst { since: now, until, count: 1 });
+                1
+            }
+        }
+    }
+
+    /// Cache-key tag for `/api/v1/status` covering both active write-error telemetry and degraded transition (#130237).
+    pub(crate) fn write_error_cache_tag(&self) -> Option<String> {
+        let stats = self.write_error_stats();
+        stats.since.map(|since| format!("{since}:{}", u8::from(stats.is_degraded())))
+    }
+
+    /// Snapshot active write-path HTTP 503 `internal-error` burst and rolling 1m/5m counts (#130237).
+    pub(crate) fn write_error_stats(&self) -> WriteErrorStats {
+        let now = self.host.now();
+        let sec = now.div_euclid(1_000);
+        let errors = self.write_errors.lock();
+        let errors_1m = errors.ring.sum_window(sec, 60);
+        let errors_5m = errors.ring.sum_window(sec, OVERLOAD_RING_SECS);
+        match errors.active.as_ref().filter(|active| (active.since..active.until).contains(&now)) {
+            Some(active) => WriteErrorStats {
+                since: Some(active.since),
+                until: Some(active.until),
+                errors: active.count,
+                errors_1m,
+                errors_5m,
+            },
+            None => WriteErrorStats {
+                since: None,
+                until: None,
+                errors: 0,
+                errors_1m,
+                errors_5m,
+            },
+        }
+    }
+
+    /// Record an MCP `still-building` refusal in the rolling 5-minute window (#169297).
+    pub fn record_mcp_still_building(&self) -> u64 {
+        let now = self.host.now();
+        let sec = now.div_euclid(1_000);
+        let mut mcp = self.mcp_health.lock();
+        mcp.ring.record(sec);
+        let until = now + 2 * crate::app::CACHE_MS;
+        match mcp.still_building.as_mut() {
+            Some(active) if (active.since..active.until).contains(&now) => {
+                active.until = until;
+                active.count = active.count.saturating_add(1);
+                active.count
+            }
+            _ => {
+                mcp.still_building = Some(TimedBurst { since: now, until, count: 1 });
+                1
+            }
+        }
+    }
+
+    /// Snapshot active MCP corpus rebuild state and recent `still-building` refusal burst (#169297).
+    pub(crate) fn mcp_health_stats(&self) -> McpHealthStats {
+        let now = self.host.now();
+        let sec = now.div_euclid(1_000);
+        let mcp = self.mcp_health.lock();
+        let still_building_1m = mcp.ring.sum_window(sec, 60);
+        let still_building_5m = mcp.ring.sum_window(sec, OVERLOAD_RING_SECS);
+        let active = mcp.still_building.as_ref().filter(|active| (active.since..active.until).contains(&now));
+        McpHealthStats {
+            rebuilding: mcp.active_rebuilds > 0,
+            rebuild_since: mcp.rebuild_since,
+            rebuild_gen: mcp.rebuild_gen,
+            still_building_since: active.map(|a| a.since),
+            still_building_until: active.map(|a| a.until),
+            still_building: active.map_or(0, |a| a.count),
+            still_building_1m,
+            still_building_5m,
+        }
+    }
+
+    /// Cache-key tag for `/api/v1/status` when MCP corpus rebuild or `still-building` degradation is active (#169297).
+    pub(crate) fn mcp_status_tag(&self) -> Option<String> {
+        let stats = self.mcp_health_stats();
+        stats.is_degraded().then(|| {
+            format!(
+                "r{}-{}-{}",
+                u8::from(stats.rebuilding),
+                stats.rebuild_gen,
+                stats.still_building_since.unwrap_or(0),
+            )
+        })
     }
 
     pub fn ctx(self: &Arc<App>, db: Db) -> Ctx {
@@ -944,6 +1399,58 @@ mod hold_ring_tests {
         r.add(2_000, "a".into(), 5);
         r.add(1_000, "b".into(), 7);
         assert_eq!(r.window(1_000, HOLD_RING_SECS), vec![("b".into(), HoldAgg { count: 1, total_ms: 7, max_ms: 7 })]);
+    }
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::{AssignAgg, AssignRound, ByKey, DAY_MINUTES, HOLD_RING_SECS, HoldAgg, Ring, hour_and_day};
+    use serde_json::json;
+
+    #[test]
+    fn assign_rounds_split_the_wait_into_turn_and_prepare() {
+        let mut r: Ring<AssignAgg, HOLD_RING_SECS> = Ring::default();
+        let sum = |r: &Ring<AssignAgg, HOLD_RING_SECS>, t, secs| r.last(t, secs).fold(AssignAgg::default(), |mut all, a| { all.merge(a); all });
+        // Two requests went on at once. A third found the atlas out of date, waited 6 s for it and took the writer again.
+        r.at(1_000).add(AssignRound { turn_ms: 40, prepare_ms: None });
+        r.at(1_000).add(AssignRound { turn_ms: 15, prepare_ms: None });
+        r.at(1_000).add(AssignRound { turn_ms: 5, prepare_ms: None });
+        r.at(1_006).add(AssignRound { turn_ms: 25, prepare_ms: Some(6_000) });
+        let five = sum(&r, 1_006, HOLD_RING_SECS);
+        assert_eq!(five, AssignAgg { requests: 3, turn: HoldAgg { count: 4, total_ms: 85, max_ms: 40 }, prepare: HoldAgg { count: 1, total_ms: 6_000, max_ms: 6_000 } });
+        assert_eq!(five.to_json(), json!({ "requests": 3, "rounds": 4, "turn_wait": { "total_ms": 85, "max_ms": 40 }, "prepare_wait": { "count": 1, "total_ms": 6_000, "max_ms": 6_000 } }));
+        // A window that begins after the first round has the later round only.
+        assert_eq!(sum(&r, 1_006, 5), AssignAgg { requests: 0, turn: HoldAgg { count: 1, total_ms: 25, max_ms: 25 }, prepare: HoldAgg { count: 1, total_ms: 6_000, max_ms: 6_000 } });
+        // Five minutes after second 1000 it is gone, also from the ring; 1006 stays.
+        r.at(1_300).add(AssignRound { turn_ms: 1, prepare_ms: None });
+        assert_eq!((r.buckets.len(), sum(&r, 1_300, HOLD_RING_SECS).requests), (2, 1));
+        // A clock that moved back starts over.
+        r.at(900).add(AssignRound { turn_ms: 2, prepare_ms: None });
+        assert_eq!((r.buckets.len(), sum(&r, 900, HOLD_RING_SECS).turn.total_ms), (1, 2));
+    }
+
+    #[test]
+    fn an_hour_and_a_day_by_key_with_the_most_frequent_first() {
+        let mut r: Ring<ByKey<&'static str>, DAY_MINUTES> = Ring::default();
+        let (day, now) = (DAY_MINUTES as i64, 5_000);
+        r.at(now - day).note("start", 9_000); // a day ago to the minute: out
+        r.at(now - day + 1).note("import", 7_000);
+        r.at(now - 60).note("designation", 6_500); // an hour ago to the minute: out of the hour
+        for (minute, ms) in [(59, 6_000), (30, 7_400), (0, 6_200)] {
+            r.at(now - minute).note("promotion", ms);
+        }
+        r.at(now).note("designation", 6_100);
+        let entry = |cause: &&'static str, a: &HoldAgg| json!({ "cause": cause, "count": a.count, "total_ms": a.total_ms, "max_ms": a.max_ms });
+        assert_eq!(hour_and_day(&r, now, |c| *c, entry), json!({
+            "1h": [{ "cause": "promotion", "count": 3, "total_ms": 19_600, "max_ms": 7_400 }, { "cause": "designation", "count": 1, "total_ms": 6_100, "max_ms": 6_100 }],
+            "24h": [
+                { "cause": "promotion", "count": 3, "total_ms": 19_600, "max_ms": 7_400 }, { "cause": "designation", "count": 2, "total_ms": 12_600, "max_ms": 6_500 },
+                { "cause": "import", "count": 1, "total_ms": 7_000, "max_ms": 7_000 },
+            ],
+        }));
+        // The ring itself lets go of what is older than a day at the next event.
+        assert_eq!(r.buckets.front().map(|b| b.0), Some(now - day + 1));
+        assert_eq!(hour_and_day(&r, now + 2 * day, |c| *c, entry), json!({ "1h": [], "24h": [] }));
     }
 }
 

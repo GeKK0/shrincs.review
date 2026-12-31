@@ -49,6 +49,22 @@ pub const DEFAULT_EXCLUDED_PIN_KEYS: [&str; 11] = [
     "famC-quip", "famC-hashsig", "famB-lock", "famB-ledger", "impl-bench",
 ];
 
+/// Canonical per-pin excluded non-consensus path prefixes (#146301),
+/// synchronized with `policy/dispatch.yaml` `excluded_pin_path_prefixes`.
+pub const DEFAULT_EXCLUDED_PIN_PATH_PREFIXES: &[(&str, &[&str])] = &[(
+    "ext-libsecp521r1",
+    &[
+        "p521/src/modules/musig/",
+        "p521/include/secp521r1_musig.h",
+        "p521/src/modules/ecdsa",
+        "p521/include/secp521r1_ecdsa",
+        "p521/src/modules/ellswift/",
+        "p521/include/secp521r1_ellswift.h",
+        "p521/src/modules/ecdh/",
+        "p521/include/secp521r1_ecdh.h",
+    ],
+)];
+
 /// The strata policy of a checkout without policy/strata.yaml (`DEFAULT_STRATA_POLICY`).
 pub static DEFAULT_STRATA_POLICY: LazyLock<Value> = LazyLock::new(|| json!({
     "version": "strata-3",
@@ -66,6 +82,7 @@ pub static DEFAULT_STRATA_POLICY: LazyLock<Value> = LazyLock::new(|| json!({
                 "ext-rfc9496-decaf448", "ext-libdecaf", "ext-schnorr448", "ext-golditree-bips",
                 "ext-boringssl-p521", "ext-go-p521", "ext-rustcrypto-p521", "ext-noble-curves-p521",
                 "ext-pyca-cryptography-p521", "ext-mbedtls-p521", "ext-wolfssl-p521", "ext-bc-java-p521", "ext-ring-ecc", "ext-libsecp521r1", "ext-hashstone-bips", "ext-bip363",
+                "ext-waystone-pr1-wayscript", "ext-waystone-pr2-waystone", "ext-waystone-pr3-secp521r1",
             ],
         },
         "core-consensus": {

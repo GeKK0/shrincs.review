@@ -4,18 +4,19 @@
 //!
 //! TypeScript builds one index per state of the designations. Here the index of the static entries is kept with the content; the
 //! derived entries have a small one of their own, and what retired tasks count for is taken off.
+use crate::checker::packed_json::Json;
+use super::lists::Lists;
 use super::corpus::{Corpus, DupIndex, Entry, Live, duplicate_texts, is_compared, target_of, word_hash};
 use crate::{checker::{follow_ups::normalise_text, text::{locale_cmp, tokens}}, util::Res};
 use indexmap::{IndexMap, IndexSet};
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
-use serde_json::Value;
 use std::collections::HashSet;
 
 /// The words of the targets, link targets and pinned paths of an entry.
 fn meta_words(e: &Entry) -> Vec<u64> {
     let path = |p| pin_path(p).unwrap_or("");
-    let text = e.targets.iter().map(String::as_str).chain(e.links().map(target_of)).chain(e.pins().map(path)).collect::<Vec<_>>().join(" ");
+    let text = e.targets.iter().map(|t| t.as_str()).chain(e.links().map(target_of)).chain(e.pins().map(path)).collect::<Vec<_>>().join(" ");
     tokens(&text).iter().map(|w| word_hash(w)).collect()
 }
 
@@ -24,24 +25,24 @@ fn all_words(e: &Entry, meta: &[u64]) -> FxHashSet<u64> {
     duplicate_texts(e).into_iter().flat_map(|t| t.words).chain(meta.iter().copied()).collect()
 }
 
-fn pin_path(pin: &Value) -> Option<&str> {
-    pin.get("path").and_then(Value::as_str).filter(|p| !p.is_empty())
+fn pin_path(pin: &Json) -> Option<&str> {
+    pin.get("path").and_then(Json::as_str).filter(|p| !p.is_empty())
 }
 
 /// Task IDs this record explicitly answers (front-matter task/subject only).
 fn task_ids(e: &Entry) -> impl Iterator<Item = &str> {
-    let task = if matches!(e.kind, "finding" | "graveyard") { e.raw("task").and_then(Value::as_str) } else { None };
+    let task = if matches!(e.kind, "finding" | "graveyard") { e.raw("task").and_then(Json::as_str) } else { None };
     task.into_iter().chain(e.subject()).filter(|t| t.strip_prefix("TASK-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
 }
 
 fn lease_id(e: &Entry) -> Option<&str> {
-    if matches!(e.kind, "finding" | "graveyard") { e.raw("lease").and_then(Value::as_str).filter(|l| !l.is_empty()) } else { None }
+    if matches!(e.kind, "finding" | "graveyard") { e.raw("lease").and_then(Json::as_str).filter(|l| !l.is_empty()) } else { None }
 }
 
 /// COD/IMP/SPC/... node IDs from targets and links; used for shared-target context.
 fn node_ids(e: &Entry) -> IndexSet<&str> {
     const NODES: [&str; 9] = ["COD-", "IMP-", "SPC-", "CON-", "QST-", "EXP-", "PRF-", "TVS-", "ADP-"];
-    e.targets.iter().map(String::as_str).chain(e.links().map(target_of)).filter(|id| NODES.iter().any(|n| id.starts_with(n))).collect()
+    e.targets.iter().map(|t| t.as_str()).chain(e.links().map(target_of)).filter(|id| NODES.iter().any(|n| id.starts_with(n))).collect()
 }
 
 /// Pinned source paths; used for shared-file context.
@@ -55,7 +56,7 @@ pub struct RelatedIndex {
     /// How many entries are compared at all.
     total: usize,
     /// Word of the metadata -> entries.
-    meta: FxHashMap<u64, Vec<u32>>,
+    meta: Lists,
     /// Word -> how many entries have it in a text or the metadata.
     frequency: FxHashMap<u64, u32>,
     /// Task ID and lease ID -> the entries that answer them.
@@ -66,11 +67,11 @@ pub struct RelatedIndex {
 impl RelatedIndex {
     pub(super) fn build(entries: &[Entry]) -> RelatedIndex {
         let words: Vec<Option<(Vec<u64>, FxHashSet<u64>)>> = entries.par_iter().map(|e| is_compared(e).then(|| { let meta = meta_words(e); let all = all_words(e, &meta); (meta, all) })).collect();
-        let mut out = RelatedIndex::default();
+        let (mut out, mut in_meta) = (RelatedIndex::default(), vec![]);
         for (i, (e, words)) in entries.iter().zip(words).enumerate() {
             let (i, Some((meta, all))) = (i as u32, words) else { continue };
             out.total += 1;
-            meta.into_iter().for_each(|w| out.meta.entry(w).or_default().push(i));
+            in_meta.extend(meta.into_iter().map(|w| (w, i)));
             all.into_iter().for_each(|w| *out.frequency.entry(w).or_default() += 1);
             for t in task_ids(e).collect::<IndexSet<_>>() {
                 out.by_task.entry(t.to_owned()).or_default().push(i);
@@ -79,6 +80,8 @@ impl RelatedIndex {
                 out.by_lease.entry(l.to_owned()).or_default().push(i);
             }
         }
+        out.meta = Lists::of(in_meta);
+        out.frequency.shrink_to_fit();
         out
     }
 }
@@ -166,13 +169,13 @@ pub fn rank_related_records<'a>(c: &'a Corpus, drafts: &[&str], limit: usize, le
     let hashes: Vec<u64> = norms.iter().map(|n| word_hash(n)).collect();
     let mut found: IndexMap<u32, Scored, FxBuildHasher> = IndexMap::default();
     for (texts, related, first) in index.segments {
-        exact.extend(hashes.iter().filter_map(|h| texts.norms.get(h)).flatten().map(|t| texts.texts[*t as usize].0 + first));
+        exact.extend(hashes.iter().flat_map(|h| texts.norms.get(*h)).map(|t| texts.texts[*t as usize].0 + first));
         let mut shared = vec![0.0; texts.texts.len()];
         for (w, weight) in &terms {
-            for t in texts.words.get(w).into_iter().flatten() {
+            for t in texts.words.get(*w) {
                 shared[*t as usize] += weight;
             }
-            for i in related.meta.get(w).into_iter().flatten() {
+            for i in related.meta.get(*w) {
                 found.entry(i + first).or_default().meta += weight;
             }
         }

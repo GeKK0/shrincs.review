@@ -15,7 +15,7 @@ fn ask_task_copies_pins_from_its_actual_targets() {
     let mut repo = loader::load_repo(Path::new(&env.root())).unwrap();
     repo.nodes.push(Arc::new(RecordFile {
         path: "graph/code/COD-net-node-p521-params.md".into(),
-        body: String::new(),
+        body: "".into(),
         data: json!({
             "id": "COD-net-node-p521-params",
             "type": "code-location",
@@ -28,7 +28,7 @@ fn ask_task_copies_pins_from_its_actual_targets() {
                 { "pin": "PIN-R0-net-node", "path": "src/script/p2mr.cpp" },
                 { "pin": "PIN-R0-bip", "path": "SHRINCS.md" }
             ]
-        }),
+        }).into(),
     }));
     let baseline = repo.baseline_current.clone();
     let ctx = env.app.ctx(Db::hold(&env.db));
@@ -72,7 +72,7 @@ fn ask_task_copies_pins_from_its_actual_targets() {
 fn target_node(pins: Value) -> Arc<RecordFile> {
     Arc::new(RecordFile {
         path: "graph/code/COD-restore-target.md".into(),
-        body: String::new(),
+        body: "".into(),
         data: json!({
             "id": "COD-restore-target",
             "type": "code-location",
@@ -81,7 +81,7 @@ fn target_node(pins: Value) -> Arc<RecordFile> {
             "authors": [9000003],
             "baseline": "R0",
             "pins": pins
-        }),
+        }).into(),
     })
 }
 

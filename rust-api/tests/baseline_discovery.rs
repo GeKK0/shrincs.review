@@ -126,7 +126,7 @@ fn baseline_route_advertised_paths_exist_and_baseline_tool_serves_current() {
 }
 
 #[test]
-fn baseline_route_lineage_tree_documents_id_not_target() {
+fn baseline_route_lineage_tree_accepts_id_and_target_alias() {
     let tool = LISTING["tools"]
         .as_array()
         .unwrap()
@@ -140,54 +140,46 @@ fn baseline_route_lineage_tree_documents_id_not_target() {
         "lineage_tree schema should document the id argument: {schema}"
     );
     assert!(
-        !properties.contains_key("target"),
-        "lineage_tree does not accept target; its schema must not advertise it: {schema}"
-    );
-    assert_eq!(
-        schema["required"],
-        json!(["id"]),
-        "lineage_tree should require id"
-    );
-
-    let mut docs = vec![tool["description"].as_str().unwrap_or("")];
-    for property in properties.values() {
-        if let Some(description) = property["description"].as_str() {
-            docs.push(description);
-        }
-    }
-    let docs = docs.join("\n");
-    let target_word = Regex::new(r"(?i)\btarget\b").unwrap();
-    assert!(
-        !target_word.is_match(&docs),
-        "lineage_tree documentation should name id, not target: {docs}"
+        properties.contains_key("target"),
+        "lineage_tree schema should document target as an alias for id (#149072): {schema}"
     );
     assert!(
-        docs.contains("same subject ID as id"),
-        "lineage_tree review_subject documentation should refer only to id: {docs}"
+        schema.get("required").is_none(),
+        "lineage_tree accepts either id or target, so id must not be schema-required: {schema}"
     );
 
-    // The tool boundary agrees with the schema: target is rejected, id is accepted.
+    // The tool boundary agrees with the schema: both id and target work identically, while passing both is rejected.
     let env = Env::new();
     let ctx = env.app.ctx(Db::hold(&env.db));
     let caller = ToolCaller::default();
-    let rejected = call_tool(
-        &ctx,
-        "lineage_tree",
-        Some(&json!({ "target": "TASK-000001" })),
-        &caller,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(rejected, ToolError::InvalidParams(ref message) if message == "target: unknown argument"),
-        "{rejected:?}"
-    );
-    let raw = call_tool(
+    let raw_id = call_tool(
         &ctx,
         "lineage_tree",
         Some(&json!({ "id": "TASK-000001" })),
         &caller,
     )
     .unwrap();
-    let tree: Value = js::parse(&raw).unwrap();
-    assert_eq!(tree["id"], "TASK-000001");
+    let raw_target = call_tool(
+        &ctx,
+        "lineage_tree",
+        Some(&json!({ "target": "TASK-000001" })),
+        &caller,
+    )
+    .unwrap();
+    let tree_id: Value = js::parse(&raw_id).unwrap();
+    let tree_target: Value = js::parse(&raw_target).unwrap();
+    assert_eq!(tree_id["id"], "TASK-000001");
+    assert_eq!(tree_target["id"], "TASK-000001");
+
+    let both_rejected = call_tool(
+        &ctx,
+        "lineage_tree",
+        Some(&json!({ "id": "TASK-000001", "target": "TASK-000001" })),
+        &caller,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(both_rejected, ToolError::InvalidParams(ref message) if message.contains("not both")),
+        "{both_rejected:?}"
+    );
 }

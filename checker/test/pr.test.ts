@@ -82,6 +82,8 @@ describe("branch / title / form agreement (REQ-711)", () => {
     expect(rules(checkPrNaming("t/TASK-000001/12", "TASK-000001 area-review: x", {}, { taskKind: "triage" }))).toEqual(["pr.title"]);
     expect(rules(checkPrNaming("r/REV-000004", "REV-000004 review of FND-000003: great"))).toEqual(["pr.title"]);
     expect(rules(checkPrNaming("feature/x", "anything"))).toEqual(["pr.branch"]);
+    // Branch names are protocol 6.4; protocol 7.2 is "Judge independently".
+    expect(checkPrNaming("feature/x", "anything")[0]?.message).toBe("branch feature/x matches no row of the naming table (protocol 6.4)");
   });
 });
 

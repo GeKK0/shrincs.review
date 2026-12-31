@@ -432,7 +432,7 @@ test("pages load no external resources and have no inline scripts or styles", as
 });
 
 test("feeds are Atom", async ({ request }) => {
-  for (const path of ["/activity.xml", "/activity/findings.xml", "/activity/leases.xml"]) {
+  for (const path of ["/activity.xml", "/activity/findings.xml", "/activity/leases.xml", "/baseline/pins.xml"]) {
     const res = await request.get(path);
     expect(res.status()).toBe(200);
     expect(await res.text()).toContain('<feed xmlns="http://www.w3.org/2005/Atom">');

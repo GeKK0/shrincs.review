@@ -41,7 +41,7 @@ fn test_dctx(policy: Arc<Policy>) -> DeriveContext {
 }
 
 fn rec(path: &str, data: Value) -> Arc<RecordFile> {
-    Arc::new(RecordFile { path: path.into(), data, body: String::new() })
+    Arc::new(RecordFile { path: path.into(), data: data.into(), body: "".into() })
 }
 
 fn review_record(id: &str, subject: &str, reviewer: i64, created: &str) -> Arc<RecordFile> {

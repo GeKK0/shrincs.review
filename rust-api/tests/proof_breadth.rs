@@ -16,7 +16,7 @@ const VECTOR: &str = "TVS-000001";
 const AUTHOR: i64 = 501;
 
 fn rec(path: &str, data: Value) -> Arc<RecordFile> {
-    Arc::new(RecordFile { path: path.into(), data, body: String::new() })
+    Arc::new(RecordFile { path: path.into(), data: data.into(), body: "".into() })
 }
 
 fn fixture_repo() -> Arc<RepoContent> {

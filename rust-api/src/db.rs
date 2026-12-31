@@ -17,6 +17,10 @@ pub struct Db {
     held: RefCell<Option<ArcMutexGuard<RawMutex, Connection>>>,
     /// The place at the writer of a request, given back during an outbound call. After `held`: the next one finds the connection free.
     turn: RefCell<Option<(Arc<Turns>, Class, Option<Turn>)>>,
+    /// Optional request-scoped deadline bounding writer re-acquisition in [`Db::released`] (#182545).
+    deadline: Option<std::time::Instant>,
+    /// Set when [`Db::released`] timed out waiting to re-acquire the writer turn or connection mutex.
+    reacquire_timed_out: Cell<bool>,
     depth: Cell<u32>,
     /// A read-only connection: the request sees one state of the database from start to end, as TypeScript's one thread does.
     reader: bool,
@@ -28,14 +32,19 @@ pub struct Db {
     later: RefCell<Vec<Box<dyn FnOnce()>>>,
     /// Cumulative time spent unlocked inside `Db::released()` so caller hold metrics exclude off-lock work.
     released_dur: Cell<Duration>,
+    /// Optional permit release/reacquire hooks (used by `Server::read` so reader-lane outbound calls release their
+    /// `reads` pool permit while waiting on the network).
+    permit_hooks: RefCell<Option<(Box<dyn FnMut()>, Box<dyn FnMut() -> bool>)>>,
 }
 
 impl Db {
     /// Waits for the connection.
     pub fn hold(source: &Shared) -> Db {
         Db {
-            source: source.clone(), held: RefCell::new(Some(source.lock_arc())), turn: RefCell::default(), depth: Cell::new(0), reader: false, suppressed: Cell::new(false),
+            source: source.clone(), held: RefCell::new(Some(source.lock_arc())), turn: RefCell::default(), deadline: None, reacquire_timed_out: Cell::new(false),
+            depth: Cell::new(0), reader: false, suppressed: Cell::new(false),
             write_wanted: Cell::new(false), later: RefCell::default(), released_dur: Cell::new(Duration::ZERO),
+            permit_hooks: RefCell::default(),
         }
     }
     /// The writer, for a request that has its turn.
@@ -55,14 +64,37 @@ impl Db {
         let guard = source.try_lock_arc_until(deadline)?;
         Some(Db {
             source: source.clone(), held: RefCell::new(Some(guard)), turn: RefCell::new(Some((turns.clone(), class, Some(turn)))),
+            deadline: Some(deadline), reacquire_timed_out: Cell::new(false),
             depth: Cell::new(0), reader: false, suppressed: Cell::new(false), write_wanted: Cell::new(false), later: RefCell::default(),
-            released_dur: Cell::new(Duration::ZERO),
+            released_dur: Cell::new(Duration::ZERO), permit_hooks: RefCell::default(),
         })
+    }
+    /// Attach permit release/reacquire hooks invoked around [`Db::released`] (e.g. releasing a `Server::reads` permit
+    /// while a `Lane::Try` reader runs an outbound GitHub call).
+    pub fn with_permit_hooks(self, release: impl FnMut() + 'static, reacquire: impl FnMut() -> bool + 'static) -> Self {
+        *self.permit_hooks.borrow_mut() = Some((Box::new(release), Box::new(reacquire)));
+        self
+    }
+    /// Attach or override the deadline used to bound writer re-acquisition in [`Db::released`].
+    pub fn with_deadline(mut self, deadline: std::time::Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+    /// True after [`Db::released`] timed out waiting to re-acquire the writer turn or SQLite connection mutex.
+    pub fn reacquire_timed_out(&self) -> bool {
+        self.reacquire_timed_out.get()
+    }
+    fn require_held(&self) -> Res {
+        if self.reacquire_timed_out.get() {
+            Err(crate::turns::busy().into())
+        } else {
+            Ok(())
+        }
     }
     /// Briefly drop and re-acquire the writer mutex outside a transaction so waiting HTTP write requests can
     /// interleave between phases of a background job (#118161).
     pub fn yield_lock(&self) {
-        if self.depth.get() > 0 || self.reader {
+        if self.depth.get() > 0 || self.reader || self.reacquire_timed_out.get() {
             return;
         }
         let released_at = std::time::Instant::now();
@@ -94,13 +126,13 @@ impl Db {
         self.reader
     }
     pub fn end_snapshot(&self) {
-        if self.reader && !self.with(Connection::is_autocommit) {
+        if self.reader && !self.reacquire_timed_out.get() && !self.with(Connection::is_autocommit) {
             let _ = self.batch("COMMIT");
         }
     }
     /// Starts the read transaction of a reader. A failure leaves each query its own snapshot, and the next query reports it.
     pub fn begin_snapshot(&self) {
-        if self.reader && self.with(Connection::is_autocommit) {
+        if self.reader && !self.reacquire_timed_out.get() && self.with(Connection::is_autocommit) {
             // BEGIN alone takes no snapshot: the first read does.
             let _ = self.batch("BEGIN; SELECT 1 FROM sqlite_schema LIMIT 1");
         }
@@ -120,7 +152,10 @@ impl Db {
     }
 
     /// Runs `f` (a network call or reader-side planning) without holding the connection. Refused inside a transaction.
+    /// When a request-scoped `deadline` is attached, writer turn and lock re-acquisition are bounded by it so a
+    /// stalled writer returns `503 writes-overloaded` instead of blocking indefinitely (#182545).
     pub fn released<T>(&self, f: impl FnOnce() -> Res<T>) -> Res<T> {
+        self.require_held()?;
         if self.depth.get() > 0 {
             return Err(Error::Internal("outbound call inside a transaction".into()));
         }
@@ -129,12 +164,47 @@ impl Db {
         if let Some((_, _, turn)) = &mut *self.turn.borrow_mut() {
             *turn = None;
         }
+        if let Some((release, _)) = &mut *self.permit_hooks.borrow_mut() {
+            release();
+        }
         let released_at = std::time::Instant::now();
         let out = f();
-        if let Some((turns, class, turn)) = &mut *self.turn.borrow_mut() {
-            *turn = Some(turns.back_for(*class));
+        if let Some((_, reacquire)) = &mut *self.permit_hooks.borrow_mut() && !reacquire() {
+            self.released_dur.set(self.released_dur.get().saturating_add(released_at.elapsed()));
+            self.reacquire_timed_out.set(true);
+            return Err(crate::turns::busy().into());
         }
-        *self.held.borrow_mut() = Some(self.source.lock_arc());
+        if let Some(deadline) = self.deadline {
+            let reacquired_turn = match &mut *self.turn.borrow_mut() {
+                Some((turns, class, turn)) => match turns.back_for_until(*class, deadline) {
+                    Some(t) => {
+                        *turn = Some(t);
+                        true
+                    }
+                    None => false,
+                },
+                None => true,
+            };
+            let guard = if reacquired_turn {
+                self.source.try_lock_arc_until(deadline)
+            } else {
+                None
+            };
+            let Some(guard) = guard else {
+                if let Some((_, _, turn)) = &mut *self.turn.borrow_mut() {
+                    *turn = None;
+                }
+                self.released_dur.set(self.released_dur.get().saturating_add(released_at.elapsed()));
+                self.reacquire_timed_out.set(true);
+                return Err(crate::turns::busy().into());
+            };
+            *self.held.borrow_mut() = Some(guard);
+        } else {
+            if let Some((turns, class, turn)) = &mut *self.turn.borrow_mut() {
+                *turn = Some(turns.back_for(*class));
+            }
+            *self.held.borrow_mut() = Some(self.source.lock_arc());
+        }
         self.released_dur.set(self.released_dur.get().saturating_add(released_at.elapsed()));
         self.begin_snapshot();
         out
@@ -151,6 +221,7 @@ impl Db {
 
     /// Every row.
     pub fn all<T: FromRow>(&self, sql: &str, params: impl Params) -> Res<Vec<T>> {
+        self.require_held()?;
         self.with(|c| {
             let mut s = c.prepare_cached(sql)?;
             params.bind(&mut s)?;
@@ -166,6 +237,7 @@ impl Db {
     }
     /// Every row, without keeping it.
     pub fn each(&self, sql: &str, params: impl Params, mut f: impl FnMut(&Row) -> Res) -> Res {
+        self.require_held()?;
         self.with(|c| {
             let mut s = c.prepare_cached(sql)?;
             params.bind(&mut s)?;
@@ -178,6 +250,7 @@ impl Db {
     }
     /// The first row.
     pub fn get<T: FromRow>(&self, sql: &str, params: impl Params) -> Res<Option<T>> {
+        self.require_held()?;
         self.with(|c| {
             let mut s = c.prepare_cached(sql)?;
             params.bind(&mut s)?;
@@ -190,6 +263,7 @@ impl Db {
         Ok(self.get::<Option<i64>>(sql, params)?.flatten().unwrap_or(0))
     }
     pub fn exists(&self, sql: &str, params: impl Params) -> Res<bool> {
+        self.require_held()?;
         self.with(|c| {
             let mut s = c.prepare_cached(sql)?;
             params.bind(&mut s)?;
@@ -198,6 +272,12 @@ impl Db {
     }
     /// A write; returns the number of rows changed. The rusqlite error is kept so that callers can look for a constraint.
     pub fn try_run(&self, sql: &str, params: impl Params) -> rusqlite::Result<usize> {
+        if self.reacquire_timed_out.get() {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("writer re-acquisition timed out".into()),
+            ));
+        }
         if self.reader {
             self.write_wanted.set(true);
         }
@@ -208,9 +288,11 @@ impl Db {
         })
     }
     pub fn run(&self, sql: &str, params: impl Params) -> Res<usize> {
+        self.require_held()?;
         Ok(self.try_run(sql, params)?)
     }
     pub fn batch(&self, sql: &str) -> Res {
+        self.require_held()?;
         self.with(|c| Ok(c.execute_batch(sql)?))
     }
 
@@ -222,6 +304,7 @@ impl Db {
     /// Only a failed outer BEGIN guarantees that no work in `f` has run. Leave
     /// savepoint, statement and commit errors on the ordinary error path.
     pub(crate) fn tx_with_begin_error<T>(&self, f: impl FnOnce() -> Res<T>, begin_error: impl FnOnce(rusqlite::Error) -> Error) -> Res<T> {
+        self.require_held()?;
         if self.reader {
             return f(); // The whole request is one read transaction.
         }

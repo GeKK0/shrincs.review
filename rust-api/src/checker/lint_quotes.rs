@@ -1,5 +1,6 @@
 //! Quotation limits (REQ-314, REQ-1106, 02 §3.3, policy/quotes.yaml). Mirrors checker/src/lint-quotes.ts.
 //! A quote is a Markdown blockquote (or fenced code block) followed immediately by a Template A or B attribution.
+use crate::checker::packed_json::AnyJson;
 use super::issues::{Issue, err, flag};
 use crate::{js::{self, Folded}, util::strings};
 use indexmap::{IndexMap, IndexSet};
@@ -60,22 +61,22 @@ fn quoted_paths(attr: &str) -> IndexSet<String> {
 }
 
 /// The license, and whether a pin record gives it. `pins`: their front matter.
-fn resolve_license(attr: &str, template: char, pins: &[&Value]) -> (String, bool) {
+fn resolve_license<V: AnyJson>(attr: &str, template: char, pins: &[&V]) -> (String, bool) {
     static SHA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?-u:\b)[0-9a-f]{7,64}(?-u:\b)").unwrap());
     if template == 'B' {
         return ("CC-BY-4.0".into(), false);
     }
     let attr_text = attr.replace('`', " ");
     let sha = SHA.find(&attr_text).map(|m| m.as_str());
-    let matches: Vec<&&Value> = pins.iter().filter(|p| sha.is_some_and(|sha| p.get("commit").and_then(Value::as_str).is_some_and(|c| c.starts_with(sha)))).collect();
+    let matches: Vec<&&V> = pins.iter().filter(|p| sha.is_some_and(|sha| p.field("commit").and_then(AnyJson::text).is_some_and(|c| c.starts_with(sha)))).collect();
     if let Some(first) = matches.first() {
         // Several pins can share a commit (one per file group): judge the quote by the pin that lists the quoted file. A pin
         // with license_paths licenses only those files; any other file, or a quote that names none, is unlicensed.
         let files = quoted_paths(attr);
-        let lists = |p: &Value| !files.is_empty() && files.iter().all(|f| p.get("paths").and_then(Value::as_object).is_some_and(|o| o.contains_key(f)));
+        let lists = |p: &V| !files.is_empty() && files.iter().all(|f| p.field("paths").is_some_and(|o| o.field(f).is_some()));
         let pin = matches.iter().find(|p| lists(p)).unwrap_or(first);
-        let covered = pin.get("license_paths").is_none_or(|l| !files.is_empty() && files.iter().all(|f| l.as_array().is_some_and(|l| l.iter().any(|x| x == f))));
-        return (if covered { js::string_of(pin.get("license")) } else { "none".into() }, true);
+        let covered = pin.field("license_paths").is_none_or(|l| !files.is_empty() && files.iter().all(|f| l.list().is_some_and(|l| l.iter().any(|x| x.text() == Some(f)))));
+        return (if covered { js::string_of(pin.field("license")) } else { "none".into() }, true);
     }
     (stated_license(attr).filter(|s| !s.is_empty() && !s.to_ascii_lowercase().contains("no license")).unwrap_or_else(|| "none".into()), false)
 }
@@ -170,7 +171,7 @@ fn blocks<'a>(lines: &[&'a str]) -> Vec<Block<'a>> {
 }
 
 /// Find attributed quotes in a Markdown body, and the lines and words of blockquotes without an attribution.
-pub fn find_quotes(body: &str, pins: &[&Value], policy: &Value) -> (Vec<Quote>, Vec<(usize, usize)>) {
+pub fn find_quotes<V: AnyJson>(body: &str, pins: &[&V], policy: &Value) -> (Vec<Quote>, Vec<(usize, usize)>) {
     let body = body.replace("\r\n", "\n");
     let lines: Vec<&str> = body.split('\n').collect();
     let is_blank = |l: &str| js::trim(l).is_empty();
@@ -213,7 +214,7 @@ pub fn find_quotes(body: &str, pins: &[&Value], policy: &Value) -> (Vec<Quote>, 
 }
 
 /// Check per-quote and per-node limits by license class. Errors for over-limit and wrong template. `policy`: policy/quotes.yaml.
-pub fn lint_quotes(body: &str, path: &str, pins: &[&Value], policy: &Value) -> Vec<Issue> {
+pub fn lint_quotes<V: AnyJson>(body: &str, path: &str, pins: &[&V], policy: &Value) -> Vec<Issue> {
     let mut out = vec![];
     let classes = classes(policy);
     let (quotes, unattributed) = find_quotes(body, pins, policy);

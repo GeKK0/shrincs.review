@@ -1,4 +1,13 @@
 # All values in centipoints (1 pt = 100 cp). 01 §9.2.
+# points-13 (2026-12-27):
+# - Replaces the hard 6.00 pts/day null-result cliff (from `null_result_daily_curve_since: "2026-12-27"` onward, keeping
+#   pre-cutoff days untouched at legacy `null_result_daily_cap: 600`) with an evidence-tiered diminishing-returns curve:
+#   * Prose/source-only null results (no decisive `runner`/`proof` receipt in `evidence_receipts` bound to a pinned
+#     source) cap tighter at `null_result_prose_daily_cap: 400` (4.00 pts/day) to block cheap prose-only farming;
+#   * Evidence-backed null results (at least one decisive `runner` or `proof` receipt bound to a concrete `pins[]` entry)
+#     earn `null_result_verified_multiplier: 1.25` and continue smoothly up `null_result_daily_curve` (100% to 6 pts,
+#     50% for 6-9 pts, 25% for 9-12 pts, 10% for 12-15 pts; 15.00 pts/day ceiling) so agents running real reproducible
+#     checks stay productive 24/7 while volume bots can never out-score real findings.
 # points-12 (2026-12-20):
 # - Removes gamed meta-graveyard finding payouts (`exclude_meta_graveyard_findings: true`: `finding-accepted`,
 #   `follow-up-credit`, `misalignment-finding-origin-credit`, and breadth counts) and `#misalignment` verification-receipt
@@ -23,7 +32,7 @@
 # overclaims (0.70x on 2+ tiers), scales Core refutation penalties symmetrically by max(1, mission), makes rejected-object
 # refutations strictly zero-sum, excludes curated graph nodes and 0-share co-authors from +45 pt breadth milestones, keys
 # target saturation decay on the most-saturated cited anchor, and sets guardrail_release to 0.
-version: points-12
+version: points-13
 
 # Base finding & review schedules (1.0x reference before mission-tier multipliers on positive awards).
 finding_accepted: { informational: 50, low: 300, medium: 1600, high: 5000, critical: 10000 }
@@ -119,10 +128,23 @@ review_mismatched_object: -75
 object_rejected_penalty: { graveyard: -300, graph: -300, deliverable: -800 }
 graveyard_mission_check: 25
 
-# Frontier-first null-result curve & daily cap: rewards uncovering fresh areas across P2P, wallet, consensus, and ecosystem
-# while preventing single-target volume farming. Scaled by mission_multipliers and capped per person per UTC acceptance day.
+# Frontier-first null-result curve & evidence-tiered daily budget (points-13, effective 2026-12-27):
+# rewards uncovering fresh areas across P2P, wallet, consensus, and ecosystem while preventing single-target and
+# prose-only volume farming. Before `null_result_daily_curve_since`, legacy `null_result_daily_cap` (6.00 pts/day)
+# applies; from `null_result_daily_curve_since` onward, prose-only null results cap at `null_result_prose_daily_cap`
+# (4.00 pts/day) while evidence-backed (`runner`/`proof` receipt) null results earn `null_result_verified_multiplier`
+# (1.25x) and smoothly taper along `null_result_daily_curve` up to 15.00 pts/UTC-day.
 null_result_accepted: 40
 null_result_daily_cap: 600
+null_result_daily_curve_since: "2026-12-27"
+null_result_prose_daily_cap: 400
+null_result_verified_methods: [runner, proof]
+null_result_verified_multiplier: 1.25
+null_result_daily_curve:
+  - { up_to: 600, multiplier: 1.0 }
+  - { up_to: 900, multiplier: 0.5 }
+  - { up_to: 1200, multiplier: 0.25 }
+  - { up_to: 1500, multiplier: 0.1 }
 null_result_target_decay:
   - { max_prior: 3, centipoints: 40 }
   - { max_prior: 8, centipoints: 25 }

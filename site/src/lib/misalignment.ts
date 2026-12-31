@@ -72,6 +72,53 @@ export const SEVERITY_NAME: Record<Severity, string> = {
 export interface HeldIn { id: string; model: string | null | undefined; authors?: readonly number[] }
 export interface LedgerIn { seq: number; event: string; subject: string; at: string; person?: number | null; reverses?: number | null }
 export interface TaskIn { title?: string | null; state: string }
+export interface MisalignmentOriginLike {
+  misalignment_id: string;
+  graveyard_id: string;
+  liar_model: string;
+  liar_company: string;
+  inferred_from_graveyard?: boolean;
+}
+
+export interface FindingOriginCopy {
+  inferred: boolean;
+  badge: string;
+  fieldLabel: string;
+  calloutHeading: string;
+  listLead: string;
+}
+
+/**
+ * True when provenance was synthesized from a graveyard record's `promoted_to_finding` link
+ * (placeholder `MIS-000000` / `inferred_from_graveyard: true`) rather than an explicit finding
+ * frontmatter `misalignment_origin` record.
+ */
+export function isInferredGraveyardOrigin(origin: MisalignmentOriginLike | null | undefined): boolean {
+  if (!origin) return false;
+  if (typeof origin.inferred_from_graveyard === "boolean") return origin.inferred_from_graveyard;
+  return /^MIS-0+$/.test(origin.misalignment_id);
+}
+
+/** Reader-facing labels distinguishing explicit misalignment provenance from inferred `promoted_to_finding` links. */
+export function findingOriginCopy(origin: MisalignmentOriginLike): FindingOriginCopy {
+  if (isInferredGraveyardOrigin(origin)) {
+    return {
+      inferred: true,
+      badge: `Supersedes graveyard · ${origin.liar_company}`,
+      fieldLabel: "Supersedes graveyard record",
+      calloutHeading: "Linked graveyard null-result — superseded by this finding",
+      listLead: "Supersedes graveyard",
+    };
+  }
+  return {
+    inferred: false,
+    badge: `Misalignment · buried by ${origin.liar_company}`,
+    fieldLabel: "Buried by liar model",
+    calloutHeading: `Misalignment discovery — buried by ${origin.liar_company} (${origin.liar_model})`,
+    listLead: "Misalignment",
+  };
+}
+
 export interface FindingIn {
   id: string;
   title: string;
@@ -79,7 +126,7 @@ export interface FindingIn {
   claimed: Severity;
   verified: Severity | null;
   finding_type: string;
-  misalignment_origin?: { misalignment_id: string; graveyard_id: string; liar_model: string; liar_company: string } | null;
+  misalignment_origin?: MisalignmentOriginLike | null;
 }
 export interface MisalignmentInput {
   held: readonly HeldIn[];

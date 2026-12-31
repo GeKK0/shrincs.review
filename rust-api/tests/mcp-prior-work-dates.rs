@@ -82,7 +82,7 @@ fn validate_draft_accepts_citing_a_later_dated_merged_record() {
     let mut repo = load_repo(&root).unwrap();
     repo.graveyard.push(Arc::new(RecordFile {
         path: "graveyard/GRV-030219.md".into(),
-        data: graveyard(json!([{ "type": "about", "target": "SPC-state" }])),
+        data: graveyard(json!([{ "type": "about", "target": "SPC-state" }])).into(),
         body: "Invariant held.\n".into(),
     }));
     env.app.content.write().repo = Some(Arc::new(repo));

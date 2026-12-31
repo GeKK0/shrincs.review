@@ -8,9 +8,10 @@ import { join } from "node:path";
 import { stringify } from "yaml";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Issue } from "../src/issues.ts";
+import { computeInputsMerkleRoot, recordContentSha256 } from "../src/knowledge-web.ts";
 import { loadRepo } from "../src/loader.ts";
 import { loadPolicy } from "../src/policy.ts";
-import { loadValidatedRepoAsync, resolveCacheDir } from "../src/validate-cache.ts";
+import { loadValidatedRepoAsync, resolveCacheDir, resolveValidationWorkers } from "../src/validate-cache.ts";
 import { checkPriorWorkCitations, validateContent } from "../src/validate.ts";
 import { ROOT, bundle, common, conRec, emptyRepo, findingData, pinRec, rec, reviewRec, spcRec } from "./fixtures.ts";
 
@@ -70,6 +71,133 @@ describe("validate-cache", () => {
     expect(resolveCacheDir(root, { SHRINCS_VALIDATE_CACHE_DIR: "/tmp/custom-cache" })).toBe("/tmp/custom-cache");
   });
 
+  it("resolves the uncached worker count from the environment", () => {
+    expect(resolveValidationWorkers({}, 8)).toBe(8);
+    expect(resolveValidationWorkers({}, 16)).toBe(8);
+    expect(resolveValidationWorkers({}, 4)).toBe(4);
+    expect(resolveValidationWorkers({}, 3)).toBe(3);
+    expect(resolveValidationWorkers({}, 2)).toBe(1);
+    expect(resolveValidationWorkers({ SHRINCS_VALIDATE_WORKERS: "" }, 8)).toBe(8);
+    for (const v of ["0", "1", "off", "OFF", "false", "9", "-1", "abc"]) {
+      expect(resolveValidationWorkers({ SHRINCS_VALIDATE_WORKERS: v }, 8)).toBe(1);
+    }
+    for (let n = 2; n <= 8; n++) {
+      expect(resolveValidationWorkers({ SHRINCS_VALIDATE_WORKERS: String(n) }, 8)).toBe(n);
+    }
+  });
+
+  it("hashes every id the knowledge web reads under selective uncached hashing, matching plain loadRepo", async () => {
+    const { root, write } = makeCheckout();
+    // More than 512 items so SHRINCS_VALIDATE_WORKERS=3 exercises the worker path.
+    for (let i = 1; i <= 520; i++) {
+      const id = `TASK-${String(i).padStart(6, "0")}`;
+      write(`tasks/${id}.md`, common(id, "task"));
+    }
+    const shaById = (repo: ReturnType<typeof loadRepo>): Map<string, string> => {
+      const out = new Map<string, string>();
+      const add = (r: { data: unknown; path: string; body: string }) => out.set(String((r.data as { id?: unknown }).id ?? ""), recordContentSha256(r));
+      for (const p of repo.pins) add(p);
+      for (const t of repo.tasks) add(t);
+      for (const n of repo.nodes) add(n);
+      for (const b of repo.findings) add(b.finding);
+      return out;
+    };
+    const initial = shaById(loadRepo(root, []));
+    const input = (id: string) => ({ id, sha256: initial.get(id)!, state: "accepted" });
+    const topicRecords = [input("TASK-000002")];
+    write("web/topics/TOP-example.md", {
+      ...common("TOP-example", "web-topic"),
+      type: "web-topic",
+      stratum: "core-protocol",
+      targets: ["SPC-root"],
+      themes: ["core"],
+      inputs_merkle_root: computeInputsMerkleRoot(topicRecords),
+      records: topicRecords,
+    }, "## What holds\n- Nothing yet.\n");
+    const topicSha = shaById(loadRepo(root, [])).get("TOP-example")!;
+    const digestPath = "web/digests/DIG-core-protocol-0001.md";
+    const wroteDigest = (records: { id: string; sha256: string; state: string }[]) => {
+      write(digestPath, {
+        ...common("DIG-core-protocol-0001", "web-digest"),
+        type: "web-digest",
+        stratum: "core-protocol",
+        targets: ["SPC-root"],
+        themes: ["core"],
+        inputs_merkle_root: computeInputsMerkleRoot(records),
+        records,
+        digests: [{ id: "TOP-example", sha256: topicSha, state: "accepted" }],
+      }, "## What holds\n- Task, finding and pin align.\n");
+    };
+    const listedIds = ["TASK-000001", "FND-000001", "PIN-R0-bip", "TOP-example", "DIG-core-protocol-0001"];
+    const cacheDir = mkdtempSync(join(tmpdir(), "vcache-web-"));
+    dirs.push(cacheDir);
+    // Bun workers only activate under Bun, so run the parity check in a Bun child like the worker tests above.
+    const script = `
+      import assert from "node:assert/strict";
+      import { loadPolicy } from "./checker/src/policy.ts";
+      import { loadRepo } from "./checker/src/loader.ts";
+      import { loadValidatedRepoAsync } from "./checker/src/validate-cache.ts";
+      import { recordContentSha256 } from "./checker/src/knowledge-web.ts";
+      import { validateContent } from "./checker/src/validate.ts";
+      const [root, cacheDir] = process.argv.slice(-2);
+      const policy = loadPolicy(root);
+      const shaById = (repo) => {
+        const out = new Map();
+        const add = (r) => out.set(String(r.data?.id ?? ""), recordContentSha256(r));
+        for (const p of repo.pins) add(p);
+        for (const t of repo.tasks) add(t);
+        for (const n of repo.nodes) add(n);
+        for (const b of repo.findings) add(b.finding);
+        return out;
+      };
+      const findRec = (repo, id) => {
+        for (const p of repo.pins) if (String(p.data.id) === id) return p;
+        for (const t of repo.tasks) if (String(t.data.id) === id) return t;
+        for (const n of repo.nodes) if (String(n.data.id) === id) return n;
+        for (const b of repo.findings) if (String(b.finding.data.id) === id) return b.finding;
+        throw new Error("missing " + id);
+      };
+      const refIssues = [];
+      const refRepo = loadRepo(root, refIssues);
+      refIssues.push(...validateContent(refRepo, policy));
+      const format = (list) => list.map((i) => i.path + "|" + i.rule + "|" + i.level + "|" + i.message);
+      const expected = format(refIssues);
+      const expectedSha = shaById(refRepo);
+      const listedIds = ${JSON.stringify(listedIds)};
+      const runs = [
+        { name: "serial", env: { CI: "true", SHRINCS_VALIDATE_WORKERS: "off" }, workers: false },
+        { name: "workers", env: { CI: "true", SHRINCS_VALIDATE_WORKERS: "3" }, workers: true },
+        { name: "cache", env: { SHRINCS_VALIDATE_CACHE_DIR: cacheDir }, workers: false },
+      ];
+      for (const run of runs) {
+        const issues = [], phases = [];
+        const res = await loadValidatedRepoAsync(root, policy, issues, { env: run.env, onProgress: (p) => phases.push(p) });
+        issues.push(...validateContent(res.repo, policy, { prechecked: res.prechecked, pinIssuesByPath: res.pinIssuesByPath }));
+        assert.deepEqual(format(issues), expected, run.name + " issues");
+        if (run.workers) assert.ok(phases.some((p) => p.includes("3 workers")), "expected worker phase: " + phases.join("; "));
+        for (const id of listedIds) {
+          const pre = res.prechecked.get(findRec(res.repo, id));
+          assert.ok(pre && typeof pre.sha256 === "string", run.name + " prechecked sha missing for " + id);
+          assert.equal(pre.sha256, expectedSha.get(id), run.name + " sha mismatch for " + id);
+        }
+      }
+    `;
+    const runChild = () => {
+      const result = spawnSync("bun", ["--smol", "-e", script, root, cacheDir], { cwd: ROOT, encoding: "utf8", timeout: 60_000 });
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(0);
+    };
+
+    // Correct sha256 values and a wrong one (task hash replaced, merkle root recomputed over the declared inputs).
+    wroteDigest([input("TASK-000001"), input("FND-000001"), input("PIN-R0-bip")]);
+    runChild();
+    const wrongRecords = [{ id: "TASK-000001", sha256: "0".repeat(64), state: "accepted" }, input("FND-000001"), input("PIN-R0-bip")];
+    wroteDigest(wrongRecords);
+    runChild();
+    const wrongRef = loadRepo(root, []);
+    expect(validateContent(wrongRef, loadPolicy(root), {})).toEqual(expect.arrayContaining([expect.objectContaining({ rule: "web.stale-merkle" })]));
+  });
+
   it("merges Bun worker checks in serial order, skipping children of failed findings across batches", () => {
     const { root, write } = makeCheckout();
     // The three nodes/pins and these tasks put the broken parent at the end of a 512-file chunk.
@@ -104,7 +232,7 @@ describe("validate-cache", () => {
         const validation = validateContent(repo, policy, { prechecked, pinIssuesByPath });
         return { phases, output: { repo, checks, pins: [...pinIssuesByPath], issues, validation } };
       }
-      const serial = await check({ CI: "true" });
+      const serial = await check({ CI: "true", SHRINCS_VALIDATE_WORKERS: "off" });
       const parallel = await check({ CI: "true", SHRINCS_VALIDATE_WORKERS: "3" });
       assert.ok(!serial.phases.some(p => p.includes("workers")));
       assert.ok(parallel.phases.some(p => p.includes("3 workers")));
@@ -115,18 +243,22 @@ describe("validate-cache", () => {
       const batches = { CI: "true", SHRINCS_VALIDATE_WORKERS: "3", SHRINCS_VALIDATE_BATCH_DIR: root + "/batches" };
       const cold = await check(batches);
       const warm = await check(batches);
-      assert.deepEqual(cold.output, serial.output);
-      assert.deepEqual(warm.output, serial.output);
+      // Batch-cached rows hash every record; uncached loads hash only IDs the knowledge web reads.
+      const withoutShas = (out) => ({ ...out, checks: out.checks.map(c => c && { ...c, sha256: undefined }) });
+      assert.ok(cold.output.checks.every(c => c?.sha256 !== undefined));
+      assert.ok(serial.output.checks.some(c => c && c.sha256 === undefined));
+      assert.deepEqual(withoutShas(cold.output), withoutShas(serial.output));
+      assert.deepEqual(withoutShas(warm.output), withoutShas(serial.output));
       assert.ok(warm.phases.some(p => /batch cache: [1-9]/.test(p)));
       const { writeFileSync } = await import("node:fs");
       writeFileSync(root + "/tasks/TASK-000200.md", "broken");
       const changed = await check(batches);
-      assert.deepEqual(changed.output, (await check({ CI: "true" })).output);
+      assert.deepEqual(withoutShas(changed.output), withoutShas((await check({ CI: "true", SHRINCS_VALIDATE_WORKERS: "off" })).output));
       assert.equal(changed.output.issues.length, 6);
 
       const phases = [];
       const onProgress = p => phases.push(p);
-      await loadValidatedRepoAsync(root, policy, [], { env: { SHRINCS_VALIDATE_CACHE: "off", SHRINCS_VALIDATE_WORKERS: "5" }, onProgress });
+      await loadValidatedRepoAsync(root, policy, [], { env: { SHRINCS_VALIDATE_CACHE: "off", SHRINCS_VALIDATE_WORKERS: "9" }, onProgress });
       const cached = await loadValidatedRepoAsync(root, policy, [], {
         env: { SHRINCS_VALIDATE_CACHE_DIR: root + "/cache", SHRINCS_VALIDATE_WORKERS: "4" }, onProgress,
       });
@@ -212,7 +344,13 @@ describe("validate-cache", () => {
         const validation = validateContent(repo, policy, { prechecked, pinIssuesByPath });
         return { phases, output: { repo, checks, pins: [...pinIssuesByPath], issues, validation } };
       }
-      const serial = await check({ CI: "true", SHRINCS_VALIDATE_CACHE: "off" });
+      const serialEnv = {
+        CI: "true",
+        SHRINCS_VALIDATE_CACHE: "off",
+        SHRINCS_VALIDATE_WORKERS: "off",
+        SHRINCS_VALIDATE_BATCH_DIR: batches + "/reference",
+      };
+      const serial = await check(serialEnv);
       const workerEnv = {
         CI: "true",
         SHRINCS_VALIDATE_CACHE: "off",
@@ -239,7 +377,7 @@ describe("validate-cache", () => {
       // Dirty tracked edit in a non-task/graveyard directory (graph/) must bypass blob cache and report immediately.
       writeFileSync(join(root, "graph/concepts/CON-a.md"), "not front matter");
       const dirtyTracked = await check(workerEnv);
-      assert.deepEqual(dirtyTracked.output, (await check({ CI: "true", SHRINCS_VALIDATE_CACHE: "off" })).output);
+      assert.deepEqual(dirtyTracked.output, (await check(serialEnv)).output);
       assert.ok(dirtyTracked.output.issues.some(i => i.path === "graph/concepts/CON-a.md"));
 
       // Restore tracked edit so ONLY an untracked broken record in reviews/ is dirty; dirty-tree guard must bypass blob cache.
@@ -247,7 +385,7 @@ describe("validate-cache", () => {
       execFileSync("git", ["checkout", "--", "graph/concepts/CON-a.md"], { cwd: root });
       writeFileSync(join(root, "reviews/REV-999999.md"), "broken untracked");
       const dirtyUntracked = await check(workerEnv);
-      assert.deepEqual(dirtyUntracked.output, (await check({ CI: "true", SHRINCS_VALIDATE_CACHE: "off" })).output);
+      assert.deepEqual(dirtyUntracked.output, (await check(serialEnv)).output);
       assert.ok(dirtyUntracked.output.issues.some(i => i.path === "reviews/REV-999999.md"));
       assert.ok(!dirtyUntracked.output.issues.some(i => i.path === "graph/concepts/CON-a.md"));
     `;

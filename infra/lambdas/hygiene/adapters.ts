@@ -8,6 +8,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os";
 import { dirname, join, normalize, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
@@ -34,12 +36,13 @@ import { BudgetExhaustedError, GitHubClient, GitHubError, RateLimitedError, effe
 import { TaskApiError, type TaskApiClient } from "../lib/task-api.ts";
 import { HttpAttemptTimeout, retryDelay, runHttpClient } from "../lib/http-attempt.ts";
 import type { Sleep } from "../lib/ports.ts";
-import { extractTarGz, safeRelative, type TarLimits, type TarPathFilter } from "../lib/tar.ts";
+import { extractTarGz, safeRelative, type TarLimits, type TarPathFilter, type TarResult } from "../lib/tar.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import type { GithubPort, PrDetails, TaskApiPort } from "./handler.ts";
 import { ArchiveCheckout, OverlayArchiveCheckout } from "./archive-checkout.ts";
-import { advanceBaseCheckoutEffect } from "./base-archive-advance.ts";
+import { advanceBaseCheckoutEffect, type AdvanceBaseResult } from "./base-archive-advance.ts";
 import { queuedHead } from "./queue-head.ts";
+import { teeToFile, type SharedArchives } from "./shared-archives.ts";
 
 /** Label namespaces the App may add or remove (01 §7.4). `triage:` is the orchestrator's, `gate:` maintainers'. */
 export const APP_LABEL_NAMESPACES = ["kind:", "state:", "sev:", "hygiene:"];
@@ -154,6 +157,7 @@ export class TrustedConfigLoader {
  */
 export class StepTimes {
   private readonly ms: Record<string, number> = {};
+  private readonly notes = new Map<string, string[]>();
   private readonly started: number;
   constructor(private readonly now: () => number = () => performance.now()) {
     this.started = now();
@@ -181,6 +185,20 @@ export class StepTimes {
     } finally {
       this.add(step, this.now() - t);
     }
+  }
+  /**
+   * Records a short string fact for the `hygiene.done` line (`base_sha`, `advance_outcome`). Distinct values are kept
+   * in order, at most 8 per key, for runs that load more than one base.
+   */
+  note(key: string, value: string): void {
+    const values = this.notes.get(key) ?? [];
+    if (!values.includes(value) && values.length < 8) values.push(value);
+    this.notes.set(key, values);
+  }
+  /** The values noted for `key`, comma-joined, or undefined when none were. */
+  noted(key: string): string | undefined {
+    const values = this.notes.get(key);
+    return values && values.length > 0 ? values.join(",") : undefined;
   }
   report(): Record<string, number> {
     const out: Record<string, number> = {};
@@ -404,7 +422,11 @@ function graphqlFileEntries(
       const query = `query($owner: String!, $name: String!, $oid: GitObjectID!, ${vars}) { repository(owner: $owner, name: $name) { object(oid: $oid) { ... on Commit { ${fields} } } } }`;
       const variables: Record<string, unknown> = { owner, name, oid: sha };
       batch.forEach((p, i) => { variables[`p${i}`] = p; });
-      const data = yield* gh.graphqlEffect<{ repository?: { object?: Record<string, GqlFileEntry> | null } | null }>(query, variables);
+      const data = yield* gh.graphqlEffect<{ repository?: { object?: Record<string, GqlFileEntry> | null } | null }>(
+        query,
+        variables,
+        { allowNotFoundNulls: true },
+      );
       const commit = data?.repository?.object;
       if (!commit) return undefined;
       for (let i = 0; i < batch.length; i++) {
@@ -515,6 +537,7 @@ export class HeadTrees {
       paths?: ReadonlySet<string>,
       dir?: string,
       checkout?: ArchiveCheckout,
+      shared = false,
     ): Effect.fn.Return<string, unknown> {
       const targetDir = dir ?? join(this.scratch, `tree-${sha}-${randomUUID()}`);
       return yield* Effect.gen({ self: this }, function* () {
@@ -585,13 +608,67 @@ export class HeadTrees {
             return targetDir;
           }
         }
-        t?.count("archives");
-        const download = downloadArchiveWithRetryEffect(this.gh, sha, this.downloadRetry);
-        const a = yield* (t ? t.timeEffect("archive", download) : download);
         // Includes streamed transfer and decompression even when we only write changed files.
         const filter: TarPathFilter | undefined = paths ?? (checkout ? shouldKeepValidationPath : undefined);
-        const unpack = port(() => extractTarGz(a.body, targetDir, this.limits, filter, checkout?.add.bind(checkout)));
-        const r = yield* (t ? t.timeEffect(paths ? "extract_head" : "extract", unpack) : unpack);
+        const unpackFrom = (body: Download["body"] | AsyncIterable<Uint8Array>) =>
+          port(() => extractTarGz(body, targetDir, this.limits, filter, checkout?.add.bind(checkout)));
+        // A base checkout reads the copy another instance uploaded, and uploads its own when there is none.
+        const store = shared && checkout && !paths && /^[a-f0-9]{40}$/.test(sha) ? this.sharedArchives : undefined;
+        let r: TarResult | undefined;
+        if (store) {
+          const lookup = store.get(sha).pipe(Effect.catch(() => Effect.succeed(undefined)));
+          let hit = yield* lookup;
+          let counted = "archive_shared_hit";
+          if (!hit) {
+            t?.count("archive_shared_miss");
+            // One instance downloads it; the others wait for its copy, and download it themselves if none comes.
+            const mine = yield* store.claim(sha).pipe(Effect.catch(() => Effect.succeed(true)));
+            if (!mine) {
+              const waitFor = Effect.gen(function* () {
+                const until = (yield* Clock.currentTimeMillis) + store.waitMs;
+                for (;;) {
+                  yield* Effect.sleep(store.pollMs);
+                  const got = yield* lookup;
+                  if (got || (yield* Clock.currentTimeMillis) >= until) return got;
+                }
+              });
+              hit = yield* (t ? t.timeEffect("archive_shared_wait", waitFor) : waitFor);
+              counted = hit ? "archive_shared_waited" : "archive_shared_wait_timeout";
+              if (!hit) t?.count(counted);
+            } else t?.count("archive_shared_claimed");
+          }
+          if (hit) {
+            const fromShared = unpackFrom(hit);
+            r = yield* (t ? t.timeEffect("extract_shared", fromShared) : fromShared).pipe(
+              Effect.tap(() => Effect.sync(() => t?.count(counted))),
+              // A copy that does not unpack is read from GitHub instead, into an emptied checkout.
+              Effect.catch(() => Effect.sync(() => {
+                t?.count("archive_shared_bad");
+                checkout!.reset();
+                return undefined;
+              })),
+            );
+          }
+        }
+        if (!r) {
+          t?.count("archives");
+          const download = downloadArchiveWithRetryEffect(this.gh, sha, this.downloadRetry);
+          const a = yield* (t ? t.timeEffect("archive", download) : download);
+          const file = store ? join(this.scratch, `archive-${sha}-${randomUUID()}.tar.gz`) : undefined;
+          const unpack = unpackFrom(file ? teeToFile(a.body, file) : a.body);
+          r = yield* (t ? t.timeEffect(paths ? "extract_head" : "extract", unpack) : unpack).pipe(
+            Effect.onError(() => Effect.sync(() => file && rmSync(file, { force: true }))),
+          );
+          if (store && file) {
+            const put = store.put(sha, file);
+            yield* (t ? t.timeEffect("archive_shared_put", put) : put).pipe(
+              Effect.tap((how) => Effect.sync(() => t?.count(how === "stored" ? "archive_shared_stored" : "archive_shared_present"))),
+              // The checkout is complete; the next instance will download it from GitHub as well.
+              Effect.catch(() => Effect.sync(() => t?.count("archive_shared_put_failed"))),
+              Effect.ensuring(Effect.sync(() => rmSync(file, { force: true }))),
+            );
+          }
+        }
         this.specials.set(sha, new Set(r.special));
         this.executables.set(sha, new Set(r.executable ?? []));
         if (eligibleSingle && this.headFiles && r.files === 1 && !r.special.includes(single)) {
@@ -660,7 +737,7 @@ export class HeadTrees {
     function* (this: HeadTrees, sha: string): Effect.fn.Return<ArchiveCheckout, unknown> {
       const targetDir = join(this.scratch, `base-${sha.slice(0, 12)}-${randomUUID()}`);
       const checkout = new ArchiveCheckout(targetDir, this.validationByteLimit);
-      yield* this.extractEffect(sha, undefined, targetDir, checkout);
+      yield* this.runExtract(sha, undefined, targetDir, checkout, true);
       this.times?.count(checkout.source ? "tree_memory" : "tree_spill");
       // An unspilled ArchiveCheckout lives purely in RAM; remove the empty scratch dir immediately so it cannot leak.
       if (checkout.source) rmSync(targetDir, { recursive: true, force: true });
@@ -676,6 +753,7 @@ export class HeadTrees {
     private readonly headFiles?: HeadFileCache,
     private readonly validationByteLimit = VALIDATION_ARCHIVE_BYTE_LIMIT,
     private readonly downloadRetry?: DownloadRetryOptions,
+    private readonly sharedArchives?: SharedArchives,
   ) {}
 
   private extractEffect(sha: string, paths?: ReadonlySet<string>, dir?: string, checkout?: ArchiveCheckout): Effect.Effect<string, unknown> {
@@ -827,11 +905,36 @@ interface BaseArchiveEntry {
   baseIndex?: BaseValidationIndex;
 }
 
+let exposedGc: (() => void) | null | undefined;
+
+/**
+ * A full, synchronous V8 collection. Node exposes `gc` only behind `--expose-gc`; setting the flag at runtime and
+ * reading `gc` from a fresh context gives the same function without changing the Lambda's launch flags.
+ * Returns false when it is unavailable.
+ */
+export function fullGarbageCollection(): boolean {
+  if (exposedGc === undefined) {
+    try {
+      setFlagsFromString("--expose-gc");
+      const gc: unknown = runInNewContext("gc");
+      exposedGc = typeof gc === "function" ? (gc as () => void) : null;
+    } catch {
+      exposedGc = null;
+    }
+  }
+  if (!exposedGc) return false;
+  exposedGc();
+  return true;
+}
+
 export class BaseArchiveCache {
   private entry: BaseArchiveEntry | undefined;
   private readonly inFlight = new Map<string, Promise<BaseArchiveView>>();
   private writeQueue: Promise<void> = Promise.resolve();
   private closed = false;
+
+  /** `collectGarbage` runs a full collection and returns whether it could. */
+  constructor(private readonly collectGarbage: () => boolean = fullGarbageCollection) {}
 
   /** The cached base checkout SHA, when one is loaded. */
   get sha(): string | undefined {
@@ -879,11 +982,13 @@ export class BaseArchiveCache {
     gh?: GitHubClient,
     opts: BaseArchiveLoadOptions = {},
   ): Effect.Effect<BaseArchiveView, unknown> {
+    trees.times?.note("base_sha", sha);
     const hit = this.entry;
     if (
       hit?.sha === sha
       && (!opts.policy || (hit.snapshot !== undefined && hit.baseIndex !== undefined && this.matchesPolicy(hit.baseIndex, opts.policy)))
     ) {
+      trees.times?.note("advance_outcome", "hit");
       return Effect.succeed(this.view(hit));
     }
     const existing = this.inFlight.get(sha);
@@ -914,24 +1019,31 @@ export class BaseArchiveCache {
     opts: BaseArchiveLoadOptions,
   ): Promise<BaseArchiveView> {
     return this.serialize(async () => {
-      const exact = this.entry;
-      if (exact?.sha === sha) {
-        if (opts.policy) this.ensurePrepared(exact, opts);
-        return this.view(exact);
+      const times = trees.times;
+      // No local may keep the old entry past the full-reload drop below, or it stays reachable while the new base
+      // is built (two full trees again).
+      if (this.entry?.sha === sha) {
+        if (opts.policy) this.ensurePrepared(this.entry, opts);
+        times?.note("advance_outcome", "hit");
+        return this.view(this.entry);
       }
-      const previous = this.entry;
+      let previous = this.entry;
+      let reloadReason = !previous ? "cold" : !previous.checkout.source ? "spilled" : !gh ? "no-client" : "unknown";
       if (gh && previous && previous.checkout.source) {
         if (opts.policy) this.ensurePrepared(previous, opts);
         const advanced = await Effect.runPromise(advanceBaseCheckoutEffect(gh, previous.sha, previous.checkout, sha, {
           shouldKeepPath: shouldKeepValidationPath,
           isRateLimitError: isGitHubRateLimitError,
           times: trees.times,
+          onFallback: (reason) => {
+            reloadReason = reason;
+          },
         }));
         if (advanced) {
-          const times = trees.times;
           const advanceAdded = new Set(advanced.delta.addedOrModified.keys());
           const advanceDeleted = advanced.delta.deleted;
           const emptyDelta = advanceAdded.size === 0 && advanceDeleted.size === 0;
+          times?.note("advance_outcome", advanceOutcome(advanced));
           if (!advanced.commitAsBase) times?.count("base_archive_behind");
           else if (advanced.checkout === previous.checkout && emptyDelta) times?.count("base_archive_identical");
           else times?.count("base_archive_advance");
@@ -990,6 +1102,20 @@ export class BaseArchiveCache {
         }
         if (this.closed) return this.view(previous);
       }
+      times?.note("advance_outcome", `full-reload:${reloadReason}`);
+      // Full reload: let go of the old base (checkout, snapshot and index) before building the new one. Holding it
+      // until the new one was ready kept two full trees live at peak; on 2026-12-24/25 hygiene (10 GB) hit
+      // 41 Runtime.OutOfMemory in 6 h, p50 max memory 10,218 MB. If this load fails, the next one starts cold.
+      // This holds for a base BEHIND the warm one too (`full-reload:behind:<reason>`): a behind base within the
+      // advance limits is served above as an ephemeral overlay on the warm entry, but a full ephemeral load beside the
+      // warm entry would be two full trees again (about 5 GB each: checkout bytes, parsed records, index), so the warm
+      // entry moves back. The next request for current main walks it forward again in hops, without a tarball.
+      if (previous) {
+        this.entry = undefined;
+        rmSync(previous.checkout.root, { recursive: true, force: true });
+        previous = undefined;
+        this.reclaimMemory(times);
+      }
       const checkout = await Effect.runPromise(trees.loadBaseCheckoutEffect(sha));
       if (!checkout.source || this.closed) {
         rmSync(checkout.root, { recursive: true, force: true });
@@ -1008,9 +1134,34 @@ export class BaseArchiveCache {
         return { checkout: entry.checkout, snapshot: entry.snapshot, baseIndex: entry.baseIndex };
       }
       this.entry = entry;
-      if (previous && previous.checkout !== checkout) rmSync(previous.checkout.root, { recursive: true, force: true });
       return this.view(entry);
     });
+  }
+
+  /**
+   * Let go of the warm base (checkout, snapshot and index) without closing the cache, after any load in progress.
+   * Resolves true when an entry was dropped. The next load starts cold.
+   */
+  release(times?: StepTimes): Promise<boolean> {
+    return this.serialize(async () => {
+      const root = this.entry?.checkout.root;
+      if (root === undefined) return false;
+      this.entry = undefined;
+      rmSync(root, { recursive: true, force: true });
+      this.reclaimMemory(times);
+      return true;
+    });
+  }
+
+  /**
+   * Collect the dropped base now, before the next full load allocates. Unreachable is not freed: on 2026-12-26 warm
+   * containers that dropped their base and then loaded a full tree peaked at 10,003-10,060 MB RSS and many died with
+   * Runtime.OutOfMemory, where the same load in a fresh process peaks at 8.0-8.2 GB.
+   */
+  private reclaimMemory(times?: StepTimes): void {
+    const before = process.memoryUsage.rss();
+    if (!this.collectGarbage()) return;
+    times?.note("base_reclaim_rss_mb", `${Math.round(before / 2 ** 20)}->${Math.round(process.memoryUsage.rss() / 2 ** 20)}`);
   }
 
   close(): void {
@@ -1019,6 +1170,12 @@ export class BaseArchiveCache {
     if (this.entry) rmSync(this.entry.checkout.root, { recursive: true, force: true });
     this.entry = undefined;
   }
+}
+
+/** `advance_outcome` for the `hygiene.done` line: `identical`, `advanced:hops=N` or `behind-ephemeral:hops=N`. */
+function advanceOutcome(advanced: AdvanceBaseResult): string {
+  if (!advanced.commitAsBase) return `behind-ephemeral:hops=${advanced.hops}`;
+  return advanced.hops === 0 ? "identical" : `advanced:hops=${advanced.hops}`;
 }
 
 /** Cache scope key for a PR's changed paths: SHA-1 of the JSON-encoded sorted unique paths. */
@@ -1153,6 +1310,9 @@ export interface MergeResultOptions {
   sleep?: Sleep;
 }
 
+/** Default waits before the first re-reads of a pending test merge; later waits are 3 s. */
+const DEFAULT_MERGE_RESULT_DELAYS_MS: readonly number[] = [1000, 2000];
+
 /** Thrown when GitHub has no current test merge yet. The invocation fails, so Lambda retries it; nothing is posted. */
 export class MergeResultPendingError extends Error {
   constructor(readonly pr: number) {
@@ -1168,8 +1328,13 @@ export const resolveMergeResultEffect = Effect.fn("hygiene.resolveMergeResult")(
   headSha: string,
   o: MergeResultOptions = {},
 ): Effect.fn.Return<MergeResult, unknown> {
-  const attempts = Math.ceil(o.attempts ?? 8);
+  const attempts = Math.ceil(o.attempts ?? 9);
   if (!(attempts > 0)) return yield* Effect.fail(new MergeResultPendingError(number));
+  // GitHub usually has the test merge within a second or two, so the default waits ramp 1 s, 2 s, then 3 s (21 s over
+  // 9 reads, as the flat 3 s over 8 reads did) instead of always sleeping 3 s. An explicit delayMs stays flat.
+  const delays = o.delayMs === undefined ? DEFAULT_MERGE_RESULT_DELAYS_MS : [];
+  const flatDelayMs = o.delayMs ?? 3000;
+  let waits = 0;
   const read = Effect.gen(function* (): Effect.gen.Return<MergeResult | undefined, unknown> {
     const p = yield* port(() => gh.getPr(number));
     if (p.state !== "open") return { state: "closed" };
@@ -1183,7 +1348,7 @@ export const resolveMergeResultEffect = Effect.fn("hygiene.resolveMergeResult")(
   });
   const poll = Schedule.recurs(attempts - 1).pipe(
     Schedule.while(({ input }) => input === undefined),
-    Schedule.tap(() => retryDelay(o.delayMs ?? 3000, o.sleep)),
+    Schedule.tap(() => retryDelay(delays[waits++] ?? flatDelayMs, o.sleep)),
   );
   const result = yield* Effect.repeat(read, { schedule: poll });
   if (!result) return yield* Effect.fail(new MergeResultPendingError(number));
@@ -1224,6 +1389,16 @@ export const validateMergeTreeEffect = Effect.fn("hygiene.validateMergeTree")(fu
   const memo = o.memo;
   const onlyPaths = new Set(paths);
   const scopeKey = scopeKeyFor(paths);
+  // A full-tree validation loads a whole tarball (about 2.5 GB, then parsed records) beside the warm base (6-8 GB).
+  // Together they pass hygiene's 10 GB: on 2026-12-26 a warm container's second request (a conflict, a closed PR,
+  // or a PR past the overlay limits) died with Runtime.OutOfMemory about 66 s in, 108 times an hour, and the next
+  // request paid a 280 s cold load anyway. Dropping the warm base first costs that same cold load without the crash.
+  const releaseBaseBeforeFullTree = (sha: string): Effect.Effect<void, unknown> =>
+    Effect.gen(function* () {
+      if (!memo || memo.get(sha, trusted, o.tiers, o.designations)) return;
+      const released = yield* Effect.tryPromise({ try: () => memo.baseArchives.release(t), catch: (e) => e });
+      if (released) t?.count("base_released");
+    });
   const validatePatched = (
     targetSha: string,
     base: BaseArchiveView,
@@ -1280,12 +1455,15 @@ export const validateMergeTreeEffect = Effect.fn("hygiene.validateMergeTree")(fu
       }
       const entry = memo.baseArchives.current();
       if (entry && entry.checkout.source && typeof gh.compareCommits === "function" && typeof gh.graphqlEffect === "function") {
+        t?.note("base_sha", entry.sha);
         const advanced = yield* advanceBaseCheckoutEffect(gh, entry.sha, entry.checkout, groupSha, {
           shouldKeepPath: shouldKeepValidationPath,
           isRateLimitError: isGitHubRateLimitError,
           times: trees.times,
+          onFallback: (reason) => t?.note("advance_outcome", `group-full-load:${reason}`),
         });
         if (advanced) {
+          t?.note("advance_outcome", `group-${advanceOutcome(advanced)}`);
           if (!advanced.commitAsBase) t?.count("base_archive_behind");
           else if (advanced.checkout === entry.checkout && advanced.delta.addedOrModified.size === 0 && advanced.delta.deleted.size === 0) t?.count("base_archive_identical");
           else t?.count("base_archive_advance");
@@ -1358,8 +1536,10 @@ export const validateMergeTreeEffect = Effect.fn("hygiene.validateMergeTree")(fu
         if (result) return result;
       }
     }
+    yield* releaseBaseBeforeFullTree(merge.sha);
     return yield* validateHeadTreeEffect(trees, trusted, merge.sha, paths, v);
   }
+  yield* releaseBaseBeforeFullTree(pr.head_sha);
   const issues = yield* validateHeadTreeEffect(trees, trusted, pr.head_sha, paths, v);
   if (merge.state === "conflict") issues.push(err("merge", "tree.merge-conflict", "the PR conflicts with its base, so the merged tree cannot be validated; update the branch"));
   return issues;
@@ -1456,8 +1636,7 @@ export function makeGithubPort(
   const pullEffect = (n: number) => port(() => pull(n));
   const maintainers = new Set(trusted.governance.maintainers.map((m) => m.id));
 
-  const getPrEffect = Effect.fn("hygiene.github.getPr")(function* (n: number): Effect.fn.Return<PrDetails, unknown> {
-    const p = yield* pullEffect(n);
+  const toPrDetails = (p: GhPull): PrDetails => {
     const sameRepository = p.head.repo?.full_name?.toLowerCase() === gh.repo.toLowerCase();
     const { author_id, author_login } = effectivePrAuthor({
       targetRepo: gh.repo,
@@ -1466,11 +1645,66 @@ export function makeGithubPort(
       headRepoOwner: p.head.repo?.owner,
       ...(opts?.prBrokerBotUserIds !== undefined ? { prBrokerBotUserIds: opts.prBrokerBotUserIds } : {}),
     });
-    return { number: p.number, head_sha: p.head.sha, head_ref: p.head.ref, sameRepository, title: p.title, body: p.body, author_id, author_login, state: p.state, draft: Boolean(p.draft), changed_files: p.changed_files };
+    const updatedAt = (p as GhPull & { updated_at?: string }).updated_at;
+    return {
+      number: p.number,
+      head_sha: p.head.sha,
+      head_ref: p.head.ref,
+      sameRepository,
+      title: p.title,
+      body: p.body,
+      author_id,
+      author_login,
+      state: p.state,
+      draft: Boolean(p.draft),
+      changed_files: p.changed_files,
+      ...(p.created_at ? { created_at: p.created_at } : {}),
+      ...(updatedAt ? { updated_at: updatedAt } : {}),
+    };
+  };
+
+  const getPrEffect = Effect.fn("hygiene.github.getPr")(function* (n: number): Effect.fn.Return<PrDetails, unknown> {
+    const p = yield* pullEffect(n);
+    return toPrDetails(p);
+  });
+
+  // Issue #172441: uncached PR metadata fetch used immediately before publishing labels/check-run/close/comment.
+  const getPrFreshEffect = Effect.fn("hygiene.github.getPrFresh")(function* (n: number): Effect.fn.Return<PrDetails, unknown> {
+    const p = yield* port(() => gh.getPr(n));
+    return toPrDetails(p);
   });
 
   const listCommitsEffect = Effect.fn("hygiene.github.listCommits")(function* (n: number): Effect.fn.Return<CommitInput[], unknown> {
     const commits = yield* port(() => gh.listPrCommits(n));
+    // Issue #136958: GitHub's `/pulls/{n}/commits` can transiently expose upstream base/main commits when the PR's
+    // base pointer lags behind `main`. When >1 commit is returned, intersect against `compare(base...head)` so
+    // upstream commits already on base/main do not trigger `pr.commit-count` / `pr.trailer-*` failures.
+    if (commits.length > 1 && typeof gh.compareCommits === "function") {
+      const p = yield* pullEffect(n);
+      const headSha = p.head?.sha;
+      const compareBase = (!p.base?.ref || p.base.ref === "main") && /^[0-9a-f]{40}$/.test(trusted.sha)
+        ? trusted.sha
+        : p.base?.ref;
+      if (headSha && compareBase) {
+        const cmp = yield* port(() => gh.compareCommits(compareBase, headSha)).pipe(
+          Effect.catchIf(
+            (error) => !(error instanceof RateLimitedError || error instanceof BudgetExhaustedError),
+            () => Effect.succeed(undefined),
+          ),
+        );
+        if (
+          cmp &&
+          cmp.truncated !== true &&
+          cmp.ahead_by === cmp.commits.length &&
+          cmp.commits.length > 0 &&
+          cmp.commits.length < commits.length
+        ) {
+          const aheadShas = new Set(cmp.commits.map((c) => c.sha));
+          const filtered = commits.filter((c) => aheadShas.has(c.sha));
+          if (filtered.length > 0) return filtered.map((c) => ({ sha: c.sha, message: c.commit.message }));
+        }
+      }
+    }
     return commits.map((c) => ({ sha: c.sha, message: c.commit.message }));
   });
 
@@ -1555,6 +1789,9 @@ export function makeGithubPort(
     const baseSha = mg?.base_sha;
     if (baseSha) {
       const cmp = yield* port(() => gh.compareCommits(baseSha, headSha));
+      // An unpaged compare lists only the newest 250 commits. A short list would silently drop the older pull
+      // requests from the batch, so report the group as unresolved: the caller posts a failing check.
+      if (cmp.truncated === true || cmp.ahead_by > cmp.commits.length || (cmp.total_commits ?? 0) > cmp.commits.length) return [];
       for (const c of cmp.commits) {
         const t = /\(#(\d+)\)\s*$/.exec(c.commit.message.split("\n")[0] ?? "");
         if (t) nums.add(Number(t[1]));
@@ -1617,6 +1854,7 @@ export function makeGithubPort(
 
   return {
     getPr: (n) => Effect.runPromise(getPrEffect(n)),
+    getPrFresh: (n) => Effect.runPromise(getPrFreshEffect(n)),
     listBaseDir: (n, dir) => Effect.runPromise(listBaseDirEffect(n, dir)),
     listCommits: (n) => Effect.runPromise(listCommitsEffect(n)),
     listFiles: (n) => Effect.runPromise(listFilesEffect(n)),

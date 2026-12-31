@@ -622,8 +622,8 @@ fn make_finding_record(id: &str, title: &str, claim: &str, target: &str, pin_pat
             "targets": [target],
             "pins": [{ "pin": "PIN-R0-bip", "path": pin_path }],
             "links": [{ "type": "about", "target": target }]
-        }),
-        body: body.to_owned(),
+        }).into(),
+        body: body.into(),
     })
 }
 
@@ -650,7 +650,7 @@ fn make_review_record(id: &str, subject: &str, reviewer: i64, verdict: &str, bod
     if let Some(nc) = narrower {
         data["narrower_claim"] = json!(nc);
     }
-    Arc::new(RecordFile { path: format!("findings/{subject}/reviews/{id}.md"), data, body: body.to_owned() })
+    Arc::new(RecordFile { path: format!("findings/{subject}/reviews/{id}.md"), data: data.into(), body: body.into() })
 }
 
 #[test]
@@ -675,8 +675,8 @@ fn issue_57407_and_63500_autoreview_budget_envelopes_neighbours_and_7digit_ids()
         decisions: vec![],
         withdrawal: Some(Arc::new(RecordFile {
             path: "findings/FND-000001/withdrawal.md".into(),
-            data: json!({ "id": "WDR-000001", "type": "withdrawal", "subject": "FND-000001", "created": "2026-12-11T00:00:00Z" }),
-            body: String::new(),
+            data: json!({ "id": "WDR-000001", "type": "withdrawal", "subject": "FND-000001", "created": "2026-12-11T00:00:00Z" }).into(),
+            body: "".into(),
         })),
         evidence: vec![],
     };
@@ -718,8 +718,8 @@ fn issue_57407_and_63500_autoreview_budget_envelopes_neighbours_and_7digit_ids()
     let mut repo = RepoContent::default();
     repo.pins.push(Arc::new(RecordFile {
         path: "baseline/R0/PIN-R0-bip.md".into(),
-        data: json!({ "id": "PIN-R0-bip", "type": "baseline-pin", "repo": "SHRINCS/shrincs-bip", "commit": "a".repeat(40) }),
-        body: String::new(),
+        data: json!({ "id": "PIN-R0-bip", "type": "baseline-pin", "repo": "SHRINCS/shrincs-bip", "commit": "a".repeat(40) }).into(),
+        body: "".into(),
     }));
     repo.findings = vec![withdrawn, short_generic, true_dup, target_bundle];
     let ctx = ctx.replace_content(|c| c.repo = Some(Arc::new(repo)));
@@ -868,8 +868,8 @@ fn autoreview_budget_trims_attacker_padded_record_before_evicting_neighbours_fee
     let mut repo = RepoContent::default();
     repo.pins.push(Arc::new(RecordFile {
         path: "baseline/R0/PIN-R0-bip.md".into(),
-        data: json!({ "id": "PIN-R0-bip", "type": "baseline-pin", "repo": "SHRINCS/shrincs-bip", "commit": "a".repeat(40) }),
-        body: String::new(),
+        data: json!({ "id": "PIN-R0-bip", "type": "baseline-pin", "repo": "SHRINCS/shrincs-bip", "commit": "a".repeat(40) }).into(),
+        body: "".into(),
     }));
     repo.findings = vec![dup, padded_bundle];
     let ctx = ctx.replace_content(|c| c.repo = Some(Arc::new(repo)));

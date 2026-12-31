@@ -161,31 +161,36 @@ mirrors:
       test_timeout_sec: 180
 
   - key: ext-bitcoin-hashstone
-    pin_key: ext-hashstone-rest
+    pin_key: ext-hashstone-rest-r2
     extra_pin_keys:
+      - ext-hashstone-rest
+      - ext-hashstone-crypto-r2
       - ext-hashstone-crypto
       - ext-hashstone-interop
+    target_prefixes:
+      - "COD-hashstone-"
+      - "IMP-hashstone-bitcoin"
     source_repo: bitcoin-hashstone/bitcoin
     mirror_repo: shrincsnet/review-bitcoin-hashstone
-    enabled: false # Disabled until shrincs-mirror-bot installation 193715370 & OpenTofu mirror_allowed_repos grant repo access; re-enable after `bun scripts/ops/mirror-pr-review.ts --only ext-bitcoin-hashstone --onboard`.
+    enabled: true
     sync_mode: pin
     stacked_prs:
       - id: pr-6
         upstream_pr: 6
-        pin_key: ext-hashstone-crypto
+        pin_key: ext-hashstone-crypto-r2
         base_branch: main
         head_branch: upstream/pr-6-hashstone-crypto
-        diff_base: 885e9edab6b0622819b9a270637d1c1c28563543
-        commit: 99618baa373ec6071356d464ae70a91950b965db
+        diff_base: d3567655c823fdb3669ceb232428381f6e846286
+        commit: ef3f209768f628f0eea45066aed37f47af6f518e
         label: "pr: upstream-6"
         title: "[Upstream PR 6] (1/n) crypto: SHRINCS and P-521 verification"
       - id: pr-7
         upstream_pr: 7
-        pin_key: ext-hashstone-rest
+        pin_key: ext-hashstone-rest-r2
         base_branch: upstream/pr-6-hashstone-crypto
         head_branch: upstream/pr-7-hashstone-rest
-        diff_base: 99618baa373ec6071356d464ae70a91950b965db
-        commit: b469e9c9409301429f46a1fbeda005df702e7ca0
+        diff_base: ef3f209768f628f0eea45066aed37f47af6f518e
+        commit: 50004e9dcfe7e6350e0bea4981dc7e67b986c1a2
         label: "pr: upstream-7"
         title: "[Upstream PR 7] (2/n) hashstone: P2MR and tapleaf 0xc2 with SHRINCS and P-521"
     upstream_maintainers: []
@@ -200,7 +205,7 @@ mirrors:
     scope: spec-only
     source_repo: bitcoin-hashstone/bips
     mirror_repo: shrincsnet/review-hashstone-bips
-    enabled: false # Disabled until shrincs-mirror-bot installation 193715370 & OpenTofu mirror_allowed_repos grant repo access; re-enable after `bun scripts/ops/mirror-pr-review.ts --only ext-hashstone-bips --onboard`.
+    enabled: true
     sync_mode: pin
     stacked_prs:
       - id: pr-4
@@ -215,4 +220,55 @@ mirrors:
     upstream_maintainers: []
     trusted_reviewers: []
     patch_writer:
-      enabled: false
+      enabled: true
+      test_command: "(cd bip-0360/ref-impl/python && python3 p2mr.py) && (cd bip-p521-schnorr && python3 reference.py)"
+      docs_test_command: "true"
+      test_timeout_sec: 120
+
+  - key: ext-waystone-bips
+    pin_key: ext-waystone-pr1-wayscript
+    extra_pin_keys:
+      - ext-waystone-pr2-waystone
+      - ext-waystone-pr3-secp521r1
+    target_prefixes:
+      - "SPC-waystone-"
+    scope: spec-only
+    source_repo: BitcoinWaystone/bips
+    mirror_repo: shrincsnet/review-waystone-bips
+    enabled: false # Disabled until shrincs-mirror-bot installation 193715370 & OpenTofu mirror_allowed_repos grant repo access; re-enable after `bun scripts/ops/mirror-pr-review.ts --only ext-waystone-bips --onboard`.
+    sync_mode: pin
+    stacked_prs:
+      - id: pr-1
+        upstream_pr: 1
+        pin_key: ext-waystone-pr1-wayscript
+        base_branch: main
+        head_branch: upstream/pr-1-wayscript
+        diff_base: c050b5afcd11571f65e0d3b7cf6a6e5b735c6d79
+        commit: 411ae09456b249a0410ce0a06d2600cd4137f228
+        label: "pr: upstream-1"
+        title: "[Upstream PR 1] Add BIP draft: Wayscript, validation of Waystone scripts"
+      - id: pr-2
+        upstream_pr: 2
+        pin_key: ext-waystone-pr2-waystone
+        base_branch: main
+        head_branch: upstream/pr-2-waystone
+        diff_base: c050b5afcd11571f65e0d3b7cf6a6e5b735c6d79
+        commit: e656aaba7c9838165a531de302e754f3c4307cac
+        label: "pr: upstream-2"
+        title: "[Upstream PR 2] Add BIP Waystone draft"
+      - id: pr-3
+        upstream_pr: 3
+        pin_key: ext-waystone-pr3-secp521r1
+        base_branch: main
+        head_branch: upstream/pr-3-schnorr-secp521r1
+        diff_base: c050b5afcd11571f65e0d3b7cf6a6e5b735c6d79
+        commit: 4e6529a7e412a38498730c7822c78ea8332fe367
+        label: "pr: upstream-3"
+        title: "[Upstream PR 3] Add BIP: Schnorr signatures for secp521r1"
+    upstream_maintainers: [5767891, 4060799, 1071625, 548488, 2582071, 22457751, 998190]
+    trusted_reviewers: []
+    patch_writer:
+      enabled: true
+      test_command: "if [ -f bip-schnorr-secp521r1/reference.py ]; then (cd bip-schnorr-secp521r1 && python3 reference.py); fi"
+      docs_test_command: "true"
+      test_timeout_sec: 120

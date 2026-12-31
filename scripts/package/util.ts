@@ -1,5 +1,5 @@
 // Small helpers shared by the packaging commands.
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -13,6 +13,24 @@ export function run(cmd: string, args: string[], cwd: string, env?: NodeJS.Proce
   if (r.error) throw r.error;
   if (r.status !== 0) throw new Error(`${cmd} ${args.join(" ")} failed (${r.status}):\n${r.stderr}${r.stdout}`);
   return r.stdout;
+}
+
+/** Same as `run`, but does not block the event loop so callers can run several commands at once. */
+export function runAsync(cmd: string, args: string[], cwd: string, env?: NodeJS.ProcessEnv): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { cwd, env: env ?? process.env, stdio: ["ignore", "pipe", "pipe"] });
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    child.stdout.on("data", (d: Buffer) => out.push(d));
+    child.stderr.on("data", (d: Buffer) => err.push(d));
+    child.on("error", reject);
+    child.on("close", (status) => {
+      const stdout = Buffer.concat(out).toString("utf8");
+      const stderr = Buffer.concat(err).toString("utf8");
+      if (status !== 0) reject(new Error(`${cmd} ${args.join(" ")} failed (${status}):\n${stderr}${stdout}`));
+      else resolve(stdout);
+    });
+  });
 }
 
 /** `<short sha>` of HEAD, with `-dirty` when tracked files differ from HEAD. */
@@ -52,13 +70,29 @@ export function stripBuildRootFromBundle(source: string, cwd: string): string {
   );
 }
 
-/** Bundle one entrypoint with `bun build`; rewrites synthesized CJS `__filename`/`__dirname` paths to be relative to `cwd`. */
-export function bunBuild(entry: string, outfile: string, cwd: string, opts: { target: "node" | "bun"; banner?: string; external?: string[] }): void {
+function bunBuildArgs(entry: string, outfile: string, opts: { target: "node" | "bun"; banner?: string; external?: string[] }): string[] {
   const args = ["build", entry, "--target", opts.target, "--format", "esm", "--outfile", outfile];
   if (opts.banner) args.push("--banner", opts.banner);
   for (const e of opts.external ?? []) args.push("--external", e);
-  run(process.execPath.endsWith("bun") ? process.execPath : "bun", args, cwd);
+  return args;
+}
+
+const bunExecutable = (): string => (process.execPath.endsWith("bun") ? process.execPath : "bun");
+
+function normalizeBundle(outfile: string, cwd: string): void {
   const raw = readFileSync(outfile, "utf8");
   const normalized = stripBuildRootFromBundle(raw, cwd);
   if (normalized !== raw) writeFileSync(outfile, normalized);
+}
+
+/** Bundle one entrypoint with `bun build`; rewrites synthesized CJS `__filename`/`__dirname` paths to be relative to `cwd`. */
+export function bunBuild(entry: string, outfile: string, cwd: string, opts: { target: "node" | "bun"; banner?: string; external?: string[] }): void {
+  run(bunExecutable(), bunBuildArgs(entry, outfile, opts), cwd);
+  normalizeBundle(outfile, cwd);
+}
+
+/** Same as `bunBuild`, without blocking the event loop. */
+export async function bunBuildAsync(entry: string, outfile: string, cwd: string, opts: { target: "node" | "bun"; banner?: string; external?: string[] }): Promise<void> {
+  await runAsync(bunExecutable(), bunBuildArgs(entry, outfile, opts), cwd);
+  normalizeBundle(outfile, cwd);
 }

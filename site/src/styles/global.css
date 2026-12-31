@@ -1,4 +1,8 @@
-@import "tailwindcss";
+@import "tailwindcss" source(none);
+@source "../pages";
+@source "../components";
+@source "../layouts";
+@source "../lib";
 
 /* shrincs.review: the war room. Blunt, tactical, no frills; read for hours (owner direction).
    Dark by default, with a light theme. Amber (--color-accent) is for actions and focus only.

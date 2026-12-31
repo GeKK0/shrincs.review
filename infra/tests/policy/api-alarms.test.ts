@@ -11,8 +11,8 @@ it("routes API worker and shutdown markers from the host log group to SNS withou
   expect(read(join(INFRA, "envs/prod/main.tf"))).toMatch(/api_log_group_name\s+= module.web_host.log_group_name/);
   const runbook = read(join(INFRA, "host/README.md"));
   const journalPattern = new RegExp(/Regex MESSAGE (.+)/.exec(runbook)?.[1] ?? "(?!)");
-  const cloudInit = read(join(INFRA, "modules/web-host/cloud-init.yaml.tftpl"));
-  const shipperRaw = /ALERT_RE\s*=\s*re\.compile\(r"([^"]+)"\)/.exec(cloudInit)?.[1] ?? "(?!)";
+  const shipper = read(join(INFRA, "host/shrincs-alert-shipper.py"));
+  const shipperRaw = /ALERT_RE\s*=\s*re\.compile\(r"([^"]+)"\)/.exec(shipper)?.[1] ?? "(?!)";
   const shipperPattern = new RegExp(shipperRaw.replace("?P<marker>", "?<marker>"));
   // The lines as the API writes them. `api_workers.rs` puts the marker of a failed worker together: rust-api/tests/workers.rs has the
   // whole line.

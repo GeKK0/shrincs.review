@@ -2,7 +2,8 @@
 // structure, inflate FlateDecode streams with a hard output cap, read ToUnicode CMaps, and interpret the content
 // stream text operators (BT/ET, Tj, TJ, ', ", Td/TD/Tm/T*). Anything image-only or otherwise unextractable yields an
 // explicit note so the reviewer never receives raw FlateDecode bytes as prompt text.
-import { isMainThread, parentPort, workerData, Worker } from "node:worker_threads";
+import { existsSync } from "node:fs";
+import { Worker } from "node:worker_threads";
 import { inflateSync } from "node:zlib";
 
 /** Per-stream decompressed byte cap (also bounded by the total below). */
@@ -1316,7 +1317,13 @@ export function extractPdfText(input: Uint8Array): PdfExtraction {
 
 // ---------------------------------------------------------------- off-thread extraction
 
-const WORKER_FLAG = "__shrincsPdfWorker";
+export const WORKER_FLAG = "__shrincsPdfWorker" as const;
+
+/** Packaged lambdas ship worker.mjs next to index.mjs; from source, the worker entry is worker.ts. */
+const PDF_WORKER_URL = (() => {
+  const bundled = new URL("./worker.mjs", import.meta.url);
+  return existsSync(bundled) ? bundled : new URL("./worker.ts", import.meta.url);
+})();
 
 function extractionFailureNote(): string {
   return "[PDF text extraction unavailable: the PDF could not be decoded.]";
@@ -1335,7 +1342,7 @@ export function extractPdfTextAsync(
   return new Promise<PdfExtraction>((resolve, reject) => {
     let worker: Worker;
     try {
-      worker = new Worker(new URL(import.meta.url), {
+      worker = new Worker(PDF_WORKER_URL, {
         workerData: { [WORKER_FLAG]: true, input: new Uint8Array(input) },
       });
     } catch {
@@ -1367,15 +1374,4 @@ export function extractPdfTextAsync(
       finish(() => resolve({ text: "", pages: 0, note: extractionFailureNote() }));
     });
   });
-}
-
-if (!isMainThread && (workerData as { [WORKER_FLAG]?: boolean } | null)?.[WORKER_FLAG]) {
-  try {
-    const bytes = new Uint8Array((workerData as { input: Uint8Array }).input);
-    const extraction = extractPdfText(bytes);
-    parentPort?.postMessage({ ok: true, extraction });
-  } catch {
-    parentPort?.postMessage({ ok: false });
-  }
-  parentPort?.close();
 }

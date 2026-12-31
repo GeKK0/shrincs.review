@@ -3,6 +3,7 @@
 //! has little work recorded on it. This file holds the pure parts: the policy block, how many sourcing tasks are
 //! needed, which part is chosen, the plain-language check on a sourced question and the pay for a batch. The Task API
 //! (`crate::replenish`) does the rest. Mirrors checker/src/replenish.ts.
+use crate::checker::packed_json::Json;
 use super::{
     campaigns::excluded_campaign_pin_keys, locus::classify_curated_node, model::{RecordFile, RepoContent, STRATA, Stratum}, policy::Policy, text::locale_cmp,
     window::{StratumWeights, stratum_weights},
@@ -10,7 +11,6 @@ use super::{
 use crate::{js, util::Res};
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
-use serde_json::Value;
 use std::{collections::{HashMap, HashSet}, sync::LazyLock};
 
 /// `policy/dispatch.yaml` `replenish`. Off unless the policy turns it on.
@@ -97,7 +97,7 @@ pub fn sourcing_tasks_needed(pol: &ReplenishPolicy, pool: f64, open_tasks: f64, 
 static LINES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9,-]{1,40}$").unwrap());
 
 /// Lines a pin's `lines` field covers ("16-25", "3,10-12"), or None when it names none (the whole file).
-fn line_count(lines: Option<&Value>) -> Option<f64> {
+fn line_count(lines: Option<&Json>) -> Option<f64> {
     let lines = lines?.as_str().filter(|l| LINES.is_match(l))?;
     Some(lines.split(',').map(|part| {
         let mut ends = part.split('-').map(js::to_number);
@@ -177,10 +177,12 @@ pub struct MirrorUtility {
 /// `utility`: what the maintainers of mirrors said, by pin key: at most 3 places up or down.
 pub fn rank_areas(repo: &RepoContent, extra: &[AreaMention], policy: &Policy, utility: &IndexMap<String, MirrorUtility>) -> Res<Vec<Area>> {
     let pol = replenish_policy(policy);
-    let items = |r: &'_ RecordFile, key: &str| r.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
-    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_owned);
+    fn items<'r>(r: &'r RecordFile, key: &str) -> &'r [Json] {
+        r.get(key).and_then(Json::as_array).unwrap_or_default()
+    }
+    let text = |v: &Json, key: &str| v.get(key).and_then(Json::as_str).map(str::to_owned);
     let parents: HashSet<String> =
-        repo.nodes.iter().flat_map(|n| items(n, "links")).filter(|l| text(l, "type").as_deref() == Some("part-of")).filter_map(|l| text(&l, "target")).collect();
+        repo.nodes.iter().flat_map(|n| items(n, "links")).filter(|l| text(l, "type").as_deref() == Some("part-of")).filter_map(|l| text(l, "target")).collect();
     let mut by: HashMap<String, IndexSet<String>> = HashMap::new();
     let mut mention = |id: &str, targets: Vec<String>| for t in targets {
         by.entry(t).or_default().insert(id.to_owned());
@@ -232,7 +234,7 @@ pub fn rank_areas(repo: &RepoContent, extra: &[AreaMention], policy: &Policy, ut
         if line_count(lines).is_some_and(|span| span < pol.min_area_lines) {
             continue; // a few lines (a copyright notice, a changelog entry)
         }
-        let shown = lines.and_then(Value::as_str).filter(|l| LINES.is_match(l)).map(|l| format!(" lines {l}")).unwrap_or_default();
+        let shown = lines.and_then(Json::as_str).filter(|l| LINES.is_match(l)).map(|l| format!(" lines {l}")).unwrap_or_default();
         let mut existing: Vec<String> = by.get(id).into_iter().flatten().cloned().collect();
         existing.sort_by(|a, b| js::cmp(a, b));
         out.push(Area {
@@ -348,7 +350,7 @@ mod tests {
 
     #[test]
     fn area_cooldown_policy_and_scope_check() {
-        let policy = |replenish: Value| Policy(json!({ "dispatch": { "replenish": replenish } }));
+        let policy = |replenish: serde_json::Value| Policy(json!({ "dispatch": { "replenish": replenish } }));
         assert_eq!(replenish_policy(&policy(json!({}))).per_person_area_cooldown_hours, 24.0);
         assert_eq!(replenish_policy(&policy(json!({ "per_person_area_cooldown_hours": 6 }))).per_person_area_cooldown_hours, 6.0);
         assert_eq!(replenish_policy(&policy(json!({ "per_person_area_cooldown_hours": "6" }))).per_person_area_cooldown_hours, 24.0);
@@ -372,7 +374,7 @@ mod tests {
 
     #[test]
     fn lines_and_labels() {
-        assert_eq!([json!("16-25"), json!("3,10-12"), json!("9-4"), json!("all")].map(|l| line_count(Some(&l))), [Some(10.0), Some(4.0), Some(1.0), None]);
+        assert_eq!([json!("16-25"), json!("3,10-12"), json!("9-4"), json!("all")].map(|l| line_count(Some(&crate::checker::packed_json::Packed::new(&l)))), [Some(10.0), Some(4.0), Some(1.0), None]);
         assert_eq!(area_label(Some(" Section\u{a0}\n 5.2 ")), Some("Section 5.2".into()));
         assert_eq!((area_label(Some("ab")), area_label(Some("a \"quoted\" title"))), (None, None));
         assert_eq!((pin_key_of("PIN-R4-net-wallet"), bare_path("./SRC/qt")), ("net-wallet", "src/qt".into()));
@@ -398,8 +400,8 @@ mod tests {
             data: json!({
                 "id": format!("SPC-{slug}"), "type": "spec-section", "title": format!("Area {slug}"), "summary": "s",
                 "pins": [{ "pin": format!("PIN-R0-{slug}"), "path": "SHRINCS.md", "blob": "b", "lines": "1-50" }], "links": []
-            }),
-            body: String::new(),
+            }).into(),
+            body: "".into(),
         });
         let mention = |id: &str, target: &str| AreaMention { id: id.to_owned(), targets: vec![target.to_owned()] };
         let utility = |entries: [(&str, i64); 1]| {
@@ -449,16 +451,16 @@ mod tests {
             data: json!({
                 "id": id, "type": "baseline-pin", "key": "bip-impl", "baseline": baseline, "repo": "example/repo",
                 "commit": "a".repeat(40), "paths": { "impl/shrincs.py": "b".repeat(40), "src/lib.rs": "b".repeat(40) }
-            }),
-            body: String::new(),
+            }).into(),
+            body: "".into(),
         });
         let node = |id: &str, baseline: &str, pin_id: &str, path: &str, lines: &str| Arc::new(RecordFile {
             path: format!("graph/code/{id}.md"),
             data: json!({
                 "id": id, "type": "code-location", "title": "Part", "summary": "s", "baseline": baseline,
                 "pins": [{ "pin": pin_id, "path": path, "blob": "b".repeat(40), "lines": lines }], "links": []
-            }),
-            body: String::new(),
+            }).into(),
+            body: "".into(),
         });
         let repo = RepoContent {
             baseline_current: "R4".into(),

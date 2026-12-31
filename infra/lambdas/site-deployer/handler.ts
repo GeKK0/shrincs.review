@@ -3,7 +3,8 @@
 //   read the `site-current` release → download site-current.json, spill site.tgz to /tmp and download its Sigstore
 //   bundle → check the digest → verify the attestation (attestation.ts) → require the new commit to be AHEAD of the
 //   last deployed one (GitHub compare API) → unpack safely (untar.ts) → upload changed objects (assets first, HTML
-//   last) → delete stale objects → invalidate changed HTML paths → write `<prefix>_deploy/state.ndjson.gz` (CAS).
+//   last) → delete stale objects (a bounded slice; the rest stay in state for the next deploy) → invalidate changed
+//   HTML paths → write `<prefix>_deploy/state.ndjson.gz` (CAS).
 // All I/O goes through the ports below; main.ts wires them. Nothing here touches keys outside the site prefix,
 // so the `data/` exports are never written or deleted.
 import { createHash } from "node:crypto";
@@ -36,6 +37,23 @@ const NEVER_COLLAPSE_SEGMENTS = new Set(["api", "_astro", "data"]);
 export const PUT_CONCURRENCY = 48;
 /** Minimum S3 retention window (7 days, matching CloudFront node_ssr max_ttl) for retired CSS/font assets so CloudFront-cached SSR HTML never 404s a rotated asset (ADR 0050). */
 export const RETIRED_ASSET_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+/** Keys per S3 DeleteObjects call (the API's maximum). */
+export const DELETE_BATCH_KEYS = 1000;
+/**
+ * At most this many stale keys are deleted in one run; the rest stay in the saved state and go in later deploys.
+ * The 2026-12-21 deploy deleted 61,120 keys in about 140 s (about 2.3 s per call of 1,000), so 100,000 take about
+ * 230 s, 290 s at 2.9 s a call, beside up to about 210 s for a deploy of up to 72,000 uploads. The function stops at 900 s.
+ */
+export const MAX_DELETES_PER_RUN = 100_000;
+/** No delete call starts later than this after the run began, which leaves at least 300 s for the call, the invalidations and the state write. */
+export const DELETE_TIME_BUDGET_MS = 600_000;
+/** Hash recorded for a carried key whose uploaded bytes are unknown (cold start): it never matches a real file, so a re-added path is uploaded. */
+export const UNKNOWN_CONTENT_HASH = "0".repeat(64);
+/**
+ * Site paths CloudFront never reads from S3: `/node/*` goes only to the API (infra/modules/web-host/main.tf, ADR 0050).
+ * Stale keys under them are harmless, so they are deleted after every other stale key.
+ */
+const API_ROUTED_PREFIXES = ["node/"] as const;
 
 export interface ReleaseAsset {
   id: number;
@@ -96,7 +114,11 @@ export interface StorePort {
   ): Promise<void>;
   list(prefix: string): Promise<string[]>;
   put(obj: { key: string; body: Uint8Array; contentType: string; cacheControl: string; sha256: string }): Promise<void>;
-  delete(keys: string[]): Promise<void>;
+  /**
+   * Delete the keys. `failed` lists keys S3 reported a per-key error for (they were not deleted); nothing returned
+   * means every key was deleted. Throws when a call fails as a whole.
+   */
+  delete(keys: string[]): Promise<void | { failed: readonly string[]; reason?: string }>;
 }
 
 export interface CdnPort {
@@ -115,6 +137,10 @@ export interface DeployConfig {
   /** Required uploader of the release assets; default PUBLISH_UPLOADER. */
   uploader?: string;
   limits?: UntarLimits;
+  /** Stale keys deleted per run at most; default MAX_DELETES_PER_RUN. */
+  maxDeletesPerRun?: number;
+  /** Milliseconds after the run began past which no delete call starts; default DELETE_TIME_BUDGET_MS. */
+  deleteBudgetMs?: number;
 }
 
 export interface DeployDeps {
@@ -130,7 +156,7 @@ export interface DeployDeps {
 }
 
 export type DeployResult =
-  | { outcome: "deployed"; sha: string; uploaded: number; deleted: number; invalidated: number; deferred_invalidations?: number }
+  | { outcome: "deployed"; sha: string; uploaded: number; deleted: number; invalidated: number; deferred_invalidations?: number; carried_deletes?: number }
   | { outcome: "up-to-date"; sha: string }
   | { outcome: "no-release" }
   | { outcome: "rate-limited"; wait_ms: number }
@@ -447,6 +473,7 @@ function* run(
   const stateKey = `${prefix}${RESERVED_TOP}/${stateCodec.STATE_KEY_NAME}`;
   const legacyStateKey = `${prefix}${RESERVED_TOP}/${stateCodec.LEGACY_STATE_KEY_NAME}`;
   const limits = cfg.limits ?? DEFAULT_LIMITS;
+  const startedMs = now().getTime();
 
   // State first (S3, no GitHub call). Primary is streamed gzipped NDJSON (`state.ndjson.gz`); if absent on
   // first deploy after upgrade, fall back to legacy `state.json` and create `state.ndjson.gz` with If-None-Match: *.
@@ -584,6 +611,8 @@ function* run(
   const deployTimeIso = deployTime.toISOString();
   const nextRetired = new Map<string, string>();
   const stale: string[] = [];
+  /** Expired retired assets among `stale`: rel -> retired_at, so a carried one stays retired. */
+  const staleRetired = new Map<string, string>();
 
   if (state?.retired_assets) {
     for (const [rel, retiredAt] of state.retired_assets) {
@@ -591,7 +620,10 @@ function* run(
       const retiredMs = Date.parse(retiredAt);
       if (!Number.isFinite(retiredMs) || deployTimeMs - retiredMs >= RETIRED_ASSET_RETENTION_MS) {
         const k = `${prefix}${rel}`;
-        if (k.startsWith(prefix) && !k.startsWith(reserved)) stale.push(k);
+        if (k.startsWith(prefix) && !k.startsWith(reserved)) {
+          stale.push(k);
+          staleRetired.set(rel, retiredAt);
+        }
       } else {
         nextRetired.set(rel, retiredAt);
       }
@@ -617,11 +649,44 @@ function* run(
     const k = `${prefix}${rel}`;
     if (k.startsWith(prefix) && !k.startsWith(reserved)) stale.push(k);
   }
-  if (stale.length) yield* port(() => deps.store.delete(stale));
+
+  // Delete a bounded slice, one DeleteObjects call at a time, keys CloudFront can still serve first. Keys past the
+  // count cap or the time budget, and keys S3 reports an error for, are carried: the new state keeps them with the
+  // hash the old state had, so the next deploy finds them again and deletes the next slice. The uploads above are
+  // already complete, so the site is right whatever is carried. A run that returns `up-to-date` deletes nothing:
+  // carried keys wait for the next published build.
+  const apiRouted = (k: string) => API_ROUTED_PREFIXES.some((p) => k.startsWith(prefix + p));
+  const ordered = [...stale.filter((k) => !apiRouted(k)), ...stale.filter(apiRouted)];
+  const maxDeletes = Math.max(0, Math.floor(cfg.maxDeletesPerRun ?? MAX_DELETES_PER_RUN));
+  const deleteDeadlineMs = startedMs + (cfg.deleteBudgetMs ?? DELETE_TIME_BUDGET_MS);
+  const deleted: string[] = [];
+  const carried: string[] = [];
+  let attempted = 0;
+  while (attempted < ordered.length && attempted < maxDeletes && now().getTime() < deleteDeadlineMs) {
+    const batch = ordered.slice(attempted, Math.min(attempted + DELETE_BATCH_KEYS, maxDeletes));
+    attempted += batch.length;
+    const outcome = yield* port(() => deps.store.delete(batch));
+    const failed = new Set(outcome?.failed ?? []);
+    for (const k of batch) (failed.has(k) ? carried : deleted).push(k);
+    if (failed.size > 0) log("delete-failed", { sha: pointer.sha, keys: failed.size, reason: outcome?.reason });
+  }
+  // One at a time: spreading a six-figure remainder into push() overflows the call stack.
+  for (let i = attempted; i < ordered.length; i++) carried.push(ordered[i]!);
+  let files: ReadonlyMap<string, string> = next;
+  if (carried.length > 0) {
+    const kept = new Map(next);
+    for (const k of carried) {
+      const rel = k.slice(prefix.length);
+      const retiredAt = staleRetired.get(rel);
+      if (retiredAt !== undefined) nextRetired.set(rel, retiredAt);
+      else kept.set(rel, state?.files.get(rel) ?? UNKNOWN_CONTENT_HASH);
+    }
+    files = kept;
+  }
 
   // Snapshot-only refreshes can wait for the 60 s HTML and protocol-mirror TTL. Avoid purging the whole CDN every thirty minutes.
   const scheduledRefresh = verified.trigger === "schedule" && state?.sha === pointer.sha;
-  const touched = scheduledRefresh ? [] : [...changedPaths, ...stale.map((k) => k.slice(prefix.length))];
+  const touched = scheduledRefresh ? [] : [...changedPaths, ...deleted.map((k) => k.slice(prefix.length))];
   const paths = planInvalidationPaths(touched);
 
   // Invalidate BEFORE persisting state so a transient CloudFront failure leaves state unchanged and retries cleanly
@@ -654,7 +719,7 @@ function* run(
     digest,
     deployed_at: deployTimeIso,
     signed_at: verified.signedAt.toISOString(),
-    files: next,
+    files,
     ...(nextRetired.size > 0 ? { retired_assets: nextRetired } : {}),
   };
   const encodedState = yield* port(() => stateCodec.encodeDeployStateNdjsonGz(newState));
@@ -663,6 +728,7 @@ function* run(
     contentEncoding: stateCodec.STATE_CONTENT_ENCODING,
   }));
   const deferredFields = deferred > 0 ? { deferred_invalidations: deferred } : {};
-  log("deployed", { sha: pointer.sha, uploaded, deleted: stale.length, invalidated, ...deferredFields });
-  return { outcome: "deployed", sha: pointer.sha, uploaded, deleted: stale.length, invalidated, ...deferredFields };
+  const carriedFields = carried.length > 0 ? { carried_deletes: carried.length } : {};
+  log("deployed", { sha: pointer.sha, uploaded, deleted: deleted.length, carried_deletes: carried.length, invalidated, ...deferredFields });
+  return { outcome: "deployed", sha: pointer.sha, uploaded, deleted: deleted.length, invalidated, ...deferredFields, ...carriedFields };
 }

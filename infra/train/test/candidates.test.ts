@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { evaluate, pullsByNumberQuery, type GqlPull, type GqlRun } from "../src/candidates.ts";
+import {
+  MISSING_GATE_BACKSTOP_COOLDOWN_MS,
+  MISSING_GATE_GRACE_MS,
+  evaluate,
+  missingGateKey,
+  pullsByNumberQuery,
+  selectMissingGateBackstop,
+  type GqlPull,
+  type GqlRun,
+  type Verdict,
+} from "../src/candidates.ts";
 
 const HEAD = "a".repeat(40);
 let id = 1;
@@ -178,5 +188,56 @@ describe("evaluate: the merge-queue Lambda's rules plus the train's (ADR 5098)",
 
   it("builds a per-number query with integer numbers only", () => {
     expect(pullsByNumberQuery([3, 4])).toMatch(/p3: pullRequest\(number: 3\)[\s\S]*p4: pullRequest\(number: 4\)/);
+  });
+
+  it("surfaces confirmed gate-missing metadata for hygiene backstop while excluding truncated suites, fresh PRs, and cooled-down heads", () => {
+    const confirmed = evaluate(pull({ number: 21, updatedAt: "2026-12-14T10:00:00Z" }, [{ app: "github-actions", runs: [run("record-pr", "SUCCESS")] }]));
+    expect(confirmed).toEqual({
+      ok: false,
+      number: 21,
+      skip: "gate-missing",
+      missingGate: {
+        number: 21,
+        headOid: HEAD,
+        headRef: "t/TASK-000001/000001",
+        baseRef: "main",
+        updatedAt: "2026-12-14T10:00:00Z",
+      },
+    });
+
+    // Truncated / unreadable check suites must NOT surface missingGate (could falsely trigger hygiene).
+    const base = pull({ number: 22 });
+    const commit = base.commits.nodes[0]!.commit;
+    const unreadable = evaluate({
+      ...base,
+      commits: { nodes: [{ commit: { ...commit, checkSuites: { pageInfo: { hasNextPage: true }, nodes: [] } } }] },
+    });
+    expect(unreadable).toMatchObject({ ok: false, skip: "gate-missing" });
+    expect(unreadable.ok === false ? unreadable.missingGate : undefined).toBeUndefined();
+
+    const nowMs = Date.parse("2026-12-14T10:20:00Z");
+    const fresh = evaluate(pull({ number: 23, updatedAt: new Date(nowMs - MISSING_GATE_GRACE_MS + 1000).toISOString() }, []));
+    const older = evaluate(pull({ number: 24, headRefOid: "b".repeat(40), updatedAt: "2026-12-14T09:50:00Z", commits: { nodes: [{ commit: { oid: "b".repeat(40), checkSuites: { nodes: [] } } }] } }));
+    const cooled = evaluate(pull({ number: 25, headRefOid: "c".repeat(40), updatedAt: "2026-12-14T09:40:00Z", commits: { nodes: [{ commit: { oid: "c".repeat(40), checkSuites: { nodes: [] } } }] } }));
+
+    const verdicts: [number, Verdict][] = [
+      [21, confirmed],
+      [22, unreadable],
+      [23, fresh],
+      [24, older],
+      [25, cooled],
+    ];
+    const recent = new Map<string, number>([
+      [missingGateKey({ number: 25, headOid: "c".repeat(40) }), nowMs - MISSING_GATE_BACKSTOP_COOLDOWN_MS + 60_000],
+    ]);
+
+    // Oldest updatedAt first (24 before 21); 22 (unreadable), 23 (fresh), 25 (in cooldown) excluded.
+    expect(selectMissingGateBackstop(verdicts, nowMs, recent).map((x) => x.number)).toEqual([24, 21]);
+    // Respects per-cycle limit.
+    expect(selectMissingGateBackstop(verdicts, nowMs, recent, { limit: 1 }).map((x) => x.number)).toEqual([24]);
+    // After cooldown and grace expire (+60s), 25 becomes eligible first (oldest updatedAt) and 23 ages in last (newest updatedAt).
+    expect(
+      selectMissingGateBackstop(verdicts, nowMs + 60_000, recent).map((x) => x.number),
+    ).toEqual([25, 24, 21, 23]);
   });
 });

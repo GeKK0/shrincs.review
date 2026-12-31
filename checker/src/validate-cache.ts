@@ -13,13 +13,14 @@
 //
 // SHRINCS_VALIDATE_CACHE      0 or "off" to disable (default: on locally, off when CI is set)
 // SHRINCS_VALIDATE_CACHE_DIR  override directory for cache.sqlite (default: <git-common-dir>/shrincs-validate)
-// SHRINCS_VALIDATE_WORKERS    opt in to 2–4 Bun workers for uncached loads (default: serial)
+// SHRINCS_VALIDATE_WORKERS    Bun workers for uncached loads: 2–8, or 0/1/off/false for serial (default: min(8, cpus); 1 below 3 CPUs)
 // SHRINCS_VALIDATE_BATCH_DIR  optional content-addressed worker cache; never uses file timestamps
 // SHRINCS_VALIDATE_COMMIT     CI only: use blob IDs for batches in a fresh, clean checkout
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { availableParallelism } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
@@ -50,6 +51,7 @@ import { type PrecheckedRecord, streamChecksWhileLoading } from "./validate.ts";
 import { gitCommonDir } from "./validation-slot.ts";
 
 const CACHE_SCHEMA_VERSION = "v4";
+const MAX_VALIDATION_WORKERS = 8;
 const IO_CONCURRENCY = 128;
 const UNCACHED_CHUNK = 512;
 const RACY_NS = 2_000_000_000n; // 2 s racy-mtime/ctime safety margin
@@ -326,6 +328,73 @@ function computeContextSha(root: string, pinItems: WalkItem[], pinBuffers: (Buff
   return h.digest();
 }
 
+/** Worker count for uncached per-record validation; unset defaults on when at least 3 CPUs are available. */
+export function resolveValidationWorkers(env: Env = process.env, cpus = availableParallelism()): number {
+  const raw = env.SHRINCS_VALIDATE_WORKERS?.trim().toLowerCase();
+  if (raw === undefined || raw === "") return cpus < 3 ? 1 : Math.min(MAX_VALIDATION_WORKERS, cpus);
+  if (raw === "0" || raw === "1" || raw === "off" || raw === "false") return 1;
+  if (/^\d+$/.test(raw)) {
+    const n = Number(raw);
+    if (n >= 2 && n <= MAX_VALIDATION_WORKERS) return n;
+  }
+  return 1;
+}
+
+/** IDs whose content hash the knowledge web can read: every node and pin, plus records/digests named by web nodes. */
+async function collectNeededShaIds(items: WalkItem[], start: number, end: number, pins: PinFrontMatter[]): Promise<Set<string>> {
+  const needed = new Set<string>();
+  for (const p of pins) needed.add(String((p as unknown as { id?: unknown }).id ?? ""));
+  const nodes = items.slice(start, end);
+  const texts: (string | Error)[] = Array.from({ length: nodes.length });
+  await runPool(nodes.length, IO_CONCURRENCY, async (k) => {
+    try {
+      texts[k] = await readFile(nodes[k]!.abs, "utf8");
+    } catch (e) {
+      texts[k] = e as Error;
+    }
+  });
+  for (let k = 0; k < nodes.length; k++) {
+    const text = texts[k]!;
+    if (text instanceof Error) continue;
+    let data: unknown;
+    try {
+      data = parseFrontMatter(text, nodes[k]!.rel).data;
+    } catch {
+      continue;
+    }
+    if (!data || typeof data !== "object" || Array.isArray(data)) continue;
+    const d = data as Record<string, unknown>;
+    needed.add(String(d.id ?? ""));
+    if (d.type !== "web-digest" && d.type !== "web-topic") continue;
+    for (const list of [d.records, d.digests]) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (item && typeof item === "object" && !Array.isArray(item)) needed.add(String((item as { id?: unknown }).id));
+      }
+    }
+  }
+  return needed;
+}
+
+/** Web node IDs whose content hash `indexKnowledgeWeb` reads, recomputed from the loaded (compacted) nodes. */
+function webNodeNeededShaIds(nodes: readonly RecordFile<CommonFrontMatter>[]): Set<string> {
+  const needed = new Set<string>();
+  for (const n of nodes) {
+    if (n.data.type !== "web-digest" && n.data.type !== "web-topic") continue;
+    const d = n.data as unknown as { id?: unknown; records?: unknown; digests?: unknown };
+    needed.add(String(d.id ?? ""));
+    for (const list of [d.records, d.digests]) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const id = (item as { id?: unknown }).id;
+        if (typeof id === "string") needed.add(id);
+      }
+    }
+  }
+  return needed;
+}
+
 export function resolveCacheDir(root: string, env: Env = process.env): string | undefined {
   const raw = env.SHRINCS_VALIDATE_CACHE?.trim().toLowerCase();
   if (raw === "0" || raw === "off" || raw === "false") return undefined;
@@ -422,8 +491,9 @@ export async function loadValidatedRepoAsync(
   root: string,
   policy: Policy,
   issues: Issue[],
-  { env = process.env, onProgress }: { env?: Env; onProgress?: (phase: string) => void } = {},
+  { env = process.env, onProgress, selectiveHashing = true }: { env?: Env; onProgress?: (phase: string) => void; selectiveHashing?: boolean } = {},
 ): Promise<ValidatedLoadResult> {
+  const issuesStart = issues.length;
   const report = (phase: string) => onProgress?.(phase);
   // 1. Discover every file in exact `loadRepo` order (without reading bodies yet; skip findings/*/evidence).
   const items: WalkItem[] = [];
@@ -525,9 +595,12 @@ export async function loadValidatedRepoAsync(
     }
   }
 
-  const streamed = streamChecksWhileLoading(pinData, policy);
-  const loaded: (RecordFile<unknown> | undefined)[] = Array.from({ length: items.length });
   const cacheDir = resolveCacheDir(root, env);
+  const neededShaIds = selectiveHashing && !cacheDir && !env.SHRINCS_VALIDATE_BATCH_DIR
+    ? await collectNeededShaIds(items, nodesStart, nodesEnd, pinData)
+    : undefined;
+  const streamed = streamChecksWhileLoading(pinData, policy, neededShaIds ? { neededShaIds } : undefined);
+  const loaded: (RecordFile<unknown> | undefined)[] = Array.from({ length: items.length });
   report(cacheDir ? `opening validation cache at ${cacheDir}` : "loading records without cache");
   const db = cacheDir ? await openCacheDb(cacheDir) : undefined;
   let cacheStats: { l1Hits: number; l2Hits: number; misses: number } | undefined;
@@ -740,15 +813,14 @@ export async function loadValidatedRepoAsync(
       try { db.close(); } catch { /* ignore */ }
     }
   } else {
-    const workers = Number(env.SHRINCS_VALIDATE_WORKERS);
-    const useWorkers = !cacheDir && process.versions.bun && items.length > UNCACHED_CHUNK
-      && Number.isInteger(workers) && workers >= 2 && workers <= 4;
+    const workers = resolveValidationWorkers(env);
+    const useWorkers = !cacheDir && process.versions.bun && items.length > UNCACHED_CHUNK && workers >= 2;
     if (useWorkers) {
       const batchDir = env.SHRINCS_VALIDATE_BATCH_DIR;
       const cache = batchDir ? join(batchDir, computeContextSha(root, pinItems, pinBuffers).toString("hex")) : undefined;
       if (cache) mkdirSync(cache, { recursive: true });
       const blobs = cache && env.SHRINCS_VALIDATE_COMMIT ? validationBlobs(root, env.SHRINCS_VALIDATE_COMMIT) : undefined;
-      await loadWithValidationWorkers(workers, items, loaded, issues, pinData, policy, streamed, report, cache, blobs);
+      await loadWithValidationWorkers(workers, items, loaded, issues, pinData, policy, streamed, report, cache, blobs, neededShaIds ? Array.from(neededShaIds) : undefined);
     } else {
       await loadUncachedAsync(items, loaded, issues, streamed.onRecord, report);
     }
@@ -805,6 +877,24 @@ export async function loadValidatedRepoAsync(
     ),
   };
 
+  if (neededShaIds) {
+    // Node files are read twice under selective hashing (prescan, then main pass). If one changed in between and
+    // gained a web input whose id was not in the prescan, its record has no pre.sha256 and `shaOf` would silently
+    // re-hash the compacted record. Fall back to the base path that hashes every record (safe even if it changes again).
+    let staleNeeded = false;
+    for (const id of webNodeNeededShaIds(repo.nodes)) {
+      if (!neededShaIds.has(id)) {
+        staleNeeded = true;
+        break;
+      }
+    }
+    if (staleNeeded) {
+      issues.length = issuesStart;
+      report("records changed during validate; reloading with full hashing");
+      return loadValidatedRepoAsync(root, policy, issues, { env, onProgress, selectiveHashing: false });
+    }
+  }
+
   return { repo, prechecked: streamed.results, pinIssuesByPath: streamed.pinIssuesByPath, cacheStats };
 }
 
@@ -820,6 +910,7 @@ async function loadWithValidationWorkers(
   report: (phase: string) => void,
   cache?: string,
   blobs?: Map<string, string>,
+  neededShaIds?: string[],
 ): Promise<void> {
   const batchSize = 128;
   const batches: { offset: number; end: number; path?: string }[] = [];
@@ -879,7 +970,7 @@ async function loadWithValidationWorkers(
     const workerCount = Math.min(count, batches.length);
     await new Promise<void>((resolve, reject) => {
       for (let i = 0; i < workerCount; i++) {
-        const worker = new Worker(new URL("./validate-worker.ts", import.meta.url), { workerData: { pins, policy, cache } });
+        const worker = new Worker(new URL("./validate-worker.ts", import.meta.url), { workerData: { pins, policy, cache, neededShaIds } });
         workers.push(worker);
         worker.once("error", reject);
         worker.once("messageerror", reject);

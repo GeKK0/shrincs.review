@@ -504,7 +504,7 @@ async fn lists_open_pull_requests_page_by_page() {
     let page: Value = (1..=100).map(|n| json!({ "number": n })).collect();
     let f = Fake::new(move |_| ok(page.clone())).await;
     assert_eq!(pulls(&f, ReadCredential::Fixed("tok".into()), LONG).open_pull_numbers().await.done(), Value::Null);
-    assert_eq!(f.requests().len(), 40);
+    assert_eq!(f.requests().len(), 150);
 }
 
 // ---- content --------------------------------------------------------------------------------------------------------------------------

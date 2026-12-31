@@ -57,8 +57,8 @@ fn benchmark_mcp_search_latency() {
                 "id": id, "type": "code-location", "title": format!("{} {} benchmarks", vocabulary[next() % vocabulary.len()], vocabulary[next() % vocabulary.len()]),
                 "summary": format!("{} {} notes", vocabulary[next() % vocabulary.len()], vocabulary[next() % vocabulary.len()]),
                 "authors": [1], "created": "2026-12-01", "updated": "2026-12-01", "baseline": "R0", "targets": ["SPC-bench"],
-            }),
-            body,
+            }).into(),
+            body: body.into(),
         }));
     }
     env.app.content.write().repo = Some(Arc::new(repo));

@@ -6,19 +6,20 @@ use crate::{
     audit::{AuditInput, append_audit}, autoreview::apply_result, checker::{internal_hmac::{HmacHeaders, InternalTier, RequestBinding, verify_internal_tiered}, replenish::replenish_policy}, context::Ctx,
     controls::{delete_control, get_control, set_control}, db::{bind, number},
     implementers::{offer_for, operator_audit, operator_audit_entries, pending_roster, reservations, reserve, verify_fixed}, internal::release_on_close, js, ledger_reads::{read_ledger_entries, read_ledger_watermark},
-    leases::{in_grace, lease_is_api_only_misalignment, lease_public, lease_row, link_submission, void_foreign_submissions}, onboarding::standing,
+    leases::{in_grace, in_no_progress_grace, lease_is_api_only_misalignment, lease_public, lease_row, link_submission, void_foreign_submissions}, onboarding::standing,
     people::{
-        REVERSAL_EVENT, effective_tier, is_badge, is_maintainer, limits, limits_key, on_probation, person_row, public_exception, public_implementer, refresh_tier, require_person, sync_exception,
+        REVERSAL_EVENT, effective_tier, is_badge, is_maintainer, limits, limits_key, new_account_allowance, on_probation, person_row, public_exception, public_implementer, refresh_tier, require_person, sync_exception,
     },
     questions::review_questions, replenish::SOURCING_SUFFIX, tasks::{closed_as_decided, import_repo, record_review_history, retired_as_answered, settle_answered}, throughput::{EMERGENCY_MAX_DAYS, throughput},
     util::{
         ApiError, Category, DAY, Error, HOUR, Object, Res, aliased, canonical, invalid, iso, not_found, parse_object, sha256, string_array, strings, tier_rank, utc_day,
     },
 };
+use indexmap::IndexSet;
 use regex::Regex;
 use rusqlite::params;
 use serde_json::{Value, json};
-use std::sync::LazyLock;
+use std::{cell::RefCell, sync::LazyLock};
 
 /// Fields the capability profile no longer accepts (ADR 0019: no employer, funder or author-tie self-declarations).
 const DROPPED_PROFILE_FIELDS: [&str; 3] = ["employers", "funders", "shrincs_author_ties"];
@@ -119,6 +120,15 @@ pub fn me(ctx: &Ctx, person: i64, request_id: &str) -> Res<Value> {
     )?.unwrap_or((0, 0));
     let on_probation = on_probation(ctx, &p)?;
     let lim = limits(ctx, &p, Some(on_probation))?;
+    let new_account = new_account_allowance(ctx, &p, Some(on_probation))?.map(|a| {
+        let remaining = (a.total - a.used).max(0.0);
+        json!({
+            "used": js::num(a.used),
+            "total": js::num(a.total),
+            "remaining": js::num(remaining),
+            "under_days": js::num(a.under_days),
+        })
+    });
     let sourcing_policy = replenish_policy(&ctx.policy);
     let max_picked = lim.max_picked_leases;
     let remaining_picked = (max_picked - (picked_active + picked_pending) as f64).max(0.0);
@@ -142,6 +152,7 @@ pub fn me(ctx: &Ctx, person: i64, request_id: &str) -> Res<Value> {
         "limits": lim.to_json(),
         "counters": { "active_leases": active, "non_submitted_releases_24h": non_submitted, "fulfilled_leases": fulfilled },
         "quota_state": quota_state,
+        "new_account_allowance": new_account,
         "cooldown_until": p.cooldown_until, "badge": is_badge(ctx, p.id), "maintainer": is_maintainer(ctx, p.id), "exception": public_exception(ctx, p.id),
         "capability": capability, "eligible_tracks": tracks, "implementer": public_implementer(ctx, p.id)?,
         // A quiet, optional offer when a maintainer reserved the role for this person (ADR 0025). Ignoring it does nothing.
@@ -185,6 +196,11 @@ pub struct LedgerInput {
 
 /// Post one ledger entry. SEAM: amounts come from the outcome engine (checker points rules) via /internal/events.
 pub fn post_ledger(ctx: &Ctx, e: &LedgerInput, actor: &str, request_id: &str, reverses: Option<i64>) -> Res<i64> {
+    post_ledger_in(ctx, e, actor, request_id, reverses, None)
+}
+
+/// `post_ledger`. In a `batch` the recipient's tier is left to the end of the batch.
+fn post_ledger_in(ctx: &Ctx, e: &LedgerInput, actor: &str, request_id: &str, reverses: Option<i64>, batch: Option<&LedgerBatch>) -> Res<i64> {
     ctx.db.tx(|| {
         if e.centipoints.fract() != 0.0 {
             return invalid("centipoints must be an integer");
@@ -210,15 +226,58 @@ pub fn post_ledger(ctx: &Ctx, e: &LedgerInput, actor: &str, request_id: &str, re
             request_id: request_id.into(), data, ..Default::default()
         })?;
         if person_row(ctx, e.person)?.is_some() {
-            let t = refresh_tier(ctx, e.person, None, "system")?;
-            if t.prior != t.tier {
-                append_audit(ctx, AuditInput {
-                    at, actor: "system:tier".into(), op: "person.tier", object: format!("u{}", e.person), prior_state: Some(t.prior), new_state: Some(t.tier),
-                    reason: Some("outcome".into()), request_id: request_id.into(), data: json!({ "inputs": t.inputs }),
-                })?;
+            match batch {
+                Some(batch) => {
+                    batch.recipients.borrow_mut().insert(e.person);
+                }
+                None => refresh_recipient_tier(ctx, e.person, at, request_id)?,
             }
         }
         Ok(seq)
+    })
+}
+
+/// Recompute the tier of somebody whose ledger changed, with the `person.tier` audit entry when it changed.
+fn refresh_recipient_tier(ctx: &Ctx, person: i64, at: String, request_id: &str) -> Res {
+    let t = refresh_tier(ctx, person, None, "system")?;
+    if t.prior != t.tier {
+        append_audit(ctx, AuditInput {
+            at, actor: "system:tier".into(), op: "person.tier", object: format!("u{person}"), prior_state: Some(t.prior), new_state: Some(t.tier),
+            reason: Some("outcome".into()), request_id: request_id.into(), data: json!({ "inputs": t.inputs }),
+        })?;
+    }
+    Ok(())
+}
+
+/// Ledger posts of one transaction that recompute each recipient's tier once, at its end. Only `ledger_batch` makes one.
+pub struct LedgerBatch {
+    /// In the order of their first post: the order of their `person.tier` audit entries.
+    recipients: RefCell<IndexSet<i64>>,
+}
+
+impl LedgerBatch {
+    /// `post_ledger`, with the recipient's tier left to the end of the batch.
+    pub fn post(&self, ctx: &Ctx, e: &LedgerInput, actor: &str, request_id: &str, reverses: Option<i64>) -> Res<i64> {
+        post_ledger_in(ctx, e, actor, request_id, reverses, Some(self))
+    }
+}
+
+/// Runs `f` in one transaction, then recomputes the tier of everybody `f` posted to through the batch, once each and in the same
+/// transaction. `post_ledger` recomputes it after every post, and that reads the recipient's whole ledger: 216 to 223 ms a post
+/// for the account with 161,000 entries, seven times in a call with seven mission verdicts (production, 2026-12-28).
+///
+/// The rows are the same at the end as after `post_ledger` for every entry. Between a recipient's first post and the end of `f`,
+/// their `people.tier` and `tier_inputs` are those from before the batch. So this is only for an `f` that reads no tier, limit or
+/// probation of a recipient after posting to them. A tier that changes is audited once, after the entries of `f`, with the inputs
+/// at the end of the batch and `request_id`; one that changes and changes back in the batch is not audited.
+pub fn ledger_batch<T>(ctx: &Ctx, request_id: &str, f: impl FnOnce(&LedgerBatch) -> Res<T>) -> Res<T> {
+    ctx.db.tx(|| {
+        let batch = LedgerBatch { recipients: RefCell::default() };
+        let out = f(&batch)?;
+        for person in batch.recipients.take() {
+            refresh_recipient_tier(ctx, person, ctx.now_iso(), request_id)?;
+        }
+        Ok(out)
     })
 }
 
@@ -807,7 +866,8 @@ fn pr_opened(ctx: &Ctx, ev: &Object, pr: i64, author: i64, request_id: &str) -> 
 }
 
 fn pr_ended(ctx: &Ctx, ev: &Object, pr: i64, merged: bool, request_id: &str) -> Res<Value> {
-    let now = ctx.now_iso();
+    let now_ms = ctx.now();
+    let now = iso(now_ms);
     ctx.db.tx(|| {
         // Mirror `pr_opened`'s monotonicity guard: a stale redelivered `pr.closed` must never regress a
         // `merged` PR back to `closed`, mark its intake `withdrawn`, or release fulfilled leases/slots.
@@ -815,27 +875,44 @@ fn pr_ended(ctx: &Ctx, ev: &Object, pr: i64, merged: bool, request_id: &str) -> 
             return Ok(json!({ "pr": pr, "recorded": false, "state": "merged" }));
         }
         let state = if merged { "merged" } else { "closed" };
+        let ev_lease_row = match ev.get("lease").and_then(Value::as_str).filter(|l| !l.is_empty()) {
+            Some(id) => lease_row(ctx, id)?,
+            None => None,
+        };
         let updated = ctx.db.run("UPDATE prs SET state = ?, failing_since = NULL, updated_at = ? WHERE pr = ?", params![state, now, pr])?;
-        if !merged && updated == 0 {
-            // Issue #75056: when `pr.opened` was missed and the PR closes unmerged, `UPDATE prs` matches 0 rows
-            // and leaves orphan submissions treated as open via `COALESCE(p.state, 'open')`. Upsert a closed
-            // PR row whenever an author or linked submission/intake identifies it.
+        if updated == 0 {
+            // Issues #75056, #132284, #133436: when `pr.opened` was missed and the PR closes or merges,
+            // `UPDATE prs` matches 0 rows. Upsert a closed/merged PR row whenever an event author,
+            // verified event lease, linked submission, or intake identifies it.
             let sub = ctx.db.get::<(i64, String)>(
                 "SELECT l.holder, s.lease FROM submissions s JOIN leases l ON l.id = s.lease WHERE s.pr = ? ORDER BY s.closing DESC, s.at ASC LIMIT 1",
                 [pr],
             )?;
-            let author = js::integer(ev.get("author"))
-                .filter(|a| *a > 0)
+            let ev_author = js::integer(ev.get("author")).filter(|a| *a > 0);
+            let author = ev_author
                 .or_else(|| sub.as_ref().map(|s| s.0))
                 .or_else(|| ctx.db.get::<i64>("SELECT author FROM intake WHERE pr = ? LIMIT 1", [pr]).ok().flatten());
             if let Some(author) = author.filter(|a| *a > 0) {
-                let lease = sub.as_ref().filter(|s| s.0 == author).map(|s| s.1.as_str());
+                let lease = sub.as_ref().filter(|s| s.0 == author).map(|s| s.1.as_str())
+                    .or_else(|| ev_lease_row.as_ref().filter(|l| l.holder == author).map(|l| l.id.as_str()));
                 ctx.db.run(
-                    "INSERT INTO prs (pr, author, state, failing_since, lease, updated_at) VALUES (?, ?, 'closed', NULL, ?, ?)
-                     ON CONFLICT(pr) DO UPDATE SET state = CASE WHEN prs.state = 'merged' THEN prs.state ELSE 'closed' END, failing_since = NULL, updated_at = excluded.updated_at",
-                    params![pr, author, lease, now],
+                    "INSERT INTO prs (pr, author, state, failing_since, lease, updated_at) VALUES (?, ?, ?, NULL, ?, ?)
+                     ON CONFLICT(pr) DO UPDATE SET
+                       state = CASE WHEN prs.state = 'merged' THEN prs.state ELSE excluded.state END,
+                       lease = COALESCE(prs.lease, excluded.lease),
+                       failing_since = NULL,
+                       updated_at = excluded.updated_at",
+                    params![pr, author, state, lease, now],
                 )?;
+                if merged && ev_author.is_some() {
+                    void_foreign_submissions(ctx, pr, author, request_id, WEBHOOK)?;
+                }
             }
+        } else if merged && let Some(ref l) = ev_lease_row {
+            ctx.db.run(
+                "UPDATE prs SET lease = ? WHERE pr = ? AND author = ? AND lease IS NULL",
+                params![l.id, pr, l.holder],
+            )?;
         }
         let intake = ctx.db.get::<(String, String)>("SELECT id, state FROM intake WHERE pr = ?", [pr])?;
         if let Some((id, prior)) = intake.as_ref().filter(|i| i.1 != "redacted") {
@@ -851,6 +928,63 @@ fn pr_ended(ctx: &Ctx, ev: &Object, pr: i64, merged: bool, request_id: &str) -> 
         out.insert("pr".into(), pr.into());
         out.insert("state".into(), state.into());
         if merged {
+            // Issues #132284, #133436: when a merged PR matches an active or grace-window lease owned by the
+            // PR author (via `prs.lease` or verified lease metadata) and no closing submission exists yet,
+            // record the closing submission and fulfill the lease without ever letting a domain refusal roll
+            // back the `pr.merged` webhook transaction.
+            if let Some((pr_author, pr_lease)) = ctx.db.get::<(i64, Option<String>)>("SELECT author, lease FROM prs WHERE pr = ?", [pr])? {
+                let pr_lease_was_none = pr_lease.as_deref().is_none_or(str::is_empty);
+                let candidate_lease_id = pr_lease
+                    .filter(|id| !id.is_empty())
+                    .or_else(|| ev_lease_row.as_ref().filter(|l| l.holder == pr_author).map(|l| l.id.clone()))
+                    .or_else(|| {
+                        ctx.db.get::<String>(
+                            "SELECT s.lease FROM submissions s JOIN leases l ON l.id = s.lease WHERE s.pr = ? AND l.holder = ? ORDER BY s.closing DESC, s.at ASC LIMIT 1",
+                            params![pr, pr_author],
+                        ).ok().flatten()
+                    });
+                if let Some(lease_id) = candidate_lease_id
+                    && let Some(l) = lease_row(ctx, &lease_id)?.filter(|l| l.holder == pr_author)
+                    && !lease_is_api_only_misalignment(ctx, &l)?
+                    && !ctx.db.exists("SELECT 1 AS x FROM submissions WHERE pr = ? AND lease != ? LIMIT 1", params![pr, l.id])?
+                {
+                    let prev_sub = ctx.db.get::<(bool, Option<String>)>(
+                        "SELECT closing, finding_id FROM submissions WHERE lease = ? AND pr = ? LIMIT 1",
+                        params![l.id, pr],
+                    )?;
+                    let preserve_non_closing = matches!(l.kind.as_str(), "area-review" | "lead-research")
+                        && prev_sub.as_ref().is_some_and(|(closing, finding_id)| !closing && finding_id.as_deref().is_some_and(|f| !f.is_empty()));
+                    let has_closing = prev_sub.as_ref().is_some_and(|(closing, _)| *closing);
+                    let fulfillable = l.state == "active"
+                        || (l.state == "expired" && in_grace(ctx, &l, now_ms))
+                        || in_no_progress_grace(ctx, &l, now_ms)?;
+                    if !has_closing && !preserve_non_closing && fulfillable {
+                        let mut link = Object::new();
+                        link.insert("pr".into(), pr.into());
+                        link.insert("pr_url".into(), format!("https://github.com/{}/pull/{pr}", ctx.config.content_repo).into());
+                        link.insert("closing".into(), true.into());
+                        let finding_id = prev_sub.and_then(|(_, f)| f).filter(|f| !f.is_empty());
+                        if let Some(fid) = finding_id
+                            && ctx.db.exists("SELECT 1 AS x FROM lease_ids WHERE id = ? AND lease = ?", [&fid, &l.id])?
+                        {
+                            link.insert("finding_id".into(), fid.into());
+                        }
+                        let fulfill = ctx.db.tx(|| {
+                            if pr_lease_was_none {
+                                ctx.db.run(
+                                    "UPDATE prs SET lease = ? WHERE pr = ? AND author = ? AND lease IS NULL",
+                                    params![l.id, pr, pr_author],
+                                )?;
+                            }
+                            link_submission(ctx, WEBHOOK, &l, &link, request_id)
+                        });
+                        match fulfill {
+                            Ok(_) | Err(Error::Api(_)) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            }
             let tasks = ctx.db.all::<String>(
                 "SELECT DISTINCT l.task FROM submissions s JOIN leases l ON l.id = s.lease WHERE s.pr = ?1 AND (s.closing = 1 OR s.finding_id IS NOT NULL)
                 UNION
@@ -894,13 +1028,17 @@ fn review_result(ctx: &Ctx, ev: &Object, reviewer: i64, subject: &str, request_i
 pub fn verify_lease(ctx: &Ctx, lease: Option<&str>, holder: Option<&str>, finding: Option<&str>) -> Res<Value> {
     let Some(lease) = lease.filter(|l| !l.is_empty()) else { return invalid("lease") };
     let Some(l) = lease_row(ctx, lease)? else { return Ok(json!({ "lease": lease, "valid": false, "reason": "unknown-lease" })) };
-    let submitted = l.state == "expired" || (l.state == "released" && l.release_reason.as_deref() == Some("submitted"));
-    let grace = submitted && (in_grace(ctx, &l, ctx.now()) || ctx.db.exists(
-        "SELECT 1 AS x FROM prs WHERE lease = ?1 AND author = ?2 AND state IN ('open', 'closed')
-          UNION
-          SELECT 1 AS x FROM submissions WHERE lease = ?1
-          LIMIT 1", params![l.id, l.holder],
-    )?);
+    let now = ctx.now();
+    let grace = match (l.state.as_str(), l.release_reason.as_deref()) {
+        ("expired", _) | ("released", Some("submitted")) => in_grace(ctx, &l, now) || ctx.db.exists(
+            "SELECT 1 AS x FROM prs WHERE lease = ?1 AND author = ?2 AND state IN ('open', 'closed')
+              UNION
+              SELECT 1 AS x FROM submissions WHERE lease = ?1
+              LIMIT 1", params![l.id, l.holder],
+        )?,
+        ("released", Some("no-progress")) => in_no_progress_grace(ctx, &l, now)?,
+        _ => false,
+    };
     let reserved = ctx.db.all::<String>("SELECT id FROM lease_ids WHERE lease = ?", [&l.id])?;
     let person = ctx.db.get::<(String, Option<String>)>("SELECT tier, suspended_reason FROM people WHERE id = ?", [l.holder])?;
     let suspended = person.as_ref().is_some_and(|p| p.1.as_ref().is_some_and(|r| !r.is_empty()));

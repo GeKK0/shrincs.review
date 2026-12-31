@@ -1,14 +1,18 @@
 //! Golden-corpus XSS sanitization & HTML structure parity tests for `/node/:id/` SSR (ADR 0050).
 mod common;
-use common::api::Api;
+use common::{Answer, Fake, api::{Api, Who}, status, wait};
 use shrincs_api::{
+    aws::{KeySource, Keys, S3Object},
     http_boundary::Reply,
+    http_client::Stop,
     js,
     node_ssr::{
-        SSR_ASSETS_SCHEMA, SsrAssets, TextLinkSegment, fit_headings, is_valid_node_id, render_markdown,
-        set_ssr_assets, split_text_with_record_links,
+        SSR_ASSETS_KEY, SSR_ASSETS_LOG_EVERY_MS, SSR_ASSETS_SCHEMA, SsrAssets, SsrAssetsCheck, SsrAssetsSource, TextLinkSegment, fetch_ssr_assets, fit_headings,
+        get_ssr_assets, is_valid_node_id, note_ssr_assets_check, render_markdown, set_ssr_assets, set_ssr_assets_source, spawn_ssr_assets_poller,
+        split_text_with_record_links, ssr_assets_status,
     },
 };
+use std::{collections::HashMap, sync::{Arc, Mutex}};
 
 fn hdr<'a>(r: &'a Reply, name: &str) -> Option<&'a str> {
     r.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
@@ -267,4 +271,133 @@ fn ssr_assets_parser_rejects_unsafe_paths_and_wrong_schema() {
 
     assert!(SsrAssets::parse(br#"{"schema":"wrong/1","stylesheets":["/_astro/Base.abc.css"],"fonts":[]}"#).is_none());
     assert!(SsrAssets::parse(br#"{"schema":"shrincs-ssr-assets/1","stylesheets":[],"fonts":[]}"#).is_none());
+}
+
+// ---- The stylesheet manifest: where it is read, what a page does without it, and what says that it is missing ------------------
+
+/// `https://shrincs.review/data/ssr-assets.json` byte for byte, as fetched on 2026-12-29 at 00:04Z (S3 ETag
+/// "012389377dfb0fe04405b5d990611508"). The API never loaded it: its record pages linked the defaults, which answer 404.
+const LIVE_MANIFEST: &[u8] = include_bytes!("fixtures/ssr-assets-live.json");
+
+#[test]
+fn the_live_manifest_parses() {
+    let parsed = SsrAssets::parse(LIVE_MANIFEST).expect("the live manifest is valid");
+    assert_eq!(parsed.stylesheets, ["/_astro/route-partition.BEg0iAwz.css", "/_astro/work.KT_5AQTR.css"]);
+    assert_eq!(parsed.fonts.len(), 3);
+}
+
+#[test]
+fn without_a_manifest_a_page_links_no_stylesheet() {
+    let api = Api::on(&common::checkout().join("tests/fixtures/content"));
+    assert!(get_ssr_assets(&api.env.app).stylesheets.is_empty());
+    for path in ["/node/TASK-000001/", "/node/TASK-999999/"] {
+        let html = js::from_utf8(&api.send("GET", path, &[("x-forwarded-for", "198.51.100.30")], "").body).into_owned();
+        assert!(!html.contains(r#"rel="stylesheet""#) && !html.contains(r#"rel="preload""#), "{path}");
+        assert!(!html.contains("/_astro/"), "{path}: a guessed name does not exist");
+    }
+    // Nothing reads a manifest here, so the live status has no field for it.
+    let (code, live) = api.get(&Who::Nobody, "/api/v1/status/live");
+    assert_eq!(code, 200);
+    assert!(live["service"].get("ssr_assets").is_none(), "{}", live["service"]);
+}
+
+#[test]
+fn a_failing_manifest_is_logged_once_an_hour_and_shown_in_the_live_status() {
+    let api = Api::on(&common::checkout().join("tests/fixtures/content"));
+    let app = &api.env.app;
+    set_ssr_assets_source(app, "site-bucket");
+    let t0 = 1_798_500_000_000;
+    let failed = |code: &str| SsrAssetsCheck::Failed(code.into());
+    assert_eq!(
+        note_ssr_assets_check(app, t0, failed("http-403")).as_deref(),
+        Some("ssr-assets: no manifest loaded yet from site-bucket; failed checks: 1, the last: http-403; /node/ pages link no stylesheet")
+    );
+    // Once a minute for the rest of the hour: nothing.
+    for minute in 1..60 {
+        assert_eq!(note_ssr_assets_check(app, t0 + minute * 60_000, failed("http-403")), None, "{minute}");
+    }
+    assert_eq!(
+        note_ssr_assets_check(app, t0 + SSR_ASSETS_LOG_EVERY_MS, failed("timeout")).as_deref(),
+        Some("ssr-assets: no manifest loaded yet from site-bucket; failed checks: 61, the last: timeout; /node/ pages link no stylesheet")
+    );
+    let (_, live) = api.get(&Who::Nobody, "/api/v1/status/live");
+    assert_eq!(
+        live["service"]["ssr_assets"],
+        serde_json::json!({ "source": "site-bucket", "loaded": false, "loaded_at": null, "checked_at": js::iso(t0 + SSR_ASSETS_LOG_EVERY_MS), "stylesheets": 0, "failures": 61, "last_error": "timeout" })
+    );
+
+    // A manifest: loaded, logged, and the pages link it.
+    let t1 = t0 + 2 * SSR_ASSETS_LOG_EVERY_MS;
+    let loaded = SsrAssetsCheck::Loaded(SsrAssets::parse(LIVE_MANIFEST).unwrap(), Some("\"e1\"".into()));
+    assert_eq!(note_ssr_assets_check(app, t1, loaded).as_deref(), Some("ssr-assets: manifest loaded from site-bucket (2 stylesheets, 3 fonts)"));
+    let html = js::from_utf8(&api.send("GET", "/node/TASK-000001/", &[("x-forwarded-for", "198.51.100.31")], "").body).into_owned();
+    assert!(html.contains(r#"<link rel="stylesheet" href="/_astro/route-partition.BEg0iAwz.css">"#));
+    assert!(html.contains(r#"<link rel="stylesheet" href="/_astro/work.KT_5AQTR.css">"#));
+    let status = ssr_assets_status(app).unwrap();
+    assert_eq!((status["loaded"].as_bool(), status["stylesheets"].as_u64(), status["failures"].as_u64()), (Some(true), Some(2), Some(0)));
+    assert_eq!(status["loaded_at"], js::iso(t1));
+
+    // Later failures keep the manifest and say so, again at most once an hour; an answer ends the streak.
+    let t2 = t1 + 60_000;
+    assert_eq!(
+        note_ssr_assets_check(app, t2, failed("unreachable")).as_deref(),
+        Some(format!("ssr-assets: site-bucket fails; failed checks in a row: 1, the last: unreachable; /node/ pages keep the manifest loaded at {}", js::iso(t1)).as_str())
+    );
+    assert_eq!(note_ssr_assets_check(app, t2 + 60_000, failed("unreachable")), None);
+    assert_eq!(get_ssr_assets(app).stylesheets.len(), 2);
+    assert_eq!(
+        note_ssr_assets_check(app, t2 + 120_000, SsrAssetsCheck::Unchanged).as_deref(),
+        Some("ssr-assets: site-bucket answers again after failed checks: 2; the manifest is unchanged")
+    );
+    assert_eq!(note_ssr_assets_check(app, t2 + 180_000, SsrAssetsCheck::Unchanged), None);
+    assert_eq!(ssr_assets_status(app).unwrap()["last_error"], serde_json::Value::Null);
+}
+
+fn bucket(f: &Fake) -> SsrAssetsSource {
+    let keys = KeySource::Fixed(Arc::new(Keys { id: "AKIDTEST".into(), secret: "dummysecret".into(), session: Some("dummysession".into()) }));
+    SsrAssetsSource::Bucket(S3Object { base: f.at(), key: SSR_ASSETS_KEY.into(), region: "us-east-1".into(), keys })
+}
+
+#[tokio::test]
+async fn reads_the_manifest_from_the_site_bucket_with_a_signed_conditional_get() {
+    let f = Fake::replies(vec![
+        Answer::Http(403, vec![("content-type", "application/xml".into())], b"<Error><Code>AccessDenied</Code></Error>".to_vec()),
+        Answer::Http(200, vec![("etag", "\"012389377dfb0fe04405b5d990611508\"".into())], LIVE_MANIFEST.to_vec()),
+        Answer::Http(304, vec![], vec![]),
+        Answer::Http(200, vec![], b"{\"schema\":\"shrincs-ssr-assets/1\",\"stylesheets\":[\"https://evil.example/x.css\"]}".to_vec()),
+        Answer::Http(200, vec![], vec![b' '; 70_000]),
+    ]).await;
+    let (http, source) = (f.http(), bucket(&f));
+    assert!(matches!(fetch_ssr_assets(&http, &source, None).await, SsrAssetsCheck::Failed(e) if e == "http-403"));
+    let SsrAssetsCheck::Loaded(assets, etag) = fetch_ssr_assets(&http, &source, None).await else { panic!("not loaded") };
+    assert_eq!((assets.stylesheets.len(), etag.as_deref()), (2, Some("\"012389377dfb0fe04405b5d990611508\"")));
+    assert!(matches!(fetch_ssr_assets(&http, &source, etag.as_deref()).await, SsrAssetsCheck::Unchanged));
+    assert!(matches!(fetch_ssr_assets(&http, &source, None).await, SsrAssetsCheck::Failed(e) if e == "invalid"));
+    assert!(matches!(fetch_ssr_assets(&http, &source, None).await, SsrAssetsCheck::Failed(e) if e == "too-large"));
+
+    let seen = f.requests();
+    let r = &seen[2];
+    assert_eq!((r.method.as_str(), r.path.as_str()), ("GET", "/site/data/ssr-assets.json"));
+    assert_eq!(r.header("if-none-match"), Some("\"012389377dfb0fe04405b5d990611508\""));
+    assert_eq!(r.header("x-amz-content-sha256"), Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+    assert_eq!(r.header("x-amz-security-token"), Some("dummysession"));
+    let auth = r.header("authorization").unwrap();
+    assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIDTEST/") && auth.contains("/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature="), "{auth}");
+    assert!(seen[0].header("if-none-match").is_none());
+}
+
+#[tokio::test]
+async fn the_poller_looks_at_once_and_says_what_failed() {
+    let f = Fake::new(|_| status(403)).await;
+    let api = Api::on(&common::checkout().join("tests/fixtures/content"));
+    let app = api.env.app.clone();
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (seen, stop) = (lines.clone(), Stop::default());
+    spawn_ssr_assets_poller(app.clone(), bucket(&f), HashMap::new(), Arc::new(move |l: &str| seen.lock().unwrap().push(l.to_owned())), stop.clone());
+    wait(|| !lines.lock().unwrap().is_empty()).await;
+    stop.stop();
+    assert_eq!(*lines.lock().unwrap(), ["ssr-assets: no manifest loaded yet from site-bucket; failed checks: 1, the last: http-403; /node/ pages link no stylesheet"]);
+    let status = ssr_assets_status(&app).unwrap();
+    assert_eq!((status["source"].as_str(), status["loaded"].as_bool(), status["last_error"].as_str()), (Some("site-bucket"), Some(false), Some("http-403")));
+    assert!(get_ssr_assets(&app).stylesheets.is_empty());
 }

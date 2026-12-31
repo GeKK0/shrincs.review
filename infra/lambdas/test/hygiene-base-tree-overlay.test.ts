@@ -18,6 +18,7 @@ import {
   StepTimes,
   TreeValidation,
   cleanupLeakedHygieneScratchDirs,
+  fullGarbageCollection,
   graphqlHeadFiles,
   graphqlMergeFiles,
   validateMergeTreeEffect,
@@ -27,7 +28,7 @@ import {
 import { makeHygieneHandler, transientHygieneSkipReason, type HygieneConfig } from "../hygiene/main.ts";
 import { StaticTokenSource } from "../lib/broker-client.ts";
 import { FakeInvoker, StaticSecrets, fakeFetch, jsonResponse, type FakeRequest } from "../lib/fakes.ts";
-import { GitHubError, RateLimitedError, type GitHubClient } from "../lib/github.ts";
+import { GitHubClient, GitHubError, RateLimitedError } from "../lib/github.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 
 const ROOT = new URL("../../..", import.meta.url).pathname;
@@ -304,6 +305,41 @@ describe("GraphQL file batching and merge files", () => {
       const err2 = yield* Effect.flip(graphqlMergeFiles(gh2, MERGE1, ["a.md"]));
       expect(err2).toBe(gqlRl);
     }));
+
+  effectIt.effect("graphqlMergeFiles tolerates GitHub NOT_FOUND errors for deleted paths while graphqlHeadFiles still fails closed", () =>
+    Effect.gen(function* () {
+      const f = fakeFetch((r) => {
+        if (r.url.pathname !== "/graphql") return undefined;
+        return jsonResponse({
+          data: {
+            repository: {
+              object: {
+                f0: blob("kept\n"),
+                f1: null,
+              },
+            },
+          },
+          errors: [{
+            type: "NOT_FOUND",
+            path: ["repository", "object", "f1"],
+            message: "Could not resolve file for path 'deleted.md'.",
+          }],
+        });
+      });
+      const gh = new GitHubClient({
+        tokens: new StaticTokenSource("ghs_test"),
+        repo: REPO,
+        baseUrl: GH,
+        fetch: f,
+      });
+      const merged = yield* graphqlMergeFiles(gh, MERGE1, ["kept.md", "deleted.md"]);
+      expect(merged).toBeDefined();
+      expect(merged!.addedOrModified.get("kept.md")?.toString("utf8")).toBe("kept\n");
+      expect(merged!.deleted).toEqual(new Set(["deleted.md"]));
+
+      const head = yield* graphqlHeadFiles(gh, HEAD, ["kept.md", "deleted.md"]);
+      expect(head).toBeUndefined();
+    }));
 });
 
 function makeTrusted(): TrustedConfig {
@@ -479,6 +515,51 @@ describe("validateMergeTreeEffect base-tree overlay", () => {
     }
   });
 
+  it("drops the warm base before a full merge-tree tarball loads beside it", async () => {
+    // 2026-12-26: a warm container (6-8 GB base) that then loaded a whole tree hit Runtime.OutOfMemory at 10 GB,
+    // 108 times an hour.
+    const base = fixtureFiles();
+    const addedPath = "findings/FND-000005/finding.md";
+    const trusted = makeTrusted();
+    const { gh, downloads } = makeOverlayGithub({
+      merges: {
+        5: { mergeSha: MERGE1, headSha: HEAD, baseSha: BASE },
+        6: { mergeSha: MERGE2, headSha: "e".repeat(40), baseSha: BASE },
+      },
+      entriesFor: (oid, path) => (oid === MERGE1 && path === addedPath ? blob("broken finding\n") : null),
+      archives: { [BASE]: base, [MERGE2]: { ...base, [addedPath]: "broken finding\n" } },
+    });
+    const scratch = makeScratch();
+    const times = new StepTimes(() => 0);
+    const trees = new HeadTrees(gh, scratch, undefined, times);
+    const memo = new TreeValidation(32, () => "2026-12-20", scratch);
+    const warmAtDownload: (string | undefined)[] = [];
+    const download = gh.downloadArchive.bind(gh);
+    (gh as { downloadArchive: typeof gh.downloadArchive }).downloadArchive = (sha, ...rest) => {
+      warmAtDownload.push(memo.baseArchives.sha);
+      return download(sha, ...rest);
+    };
+    try {
+      await Effect.runPromise(validateMergeTreeEffect(gh, trees, trusted, { number: 5, head_sha: HEAD }, [addedPath], { memo }));
+      expect(memo.baseArchives.sha).toBe(BASE);
+      const warmRoot = memo.baseArchives.activeRoot!;
+      const issues = await Effect.runPromise(
+        validateMergeTreeEffect(gh, trees, trusted, { number: 6, head_sha: "e".repeat(40) }, [addedPath], {
+          memo,
+          filesIncomplete: true,
+        }),
+      );
+      expect(issues.some((i) => i.path === addedPath && i.rule === "schema.front-matter")).toBe(true);
+      expect(downloads).toEqual([BASE, MERGE2]);
+      expect(warmAtDownload).toEqual([undefined, undefined]);
+      expect(existsSync(warmRoot)).toBe(false);
+      expect(times.report().base_released).toBe(1);
+    } finally {
+      memo.close();
+      trees.cleanup();
+    }
+  });
+
   it("BaseArchiveCache does not repopulate after close and cleanupLeakedHygieneScratchDirs sweeps stale base-* dirs", async () => {
     const scratch = makeScratch();
     const cache = new BaseArchiveCache();
@@ -509,6 +590,76 @@ describe("validateMergeTreeEffect base-tree overlay", () => {
     expect(cleanupLeakedHygieneScratchDirs(scratch, new Set([keepBase]))).toBe(1);
     expect(existsSync(staleBase)).toBe(false);
     expect(existsSync(keepBase)).toBe(true);
+  });
+
+  it("BaseArchiveCache collects the dropped base before a full reload or a release lets a new tree load", async () => {
+    // 2026-12-26: warm containers that dropped their base still peaked at 10 GB on the next full load (8 GB fresh).
+    const scratch = makeScratch();
+    const order: string[] = [];
+    const cache = new BaseArchiveCache(() => {
+      order.push(`gc:cached=${cache.sha ?? "none"}`);
+      return true;
+    });
+    const fakeTrees = {
+      times: new StepTimes(() => 0),
+      loadBaseCheckoutEffect: (sha: string) => Effect.sync(() => {
+        order.push(`load:${sha.slice(0, 1)}`);
+        const root = join(scratch, `base-${sha.slice(0, 4)}`);
+        mkdirSync(root, { recursive: true });
+        return new ArchiveCheckout(root);
+      }),
+    } as unknown as HeadTrees;
+    try {
+      await Effect.runPromise(cache.loadEffect(fakeTrees, BASE));
+      await Effect.runPromise(cache.loadEffect(fakeTrees, MAIN));
+      expect(order).toEqual([`load:${BASE[0]}`, "gc:cached=none", `load:${MAIN[0]}`]);
+      const times = new StepTimes(() => 0);
+      expect(await cache.release(times)).toBe(true);
+      expect(order.at(-1)).toBe("gc:cached=none");
+      expect(times.noted("base_reclaim_rss_mb")).toMatch(/^\d+->\d+$/);
+      expect(await cache.release()).toBe(false);
+      expect(order.filter((s) => s.startsWith("gc"))).toHaveLength(2);
+    } finally {
+      cache.close();
+    }
+  });
+
+  it("fullGarbageCollection runs a real collection without launch flags", () => {
+    expect(fullGarbageCollection()).toBe(true);
+    expect(fullGarbageCollection()).toBe(true);
+  });
+
+  it("BaseArchiveCache releases the previous base before a full reload builds the next one", async () => {
+    // Holding the old base until the new one was built kept two full trees live: 41 OOMs at 10 GB in 6 h (2026-12-24/25).
+    const scratch = makeScratch();
+    const cache = new BaseArchiveCache();
+    const seen: { sha: string; cached: string | undefined; current: boolean; oldRootExists: boolean }[] = [];
+    const roots: string[] = [];
+    const fakeTrees = {
+      loadBaseCheckoutEffect: (sha: string) => Effect.sync(() => {
+        seen.push({ sha, cached: cache.sha, current: cache.current() !== undefined, oldRootExists: roots.some((r) => existsSync(r)) });
+        const root = join(scratch, `base-${sha.slice(0, 4)}`);
+        mkdirSync(root, { recursive: true });
+        roots.push(root);
+        return new ArchiveCheckout(root);
+      }),
+    } as unknown as HeadTrees;
+    try {
+      await Effect.runPromise(cache.loadEffect(fakeTrees, BASE));
+      expect(cache.sha).toBe(BASE);
+      await Effect.runPromise(cache.loadEffect(fakeTrees, MAIN));
+      expect(seen).toEqual([
+        { sha: BASE, cached: undefined, current: false, oldRootExists: false },
+        { sha: MAIN, cached: undefined, current: false, oldRootExists: false },
+      ]);
+      expect(cache.sha).toBe(MAIN);
+      expect(cache.activeRoot).toBe(roots[1]);
+      // A repeat load of the warm SHA is still a hit and builds nothing.
+      await Effect.runPromise(cache.loadEffect(fakeTrees, MAIN));
+      expect(seen).toHaveLength(2);
+    } finally {
+      cache.close();
+    }
   });
 });
 
@@ -613,13 +764,14 @@ describe("main transient error clean acks and early skips", () => {
     ["merge-pending", "merge-pending"],
     ["rate-limited", "rate-limited"],
     ["503", "github-5xx"],
+    ["500", "github-5xx"],
     ["422", "diff-timeout"],
   ] as const)("cleanly acknowledges %s without retrying", async (mode, skipped) => {
     const { h } = makeTransientHandler(mode);
     await expect(h(prOpened())).resolves.toMatchObject({ evaluated: [], closed: [], intake: [], skipped });
   });
 
-  it.each(["401", "500"] as const)("still fails on non-transient %s", async (mode) => {
+  it.each(["401"] as const)("still fails on non-transient %s", async (mode) => {
     const { h } = makeTransientHandler(mode);
     await expect(h(prOpened())).rejects.toBeInstanceOf(GitHubError);
   });
@@ -634,7 +786,10 @@ describe("main transient error clean acks and early skips", () => {
     expect(transientHygieneSkipReason(new GitHubError(503, "GET", "/pulls/5", "unavailable"))).toBe("github-5xx");
     expect(transientHygieneSkipReason(new GitHubError(422, "GET", "/pulls/5/files", "Sorry, this diff is taking too long to generate."))).toBe("diff-timeout");
     expect(transientHygieneSkipReason(new GitHubError(401, "GET", "/pulls/5", "Bad credentials"))).toBeUndefined();
-    expect(transientHygieneSkipReason(new GitHubError(500, "GET", "/pulls/5", "boom"))).toBeUndefined();
+    // 2026-12-24/25: 123 x 500 on POST /check-runs in 6 h were dropped as hygiene.failed.
+    expect(transientHygieneSkipReason(new GitHubError(500, "POST", "/check-runs", "boom"))).toBe("github-5xx");
+    expect(transientHygieneSkipReason(new GitHubError(404, "POST", "/check-runs", "Not Found"))).toBeUndefined();
+    expect(transientHygieneSkipReason(new GitHubError(501, "GET", "/pulls/5", "not implemented"))).toBeUndefined();
   });
 
   it("skips workflow_run without checkpoint before scratch cleanup or any GitHub call", async () => {

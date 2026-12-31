@@ -59,7 +59,7 @@ fn review(id: &str, reviewer: i64) -> Arc<RecordFile> {
     let blob = "a".repeat(40);
     Arc::new(RecordFile {
         path: format!("reviews/{id}.md"),
-        body: String::new(),
+        body: "".into(),
         data: json!({
             "id": id,
             "type": "review",
@@ -77,7 +77,7 @@ fn review(id: &str, reviewer: i64) -> Arc<RecordFile> {
             "verdict": "valid",
             "reproduction": "not-applicable",
             "reviewer_confidence": 0.9
-        }),
+        }).into(),
     })
 }
 
@@ -86,7 +86,7 @@ fn digest(agent: Value) -> Arc<RecordFile> {
     let sha256 = "b".repeat(64);
     Arc::new(RecordFile {
         path: format!("web/digests/{DIGEST}.md"),
-        body: String::new(),
+        body: "".into(),
         data: json!({
             "id": DIGEST,
             "type": "web-digest",
@@ -103,7 +103,7 @@ fn digest(agent: Value) -> Arc<RecordFile> {
             "themes": ["fixture"],
             "inputs_merkle_root": merkle_root,
             "records": [{ "id": "GRV-000001", "sha256": sha256, "state": "accepted" }]
-        }),
+        }).into(),
     })
 }
 

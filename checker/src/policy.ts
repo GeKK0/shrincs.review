@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { err, type Issue } from "./issues.ts";
-import { BUG_CREDIT_GRADES, BUG_CREDIT_SEVERITIES, MISSION_TIERS, SEVERITIES, type BugCreditSeverity, type PointsPolicy, type Severity, type Stratum } from "./model.ts";
+import { BUG_CREDIT_GRADES, BUG_CREDIT_SEVERITIES, EVIDENCE_METHODS, MISSION_TIERS, SEVERITIES, type BugCreditSeverity, type PointsPolicy, type Severity, type Stratum } from "./model.ts";
 
 export interface StratumRule {
   order: number;
@@ -57,6 +57,23 @@ export const DEFAULT_EXCLUDED_PIN_KEYS: readonly string[] = [
   "impl-bench",
 ];
 
+/**
+ * Canonical per-pin excluded non-consensus path prefixes (#146301),
+ * synchronized with `policy/dispatch.yaml` `excluded_pin_path_prefixes`.
+ */
+export const DEFAULT_EXCLUDED_PIN_PATH_PREFIXES: Readonly<Record<string, readonly string[]>> = {
+  "ext-libsecp521r1": [
+    "p521/src/modules/musig/",
+    "p521/include/secp521r1_musig.h",
+    "p521/src/modules/ecdsa",
+    "p521/include/secp521r1_ecdsa",
+    "p521/src/modules/ellswift/",
+    "p521/include/secp521r1_ellswift.h",
+    "p521/src/modules/ecdh/",
+    "p521/include/secp521r1_ecdh.h",
+  ],
+};
+
 export const DEFAULT_STRATA_POLICY: StrataPolicy = {
   version: "strata-3",
   strata: {
@@ -66,7 +83,7 @@ export const DEFAULT_STRATA_POLICY: StrataPolicy = {
       title: "SHRINCS Specification, Reference & Formal Proofs",
       short_title: "Spec & Formal Proofs",
       summary: "The normative SHRINCS BIP specification (bip-XXXX.md, BIP PR 2407; SHRINCS.md), Python reference implementation (impl/shrincs.py), official vector generator, Security Analysis papers, Rocq/Lean formalizations, and candidate ECC upgrade primitives (NIST P-521 and Decaf448 specs & C/C++ reference implementations).",
-      pin_keys: ["bip", "bip-src", "bip-pr", "bip-impl", "bip-vectors", "bip-snapshot", "libshrincs", "libshrincs-full", "libshrincs-hgrind", "libshrincs-tutorial", "sa", "sa-lean-1", "sa-lean-2", "ext-fiat-crypto", "ext-aws-lc-p521", "ext-openssl-ecc", "ext-botan-p521", "ext-s2n-bignum-p521", "ext-rfc9496-decaf448", "ext-libdecaf", "ext-schnorr448", "ext-golditree-bips", "ext-boringssl-p521", "ext-go-p521", "ext-rustcrypto-p521", "ext-noble-curves-p521", "ext-pyca-cryptography-p521", "ext-mbedtls-p521", "ext-wolfssl-p521", "ext-bc-java-p521", "ext-ring-ecc", "ext-libsecp521r1", "ext-hashstone-bips", "ext-bip363"],
+      pin_keys: ["bip", "bip-src", "bip-pr", "bip-impl", "bip-vectors", "bip-snapshot", "libshrincs", "libshrincs-full", "libshrincs-hgrind", "libshrincs-tutorial", "sa", "sa-lean-1", "sa-lean-2", "ext-fiat-crypto", "ext-aws-lc-p521", "ext-openssl-ecc", "ext-botan-p521", "ext-s2n-bignum-p521", "ext-rfc9496-decaf448", "ext-libdecaf", "ext-schnorr448", "ext-golditree-bips", "ext-boringssl-p521", "ext-go-p521", "ext-rustcrypto-p521", "ext-noble-curves-p521", "ext-pyca-cryptography-p521", "ext-mbedtls-p521", "ext-wolfssl-p521", "ext-bc-java-p521", "ext-ring-ecc", "ext-libsecp521r1", "ext-hashstone-bips", "ext-bip363", "ext-waystone-pr1-wayscript", "ext-waystone-pr2-waystone", "ext-waystone-pr3-secp521r1"],
     },
     "core-consensus": {
       order: 2,
@@ -74,7 +91,7 @@ export const DEFAULT_STRATA_POLICY: StrataPolicy = {
       title: "Core Consensus-Touching Code",
       short_title: "Core Consensus",
       summary: "Bitcoin Core (bitcoin-dev) consensus-critical validation and tapscript integration where any discrepancy risks a chain split or invalid spend: script interpreter, P2MR witness and sighash, C++ SHRINCS and P-521 verifiers, block validation, and CHECKSIGMUX (leaf 0xc2).",
-      pin_keys: ["csm", "net-node", "ext-hashstone-crypto", "ext-hashstone-rest", "ext-hashstone-interop"],
+      pin_keys: ["csm", "net-node", "ext-hashstone-crypto", "ext-hashstone-rest", "ext-hashstone-crypto-r2", "ext-hashstone-rest-r2", "ext-hashstone-interop"],
     },
     "core-node": {
       order: 3,
@@ -133,7 +150,7 @@ export const DEFAULT_STRATA_POLICY: StrataPolicy = {
 };
 
 export const DEFAULT_POINTS_POLICY: PointsPolicy = {
-  version: "points-12",
+  version: "points-13",
   finding_accepted: { informational: 50, low: 300, medium: 1600, high: 5000, critical: 10000 },
   finding_refuted: { informational: -200, low: -400, medium: -1000, high: -3000, critical: -6000 },
   duplicate_spam_penalty: -200,
@@ -183,6 +200,16 @@ export const DEFAULT_POINTS_POLICY: PointsPolicy = {
   graveyard_mission_check: 25,
   null_result_accepted: 40,
   null_result_daily_cap: 600,
+  null_result_daily_curve_since: "2026-12-27",
+  null_result_prose_daily_cap: 400,
+  null_result_verified_methods: ["runner", "proof"],
+  null_result_verified_multiplier: 1.25,
+  null_result_daily_curve: [
+    { up_to: 600, multiplier: 1.0 },
+    { up_to: 900, multiplier: 0.5 },
+    { up_to: 1200, multiplier: 0.25 },
+    { up_to: 1500, multiplier: 0.1 },
+  ],
   null_result_target_decay: [
     { max_prior: 3, centipoints: 40 },
     { max_prior: 8, centipoints: 25 },
@@ -471,6 +498,7 @@ export function validatePointsPolicy(policy: Policy): Issue[] {
   }
   for (const capKey of [
     "null_result_daily_cap",
+    "null_result_prose_daily_cap",
     "failed_refutation_daily_cap",
     "deliverable_daily_cap",
     "informational_finding_daily_cap",
@@ -491,6 +519,53 @@ export function validatePointsPolicy(policy: Policy): Issue[] {
     const v = raw.informational_finding_daily_cap_since;
     if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(v)) {
       out.push(err(pPath, "points.policy-shape", "informational_finding_daily_cap_since: must be a YYYY-MM-DD UTC date string"));
+    }
+  }
+  if (raw.null_result_daily_curve_since !== undefined) {
+    const v = raw.null_result_daily_curve_since;
+    if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(v)) {
+      out.push(err(pPath, "points.policy-shape", "null_result_daily_curve_since: must be a YYYY-MM-DD UTC date string"));
+    }
+  }
+  if (raw.null_result_verified_multiplier !== undefined) {
+    const v = raw.null_result_verified_multiplier;
+    if (typeof v !== "number" || !Number.isFinite(v) || v < 1 || v > 5) {
+      out.push(err(pPath, "points.policy-shape", "null_result_verified_multiplier: must be a finite number in [1, 5]"));
+    }
+  }
+  if (raw.null_result_verified_methods !== undefined) {
+    const methods = raw.null_result_verified_methods;
+    if (!Array.isArray(methods) || methods.length === 0) {
+      out.push(err(pPath, "points.policy-shape", "null_result_verified_methods: must be a non-empty list of evidence methods"));
+    } else {
+      for (let i = 0; i < methods.length; i++) {
+        if (typeof methods[i] !== "string" || !(EVIDENCE_METHODS as readonly string[]).includes(methods[i] as string)) {
+          out.push(err(pPath, "points.policy-shape", `null_result_verified_methods[${i}]: must be one of ${EVIDENCE_METHODS.join(", ")}`));
+        }
+      }
+    }
+  }
+  if (raw.null_result_daily_curve !== undefined) {
+    const tiers = raw.null_result_daily_curve;
+    if (!Array.isArray(tiers) || tiers.length === 0) {
+      out.push(err(pPath, "points.null-result-curve", "null_result_daily_curve: must be a non-empty list of { up_to, multiplier }"));
+    } else {
+      let prevUpTo = 0;
+      for (let i = 0; i < tiers.length; i++) {
+        const t = tiers[i] as Record<string, unknown> | null;
+        if (!t || typeof t !== "object" || Array.isArray(t)) {
+          out.push(err(pPath, "points.null-result-curve", `null_result_daily_curve[${i}]: must be an object`));
+          continue;
+        }
+        if (typeof t.up_to !== "number" || !Number.isInteger(t.up_to) || t.up_to <= prevUpTo) {
+          out.push(err(pPath, "points.null-result-curve", `null_result_daily_curve[${i}].up_to: must be a strictly increasing positive integer`));
+        } else {
+          prevUpTo = t.up_to;
+        }
+        if (typeof t.multiplier !== "number" || !Number.isFinite(t.multiplier) || t.multiplier <= 0 || t.multiplier > 1) {
+          out.push(err(pPath, "points.null-result-curve", `null_result_daily_curve[${i}].multiplier: must be a finite number in (0, 1]`));
+        }
+      }
     }
   }
   if (raw.accept_review_pool_max_multiples !== undefined) {

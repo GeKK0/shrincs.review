@@ -107,6 +107,9 @@ paths:
   "test/functional/test_framework/script_assets.py": "7b5e89f587166e6d18f88e87361232c4c09f8173"
   "test/functional/test_framework/script.py": "f70975bce45589a63422557f87c22b94226e0bda"
   "test/functional/test_runner.py": "1645b0aea1e4e570e1dd88062e418e3405e6762d"
+  "src/test/data/key_io_valid.json": "bff7ecff0993b7224301f07c8c624853832b61df"
+  "src/test/key_io_tests.cpp": "2ea9c0b8efe319155784da6a9a225616e4ebe623"
+  "src/test/util/script.cpp": "1efa19ab0d5cb13f11842713e4f187b260904be7"
 license: "MIT"
 family: "A"
 tier: "external-campaign"
@@ -125,9 +128,12 @@ Pinned external repository target for campaign `bitcoin-hashstone` (`campaigns/b
 - Repository: `bitcoin-hashstone/bitcoin` (branch `hashstone-rest`)
 - Commit: `b469e9c9409301429f46a1fbeda005df702e7ca0` (SHA-1)
 - Evaluation diff base: `99618baa373ec6071356d464ae70a91950b965db`
-- Verified file blobs: 93
+- Verified file blobs: 96
 - Constant-time claim: no (timing side-channel claims are out of scope while false)
 
 ## Permalinks
 
 - Repository at the pinned commit: https://github.com/bitcoin-hashstone/bitcoin/tree/b469e9c9409301429f46a1fbeda005df702e7ca0
+- `src/test/data/key_io_valid.json`: https://github.com/bitcoin-hashstone/bitcoin/blob/b469e9c9409301429f46a1fbeda005df702e7ca0/src/test/data/key_io_valid.json
+- `src/test/key_io_tests.cpp`: https://github.com/bitcoin-hashstone/bitcoin/blob/b469e9c9409301429f46a1fbeda005df702e7ca0/src/test/key_io_tests.cpp
+- `src/test/util/script.cpp`: https://github.com/bitcoin-hashstone/bitcoin/blob/b469e9c9409301429f46a1fbeda005df702e7ca0/src/test/util/script.cpp

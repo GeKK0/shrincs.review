@@ -15,6 +15,7 @@ import { DEFAULT_LIMITS, makeTar, readTarGzEntry, safePath, scanTarGz, streamRaw
 import { DEFAULTS, MAX_INFLIGHT_UPLOAD_BYTES, OPTIONAL_ENV, REQUIRED_ENV, SITE_DOWNLOAD_TIMEOUT_MS, handler, loadBundledRoots, loadConfig, makeSiteDeployer, readCapped, storePort, uploadPhase, uploadStreamPhase } from "../site-deployer/main.ts";
 import { measureSiteOutput } from "../../../scripts/ops/check-site-archive-limits.ts";
 import { makeLogger } from "../lib/env.ts";
+import { DeleteObjectsKeyError } from "../lib/aws/s3.ts";
 import { FakeCdn, FakeInvoker, MemoryObjectStore, fakeFetch, jsonResponse } from "../lib/fakes.ts";
 import type { VersionedObjectStore } from "../lib/ports.ts";
 
@@ -1446,6 +1447,23 @@ describe("main handler with lib fakes", () => {
     const deferredLines = w.lines.map((l) => JSON.parse(l)).filter((l) => l.msg === "site-deployer.invalidations-deferred");
     expect(deferredLines).toHaveLength(1);
     expect(deferredLines[0]).toMatchObject({ level: "warn", delivery: "d-cf", sha: SHA1, run_id: 4242 });
+  });
+
+  it("logs site-deployer.delete-failed at warn level and carries a key S3 refused to delete", async () => {
+    const w = world();
+    w.publish(SHA1, 4242, SITE_V1);
+    await w.run({ kind: "workflow_run", delivery: "d-1" });
+    w.store.deleteBatch = async () => {
+      throw new DeleteObjectsKeyError("s3: DeleteObjects failed for 1 key(s): site/old.html:InternalError", ["site/old.html"], 1);
+    };
+    w.compare[`${SHA1}...${SHA2}`] = "ahead";
+    w.publish(SHA2, 4243, SITE_V2);
+    w.lines.length = 0;
+    expect(await w.run({ kind: "workflow_run", delivery: "d-del" })).toMatchObject({ outcome: "deployed", sha: SHA2, deleted: 0, carried_deletes: 1 });
+    expect(w.store.objects.has("public-site/site/old.html")).toBe(true);
+    const lines = w.lines.map((l) => JSON.parse(l));
+    expect(lines.filter((l) => l.msg === "site-deployer.delete-failed")).toEqual([expect.objectContaining({ level: "warn", delivery: "d-del", keys: 1 })]);
+    expect(lines.find((l) => l.msg === "site-deployer.deployed")).toMatchObject({ level: "info", deleted: 0, carried_deletes: 1 });
   });
 });
 

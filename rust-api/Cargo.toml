@@ -63,11 +63,13 @@ regress = "0.11"
 # JavaScript number formatting.
 ryu-js = "1"
 parking_lot = { version = "0.12", features = ["arc_lock"] }
-flate2 = "1"
+# zlib-rs does the gzip of content-sync validation and snapshots: about 30% faster than miniz_oxide in a strobe A/B.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 base64 = "0.22"
 getrandom = "0.3"
 hmac = "0.12"
-sha2 = "0.10"
+# `asm`: without it, version 0.10 does not use the SHA-256 instructions of ARM processors (production), and is some five times slower.
+sha2 = { version = "0.10", features = ["asm"] }
 # AEAD sealing of durable device-poll recovery payloads (reuses ring from rustls).
 ring = "0.17"
 # Comparison of secrets in constant time.
@@ -84,6 +86,8 @@ url = "2"
 # SSR Markdown rendering and HTML sanitization for /node/:id/ (ADR 0050).
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 ammonia = "4"
+# A mapped file for the records.
+libc = "0.2"
 mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]

@@ -95,30 +95,97 @@ fn settled_lease(ctx: &Ctx, person: i64, id: &str) -> Res<LeaseRow> {
 fn submit(ctx: &Ctx, a: &Auth, body: &Object, c: &TaskRequest) -> Res<Value> {
     let id = c.param("id");
     let row = settled_lease(ctx, a.person, id)?;
+    let finding_ok = match body.get("finding_id").and_then(Value::as_str).filter(|f| !f.is_empty()) {
+        Some(f) => ctx.db.exists("SELECT 1 AS x FROM lease_ids WHERE id = ? AND lease = ? LIMIT 1", [f, id])?,
+        None => true,
+    };
     // A request that does not name its pull request well is refused by `link_submission`.
-    if ctx.flags.pull_reader && let Ok(pr) = leases::submitted_pr(ctx, body) && leases::needs_unverified_pr_lookup(ctx, &row, pr, leases::is_closing(&row, body))? {
-        backfill_pull(ctx, a.person, id, pr)?;
-    }
+    let backfilled = if ctx.flags.pull_reader
+        && finding_ok
+        && let Ok(pr) = leases::submitted_pr(ctx, body)
+        && leases::needs_unverified_pr_lookup(ctx, &row, pr, leases::is_closing(&row, body))?
+    {
+        Some((pr, backfill_pull(ctx, a.person, id, pr)?))
+    } else {
+        None
+    };
     // An import during the call can have put other content and policy in force.
     let ctx = &ctx.current();
     let row = settled_lease(ctx, a.person, id)?;
-    leases::link_submission(ctx, &format!("u{}", a.person), &row, body, &c.request_id)
+    let res = match leases::link_submission(ctx, &format!("u{}", a.person), &row, body, &c.request_id) {
+        Ok(res) => res,
+        Err(err) => {
+            if let Some((pr, bf)) = backfilled && bf.inserted {
+                let _ = ctx.db.run("UPDATE prs SET lease = NULL WHERE pr = ? AND lease = ?", params![pr, id]);
+            }
+            return Err(err);
+        }
+    };
+    if let Some((pr, bf)) = backfilled
+        && bf.merged
+        && ctx.db.exists("SELECT 1 AS x FROM prs WHERE pr = ? AND state = 'merged' LIMIT 1", [pr])?
+    {
+        ctx.db.tx(|| crate::tasks::settle_answered(ctx, &row.task, &c.request_id, "system:dispatcher", None))?;
+    }
+    Ok(res)
 }
 
-/// Issue #36585: if shrincs-gate missed pr.opened and the holder hit the unverified-submissions cap,
-/// verify the PR directly against GitHub before link_submission and backfill `prs` when confirmed open.
-fn backfill_pull(ctx: &Ctx, person: i64, lease: &str, pr: i64) -> Res {
+#[derive(Clone, Copy, Default)]
+struct BackfillResult {
+    inserted: bool,
+    merged: bool,
+}
+
+/// Issues #36585, #132284, #133436: if shrincs-gate missed pr.opened/pr.merged and the holder hit the
+/// unverified-submissions cap, verify the PR directly against GitHub before link_submission and backfill `prs`
+/// when confirmed open or merged (skipping conflicting submissions or pre-lease merged PRs; answer settlement
+/// runs in `submit` only after `link_submission` succeeds).
+fn backfill_pull(ctx: &Ctx, person: i64, lease: &str, pr: i64) -> Res<BackfillResult> {
     let pull = match ctx.try_call("pullReader", "pull", &[json!(pr)])? {
-        Ok(v) if v["state"] == "open" => v,
+        Ok(v) if v["state"] == "open" || v["merged"] == Value::Bool(true) => v,
         Err(CallError::NotPorted(what)) => return Err(Error::NotPorted(what)),
-        _ => return Ok(()),
+        _ => return Ok(BackfillResult::default()),
     };
-    if pull["author_id"].as_i64().filter(|&n| n > 0) == Some(person) {
-        ctx.db.run(
-            "INSERT OR IGNORE INTO prs (pr, author, state, failing_since, lease, updated_at) VALUES (?, ?, 'open', NULL, ?, ?)", params![pr, person, lease, ctx.now_iso()],
-        )?;
+    if pull["author_id"].as_i64().filter(|&n| n > 0) != Some(person) {
+        return Ok(BackfillResult::default());
     }
-    Ok(())
+    let merged = pull["merged"] == Value::Bool(true);
+    let now = ctx.now();
+    ctx.db.tx(|| {
+        if ctx.db.exists("SELECT 1 AS x FROM submissions WHERE pr = ? AND lease != ? LIMIT 1", params![pr, lease])? {
+            return Ok(BackfillResult::default());
+        }
+        let (state, updated_at) = if merged {
+            let Some(l) = lease_row(ctx, lease)?.filter(|l| l.holder == person) else {
+                return Ok(BackfillResult::default());
+            };
+            let linkable = l.state == "active"
+                || (l.state == "expired" && leases::in_grace(ctx, &l, now))
+                || leases::in_no_progress_grace(ctx, &l, now)?;
+            if !linkable || leases::lease_is_api_only_misalignment(ctx, &l)? {
+                return Ok(BackfillResult::default());
+            }
+            let at = if let Some(raw) = pull.get("merged_at").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let (Some(merged_ms), Some(issued_ms)) = (crate::js::parse_date(raw), crate::js::parse_date(&l.issued_at)) else {
+                    return Ok(BackfillResult::default());
+                };
+                if merged_ms < issued_ms {
+                    return Ok(BackfillResult::default());
+                }
+                crate::util::iso(merged_ms)
+            } else {
+                crate::util::iso(now)
+            };
+            ("merged", at)
+        } else {
+            ("open", crate::util::iso(now))
+        };
+        let inserted = ctx.db.run(
+            "INSERT OR IGNORE INTO prs (pr, author, state, failing_since, lease, updated_at) VALUES (?, ?, ?, NULL, ?, ?)",
+            params![pr, person, state, lease, updated_at],
+        )? > 0;
+        Ok(BackfillResult { inserted, merged })
+    })
 }
 
 fn reserve(ctx: &Ctx, a: &Auth, body: &Object, c: &TaskRequest) -> Res<Value> {

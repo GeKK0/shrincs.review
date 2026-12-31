@@ -639,4 +639,51 @@ describe("mirror-patcher curated proposal pipeline", () => {
       rmSync(repoDir, { recursive: true, force: true });
     }
   });
+
+  it("checks combined compatibility cleanly against a non-main stacked PR base branch", () => {
+    const repoDir = mkdtempSync(join(tmpdir(), "shrincs-stacked-combine-"));
+    try {
+      const env = {
+        ...process.env,
+        GIT_AUTHOR_NAME: "test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+      };
+      spawnSync("git", ["init", "-q", "-b", "upstream/pr-4-hashstone"], { cwd: repoDir, env });
+      writeFileSync(join(repoDir, "bip.md"), "line1\nline2\n", "utf8");
+      spawnSync("git", ["add", "."], { cwd: repoDir, env });
+      spawnSync("git", ["commit", "-q", "-m", "pr4 base"], { cwd: repoDir, env });
+
+      const combined = checkCombinedCompatibility(repoDir, [
+        {
+          plan: {
+            slug: "clarify-bip",
+            bucket: "draft_pr",
+            title: "Clarify bip",
+            question: "Should bip clarify line2?",
+            summary: "Clarifies line2.",
+            findingIds: ["FND-001001"],
+            severity: "low",
+            findingType: "docs",
+            targetFiles: ["bip.md"],
+            rationale: "Docs fix.",
+          },
+          branch: "proposal/clarify-bip",
+          commitMessage: "Clarify bip",
+          unifiedDiff: "--- a/bip.md\n+++ b/bip.md\n@@ -1,2 +1,2 @@\n line1\n-line2\n+line2 clarified\n",
+          filesChanged: ["bip.md"],
+          addedLines: 1,
+          removedLines: 1,
+          changeNotes: [{ file: "bip.md", reason: "Clarify wording", findingIds: ["FND-001001"] }],
+          testCommand: "true",
+          testSummary: "docs-only",
+        },
+      ]);
+      expect(combined.cleanMerge).toBe(true);
+      expect(combined.changedFiles).toEqual(["bip.md"]);
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 });

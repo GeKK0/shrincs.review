@@ -153,6 +153,39 @@ export function endpointShape(pathname: string): string {
   return pathname.replace(/\/[0-9a-f]{40}(?=\/|$)/g, "/:sha").replace(/\/\d+(?=\/|$)/g, "/:n").replace(/^\/repos\/[^/]+\/[^/]+/, "/repos/:repo");
 }
 
+export interface GraphqlOptions extends Pick<RequestOptions, "noRetry"> {
+  /**
+   * When true, tolerate GraphQL `NOT_FOUND` errors whose `path` resolves to `null` in `data` (GitHub's
+   * `Commit.file(path)` returns both `null` and a `NOT_FOUND` error for absent paths). Any other error type,
+   * missing `data`, or a `NOT_FOUND` error whose path does not resolve to `null` still fails closed.
+   */
+  readonly allowNotFoundNulls?: boolean;
+}
+
+type GraphqlErrorEntry = {
+  readonly message: string;
+  readonly type?: string;
+  readonly path?: readonly (string | number)[];
+};
+
+function resolvesToNull(data: unknown, path: unknown): boolean {
+  if (!Array.isArray(path) || path.length === 0) return false;
+  let cur: unknown = data;
+  for (const seg of path) {
+    if (cur === null || cur === undefined || typeof cur !== "object") return false;
+    if (typeof seg === "number") {
+      if (!Array.isArray(cur) || !Number.isInteger(seg) || seg < 0 || seg >= cur.length) return false;
+      cur = cur[seg];
+    } else if (typeof seg === "string") {
+      if (Array.isArray(cur) || !Object.prototype.hasOwnProperty.call(cur, seg)) return false;
+      cur = (cur as Record<string, unknown>)[seg];
+    } else {
+      return false;
+    }
+  }
+  return cur === null;
+}
+
 export interface GitHubClientOptions {
   tokens: TokenSource;
   /**
@@ -247,6 +280,8 @@ export interface GhPull {
   labels?: { name: string }[];
   /** Present on a single-PR GET; the files listing stops at 3000 of them. */
   changed_files?: number;
+  /** When the pull request was opened (ISO 8601). */
+  created_at?: string;
 }
 
 export interface GhPullFile {
@@ -582,28 +617,34 @@ export class GitHubClient {
       this: GitHubClient,
       query: string,
       variables: Record<string, unknown> = {},
-      options: Pick<RequestOptions, "noRetry"> = {},
+      options: GraphqlOptions = {},
     ): Effect.fn.Return<unknown, GitHubRequestError> {
       // All our reads start with an explicit query operation. Fail closed on
       // mixed documents, shorthand, leading comments and non-string inputs.
       const read = typeof query === "string" && /^\s*query\b/.test(query) && !/\bmutation\b/.test(query);
       const r = (yield* this.dispatchEffect(
         "POST", "/graphql", { body: { query, variables }, noRetry: options.noRetry }, read ? "query" : undefined,
-      )) as GhResponse<{ data?: unknown; errors?: { message: string; type?: string }[] }>;
+      )) as GhResponse<{ data?: unknown; errors?: GraphqlErrorEntry[] }>;
       const errors = r.data.errors;
       if (errors?.length) {
-        const detail = errors.map((e) => e.type ?? e.message).join("; ").slice(0, 300);
-        return yield* Effect.fail(new GitHubError(r.status, "POST", "/graphql", detail, errors.length === 1 ? errors[0]?.type : undefined));
+        const hasObjectData = r.data.data !== null && typeof r.data.data === "object";
+        const unhandled = options.allowNotFoundNulls === true && hasObjectData
+          ? errors.filter((e) => !(e.type === "NOT_FOUND" && resolvesToNull(r.data.data, e.path)))
+          : errors;
+        if (unhandled.length) {
+          const detail = unhandled.map((e) => e.type ?? e.message).join("; ").slice(0, 300);
+          return yield* Effect.fail(new GitHubError(r.status, "POST", "/graphql", detail, unhandled.length === 1 ? unhandled[0]?.type : undefined));
+        }
       }
       return r.data.data;
     },
   );
 
-  graphqlEffect<T = unknown>(query: string, variables: Record<string, unknown> = {}, options: Pick<RequestOptions, "noRetry"> = {}): Effect.Effect<T, GitHubRequestError> {
+  graphqlEffect<T = unknown>(query: string, variables: Record<string, unknown> = {}, options: GraphqlOptions = {}): Effect.Effect<T, GitHubRequestError> {
     return this.runGraphql(query, variables, options) as Effect.Effect<T, GitHubRequestError>;
   }
 
-  graphql<T = unknown>(query: string, variables: Record<string, unknown> = {}, options: Pick<RequestOptions, "noRetry"> = {}): Promise<T> {
+  graphql<T = unknown>(query: string, variables: Record<string, unknown> = {}, options: GraphqlOptions = {}): Promise<T> {
     return runHttpClient(this.graphqlEffect<T>(query, variables, options));
   }
 

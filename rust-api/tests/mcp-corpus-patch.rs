@@ -17,9 +17,9 @@ fn large() -> Env {
     let mut repo = load_repo(&common::fixture()).unwrap();
     let template = (*repo.tasks[0]).clone();
     for i in 0..600 {
-        let mut data = template.data.clone();
+        let mut data = template.data.to_value();
         data["id"] = json!(format!("TASK-{:06}", 50_000 + i));
-        repo.tasks.push(Arc::new(RecordFile { path: format!("tasks/TASK-{:06}.md", 50_000 + i), data, body: template.body.clone() }));
+        repo.tasks.push(Arc::new(RecordFile { path: format!("tasks/TASK-{:06}.md", 50_000 + i), data: data.into(), body: template.body.clone() }));
     }
     env.app.content.write().repo = Some(Arc::new(repo));
     env
@@ -40,7 +40,7 @@ fn now(env: &Env) -> Arc<Corpus> {
 }
 
 fn state(c: &Corpus) -> (String, String) {
-    (c.get(FINDING).unwrap().state.unwrap().to_owned(), c.atlas.records.get(FINDING).unwrap().state.clone())
+    (c.get(FINDING).unwrap().state.unwrap().to_owned(), c.atlas.records.get(FINDING).unwrap().state.to_string())
 }
 
 #[test]
@@ -68,6 +68,6 @@ fn a_patched_corpus_equals_a_new_one_and_a_postponed_atlas_follows() {
     let fresh = now(&fresh_env);
     let derived = format!("GRV-auto-{FINDING}");
     assert!(c.has(&derived) && fresh.has(&derived));
-    let facts = |c: &Corpus| c.atlas.records.iter().map(|(id, r)| (id.clone(), r.state.clone(), c.get(id).and_then(|e| e.state.map(str::to_owned)))).collect::<Vec<_>>();
+    let facts = |c: &Corpus| c.atlas.records.iter().map(|(id, r)| (*id, r.state, c.get(id).and_then(|e| e.state.map(str::to_owned)))).collect::<Vec<_>>();
     assert_eq!(facts(&c), facts(&fresh));
 }

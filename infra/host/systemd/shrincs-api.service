@@ -57,8 +57,8 @@ Restart=always
 RestartSec=5
 # fetch-secrets retries with backoff for up to ~2 minutes on first boot.
 TimeoutStartSec=300
-# 24G of the host's 32 GiB m8g.2xlarge (leaves 8 GiB headroom for OS page cache, Litestream, and 4G timers).
-MemoryMax=24G
+# 48G of the host's 64 GiB r8g.2xlarge (leaves 16 GiB headroom for OS page cache, Litestream, and 4G timers).
+MemoryMax=48G
 TasksMax=512
 LimitNOFILE=65536
 UMask=0077

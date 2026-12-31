@@ -1,11 +1,11 @@
 ---
 id: "PIN-R4-net-node"
 type: "baseline-pin"
-title: "SHRINCSNET node: bitcoin-dev P2MR + SHRINCS + P-521 (as deployed)"
-summary: "The Bitcoin Core v32.1 fork that runs the SHRINCSNET signet: P2MR consensus and policy, its own C++ SHRINCS and P-521 verifiers, the Tripwire. Implements SHRINCS spec commit f6ec72b. Tier-1 priority."
+title: "SHRINCSNET node: bitcoin-dev P2MR + SHRINCS + P-521 (2026-12-09 pre-HashCover pin-time snapshot)"
+summary: "2026-12-09 pre-HashCover pin-time snapshot (d8b78453) of the Bitcoin Core v32.1 fork for SHRINCSNET: P2MR consensus/policy, C++ SHRINCS and P-521 verifiers, and Tripwire (implements SHRINCS f6ec72b; 8 commits before HashCover tip). Tier-1 priority."
 key: "net-node"
 baseline: "R4"
-role: "As deployed: SHRINCSNET node (consensus, policy, SHRINCS and P-521 verifiers); Tier-1 priority"
+role: "As deployed (2026-12-09 pre-HashCover pin-time snapshot, 8 commits before HashCover signet tip): SHRINCSNET node (consensus, policy, SHRINCS and P-521 verifiers); Tier-1 priority"
 lane: "as-deployed"
 first_party: true
 repo: "shrincsnet/bitcoin-dev"
@@ -60,6 +60,14 @@ paths:
   "test/functional/test_framework/script.py": "4db7bd882bbd698b400f2241ea2a0bcd2a36f683"
   "contrib/p2mr/demo.py": "b92d3cb27e2e29e62b06f9ef86fb2c7ba5fdef91"
   "contrib/p2mr/gen_hybrid_secp256k1_vectors.py": "792147e870b3af7f5115dedcad5509ed074320a2"
+  "src/txgraph.cpp": "3ca0aaa103ebe122139c439a592ea425a7ac8d85"
+  "src/txmempool.cpp": "ed758a3ceb80cd9c883309edce9fe7ed084272c1"
+  "src/wallet/coincontrol.h": "0ed51f161f40b8980beba8c09cd37e11d46571a5"
+  "src/wallet/coinselection.cpp": "51c50647871e705e389432d186085f571455cc7d"
+  "src/wallet/coinselection.h": "21fe9ff74bc7313690118edce3b672005d911a7e"
+  "src/wallet/fees.cpp": "87e34e56e335f1c6ac4152707d44ce80f9a6fbcf"
+  "src/wallet/spend.cpp": "cf5be440f73291914b20c5de9303b81c2d0e74f9"
+  "src/wallet/spend.h": "e64e73179cad568c122b8e556a7c3d792c2bdf6b"
 license: "MIT"
 family: "A"
 tier: "Tier-1"
@@ -71,15 +79,15 @@ changed_since_previous: "From `PIN-R2-net-node`. Unchanged: same commit and fiel
 unverified: ["constant_time_claim"]
 ---
 
-# PIN-R4-net-node: SHRINCSNET node: bitcoin-dev P2MR + SHRINCS + P-521 (as deployed)
+# PIN-R4-net-node: SHRINCSNET node: bitcoin-dev P2MR + SHRINCS + P-521 (2026-12-09 pre-HashCover pin-time snapshot)
 
 The node SHRINCSNET runs: branch `26-12-08-p2mr-shrincs-p521` of `shrincsnet/bitcoin-dev`, 104 commits and 155 files ahead of its `master` (merge base `d25470d992b72b1960729478e677473f5bf860a8`), on Bitcoin Core v32.1. It adds P2MR (witness v2) consensus and policy, leaf versions `0xc2` (PQC) and `0xc4` (P-521), the Tripwire, and its own C++ verifiers `src/crypto/shrincs.cpp` and `src/crypto/p521.cpp`. The prebuilt binaries offered for this commit are neither reproducible nor signed: **never run** them (protocol F3); build from this commit.
 
-**Spec commit it implements:** `f6ec72bce4835a4b881a759c464c34c1aeb6d7a8` (`f6ec72b`, 2026-12-07), stated in `src/crypto/shrincs.h`; the functional-test framework's `test_framework/crypto/shrincs.py` copies `impl/shrincs.py` from the same commit. That is 77 commits before `PIN-R2-bip` (LEAD-A).
+**Spec commit it implements:** `f6ec72bce4835a4b881a759c464c34c1aeb6d7a8` (`f6ec72b`, 2026-12-07), stated in `src/crypto/shrincs.h`; the functional-test framework's `test_framework/crypto/shrincs.py` copies `impl/shrincs.py` from the same commit. That is 77 commits before the R2 baseline render and predates `PIN-R4-bip` (LEAD-A).
 
 **Pre-HashCover pin-time snapshot:** Commit `d8b78453361927175ce9c3c4465bd9294659f26a` (2026-12-09) is the pre-HashCover snapshot of branch `26-12-08-p2mr-shrincs-p521`, 8 commits prior to the 2026-12-12 HashCover (`OP_CHECKSHRINCS*`) merge commit `52785a92f5cbfa7af4be66354b151d7717b0b38f`. `OP_CHECKSHRINCS*` tapscript opcodes and post-HashCover `doc/p2mr-pqc.md` additions do not exist at `d8b78453`; records evaluating post-`d8b78453` HashCover branch changes must name that exact downstream commit explicitly while `PIN-R4-net-node` commit and blob hashes remain frozen at `d8b78453`.
 
-**As implemented, not normative.** This lane shows what one integration does. The normative references stay `PIN-R2-bip` and `PIN-R2-bip-impl`; a difference is a finding candidate, and which side it is on has to be established (AGENTS.md).
+**As implemented, not normative.** This lane shows what one integration does. The normative references stay `PIN-R4-bip` and `PIN-R4-bip-impl`; a difference is a finding candidate, and which side it is on has to be established (AGENTS.md).
 
 Paths: the security-relevant files changed against `master` (consensus, policy, crypto, script, vectors and tests, the spec document), from the audit's `changed_vs_default` list. CI, build, manual-page, network, fee-estimation and private-broadcast changes are left out; the whole tree at the commit is still the reference.
 
@@ -87,7 +95,7 @@ Paths: the security-relevant files changed against `master` (consensus, policy, 
 
 - Repository: `shrincsnet/bitcoin-dev` (branch `26-12-08-p2mr-shrincs-p521`)
 - Commit: `d8b78453361927175ce9c3c4465bd9294659f26a` (SHA-1 object format, 40 hex digits; 2026-12-09 pre-HashCover snapshot, 8 commits before `52785a92f5cbfa7af4be66354b151d7717b0b38f`)
-- Role in this review: As deployed: SHRINCSNET node (consensus, policy, SHRINCS and P-521 verifiers); Tier-1 priority
+- Role in this review: As deployed (2026-12-09 pre-HashCover pin-time snapshot, 8 commits before HashCover signet tip): SHRINCSNET node (consensus, policy, SHRINCS and P-521 verifiers); Tier-1 priority
 - Lane: as-deployed
 - Family: A; tier Tier-1
 - BIP window (spec commit it targets): f6ec72bce4835a4b881a759c464c34c1aeb6d7a8
@@ -144,6 +152,14 @@ Paths: the security-relevant files changed against `master` (consensus, policy, 
 | `test/functional/test_framework/script.py` | `4db7bd882bbd698b400f2241ea2a0bcd2a36f683` |
 | `contrib/p2mr/demo.py` | `b92d3cb27e2e29e62b06f9ef86fb2c7ba5fdef91` |
 | `contrib/p2mr/gen_hybrid_secp256k1_vectors.py` | `792147e870b3af7f5115dedcad5509ed074320a2` |
+| `src/txgraph.cpp` | `3ca0aaa103ebe122139c439a592ea425a7ac8d85` |
+| `src/txmempool.cpp` | `ed758a3ceb80cd9c883309edce9fe7ed084272c1` |
+| `src/wallet/coincontrol.h` | `0ed51f161f40b8980beba8c09cd37e11d46571a5` |
+| `src/wallet/coinselection.cpp` | `51c50647871e705e389432d186085f571455cc7d` |
+| `src/wallet/coinselection.h` | `21fe9ff74bc7313690118edce3b672005d911a7e` |
+| `src/wallet/fees.cpp` | `87e34e56e335f1c6ac4152707d44ce80f9a6fbcf` |
+| `src/wallet/spend.cpp` | `cf5be440f73291914b20c5de9303b81c2d0e74f9` |
+| `src/wallet/spend.h` | `e64e73179cad568c122b8e556a7c3d792c2bdf6b` |
 
 ## Permalinks
 
@@ -195,6 +211,14 @@ Paths: the security-relevant files changed against `master` (consensus, policy, 
 - `test/functional/test_framework/script.py`: https://github.com/shrincsnet/bitcoin-dev/blob/d8b78453361927175ce9c3c4465bd9294659f26a/test/functional/test_framework/script.py
 - `contrib/p2mr/demo.py`: https://github.com/shrincsnet/bitcoin-dev/blob/d8b78453361927175ce9c3c4465bd9294659f26a/contrib/p2mr/demo.py
 - `contrib/p2mr/gen_hybrid_secp256k1_vectors.py`: https://github.com/shrincsnet/bitcoin-dev/blob/d8b78453361927175ce9c3c4465bd9294659f26a/contrib/p2mr/gen_hybrid_secp256k1_vectors.py
+- `src/txgraph.cpp`: https://github.com/shrincsnet/bitcoin-dev/blob/d8b78453361927175ce9c3c4465bd9294659f26a/src/txgraph.cpp
+- `src/txmempool.cpp`: https://github.com/shrincsnet/bitcoin-dev/blob/d8b78453361927175ce9c3c4465bd9294659f26a/src/txmempool.cpp
+- `src/wallet/coincontrol.h`: https://github.com/shrincsnet/bitcoin-dev/blob/d8b78453361927175ce9c3c4465bd9294659f26a/src/wallet/coincontrol.h
+- `src/wallet/coinselection.cpp`: https://github.com/shrincsnet/bitcoin-dev/blob/d8b78453361927175ce9c3c4465bd9294659f26a/src/wallet/coinselection.cpp
+- `src/wallet/coinselection.h`: https://github.com/shrincsnet/bitcoin-dev/blob/d8b78453361927175ce9c3c4465bd9294659f26a/src/wallet/coinselection.h
+- `src/wallet/fees.cpp`: https://github.com/shrincsnet/bitcoin-dev/blob/d8b78453361927175ce9c3c4465bd9294659f26a/src/wallet/fees.cpp
+- `src/wallet/spend.cpp`: https://github.com/shrincsnet/bitcoin-dev/blob/d8b78453361927175ce9c3c4465bd9294659f26a/src/wallet/spend.cpp
+- `src/wallet/spend.h`: https://github.com/shrincsnet/bitcoin-dev/blob/d8b78453361927175ce9c3c4465bd9294659f26a/src/wallet/spend.h
 
 ## License
 

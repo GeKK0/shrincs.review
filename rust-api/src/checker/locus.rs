@@ -5,12 +5,13 @@
 //! (`strataPolicy(undefined)` is `&Policy::default()`). A caller with many records makes one `Strata` and calls its methods.
 //!
 //! An input that makes the TypeScript throw (a link without a target, a policy without its lists) gives an internal error.
+use crate::checker::packed_json::{AnyJson, Json};
 use super::{model::{RecordFile, RepoContent, STRATA, Stratum}, points::PointsPolicy, policy::{DEFAULT_STRATA_POLICY, Policy}};
 use crate::{js::{self, Folded}, util::{Error, Res, strings}};
 use indexmap::{IndexMap, IndexSet};
 use serde::Serialize;
 use serde_json::Value;
-use std::{borrow::Cow, collections::{HashMap, HashSet}, sync::LazyLock};
+use std::{borrow::Cow, collections::{HashMap, HashSet}, sync::{Arc, LazyLock}};
 
 pub struct SublayerDef {
     pub id: &'static str,
@@ -136,29 +137,29 @@ fn broken<T>(what: &str) -> Res<T> {
 }
 
 /// A field that is a string, or "" (`x.field ?? ""`).
-fn text<'a>(v: &'a Value, key: &str) -> &'a str {
-    v.get(key).and_then(Value::as_str).unwrap_or("")
+fn text<'a>(v: &'a impl AnyJson, key: &str) -> &'a str {
+    v.field(key).and_then(AnyJson::text).unwrap_or("")
 }
 
 /// Valid `(link_object, target)` entries of `links`, mirroring `linksOf` in `checker/src/knowledge-web.ts`.
-pub fn link_entries(links: &[Value]) -> impl Iterator<Item = (&Value, &str)> {
-    links.iter().filter_map(|l| l.as_object()?.get("target")?.as_str().map(|t| (l, t)))
+pub fn link_entries<V: AnyJson>(links: &[V]) -> impl Iterator<Item = (&V, &str)> {
+    links.iter().filter_map(|l| l.field("target")?.text().map(|t| (l, t)))
 }
 
 /// Object entries of `pins`, mirroring `pinsOf` in `checker/src/knowledge-web.ts`.
-pub fn pin_entries(pins: &[Value]) -> impl Iterator<Item = &Value> {
-    pins.iter().filter(|p| p.is_object())
+pub fn pin_entries<V: AnyJson>(pins: &[V]) -> impl Iterator<Item = &V> {
+    pins.iter().filter(|p| p.has_fields())
 }
 
 /// Normalize a raw `pins` list into `PinRef` objects (`{ pin, path, blob?, lines?, symbol?, permalink? }`),
 /// mirroring `pinsOf` in `checker/src/knowledge-web.ts`.
-pub fn normalized_pins(pins: &[Value]) -> Vec<Value> {
+pub fn normalized_pins(pins: &[impl AnyJson]) -> Vec<Value> {
     pin_entries(pins).map(|item| {
         let mut out = crate::util::Object::new();
         out.insert("pin".into(), text(item, "pin").into());
         out.insert("path".into(), text(item, "path").into());
         for k in ["blob", "lines", "symbol", "permalink"] {
-            if let Some(s) = item.get(k).and_then(Value::as_str) {
+            if let Some(s) = item.field(k).and_then(AnyJson::text) {
                 out.insert(k.into(), s.into());
             }
         }
@@ -247,6 +248,7 @@ static FAST_TASK_REF: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::ne
 
 /// `policy/strata.yaml` as the classifier reads it.
 pub struct Strata<'a> {
+    source: &'a Value,
     /// Lowercase.
     pin_keys: [Vec<String>; 4],
     concept_strata: HashMap<&'a str, Stratum>,
@@ -269,18 +271,23 @@ pub struct StratumAttribution {
 }
 
 /// What `resolve_locus_stratum` looks at.
-#[derive(Clone, Copy, Default)]
-pub struct LocusInput<'a> {
+#[derive(Clone, Copy)]
+pub struct LocusInput<'a, V = Value> {
     pub targets: &'a [String],
-    pub pins: &'a [Value],
-    pub links: &'a [Value],
+    pub pins: &'a [V],
+    pub links: &'a [V],
     pub finding_type: Option<&'a str>,
     pub subject: Option<&'a str>,
     pub explicit_stratum: Option<&'a str>,
 }
+impl<V> Default for LocusInput<'_, V> {
+    fn default() -> Self {
+        LocusInput { targets: &[], pins: &[], links: &[], finding_type: None, subject: None, explicit_stratum: None }
+    }
+}
 
 /// Resolve the fine-grained architectural sub-layer within a record's assigned stratum.
-pub fn classify_sublayer(stratum: Stratum, id: Option<&str>, targets: &[String], pins: &[Value]) -> &'static str {
+pub fn classify_sublayer(stratum: Stratum, id: Option<&str>, targets: &[String], pins: &[impl AnyJson]) -> &'static str {
     let mut tokens = id.unwrap_or("").to_owned();
     for t in targets {
         tokens.push(' ');
@@ -313,8 +320,8 @@ pub fn classify_sublayer(stratum: Stratum, id: Option<&str>, targets: &[String],
 }
 
 /// `record.data[key] ?? []` for a list of objects.
-pub fn list<'a>(r: &'a RecordFile, key: &str) -> &'a [Value] {
-    r.get(key).and_then(Value::as_array).map_or(&[], Vec::as_slice)
+pub fn list<'a>(r: &'a RecordFile, key: &str) -> &'a [Json] {
+    r.get(key).and_then(Json::as_array).unwrap_or_default()
 }
 
 impl<'a> Strata<'a> {
@@ -326,6 +333,7 @@ impl<'a> Strata<'a> {
         let keys = |s: Stratum| words(&format!("/strata/{s}/pin_keys")).map(lower);
         let concepts = sp.pointer("/overrides/concept_strata").and_then(Value::as_object);
         Ok(Strata {
+            source: sp,
             pin_keys: [keys(STRATA[0])?, keys(STRATA[1])?, keys(STRATA[2])?, keys(STRATA[3])?],
             concept_strata: concepts.map_or_else(|| broken("strata policy: no concept_strata"), |o| {
                 o.iter().map(|(k, v)| v.as_str().and_then(stratum).map_or_else(|| broken(&format!("strata policy: {k} names no stratum")), |s| Ok((k.as_str(), s)))).collect()
@@ -364,7 +372,7 @@ impl<'a> Strata<'a> {
         }
     }
 
-    fn classify_pin(&self, p: &Value) -> Stratum {
+    fn classify_pin(&self, p: &impl AnyJson) -> Stratum {
         self.classify_pin_key(strip_pin(text(p, "pin")), text(p, "path"), text(p, "symbol"))
     }
 
@@ -460,7 +468,7 @@ impl<'a> Strata<'a> {
     ///   `SPC-*` / `CON-*` background citations so downstream auxiliary or non-consensus bugs never pollute Core Consensus or Spec.
     /// - Multi-role repository targets (`PIN-*-net-node`, `IMP-net-node`) defer to the record's pinned file paths/symbols
     ///   when no specific `COD-net-node-*` target is named, cleanly splitting Core Consensus from Core Node Implementation.
-    pub fn resolve_locus_stratum(&self, o: LocusInput, nodes: &IndexMap<String, NodeMeta>, inherited: &IndexMap<String, Stratum>) -> StratumAttribution {
+    pub fn resolve_locus_stratum(&self, o: LocusInput<impl AnyJson>, nodes: &IndexMap<String, NodeMeta>, inherited: &IndexMap<String, Stratum>) -> StratumAttribution {
         if let Some(s) = normalize_explicit_stratum(o.explicit_stratum) {
             return StratumAttribution { primary: s, referenced: [s].into(), locus_reason: "explicit" };
         }
@@ -511,8 +519,19 @@ impl<'a> Strata<'a> {
         StratumAttribution { primary: "core-protocol", referenced: ["core-protocol"].into(), locus_reason: "default" }
     }
 
+    /// `build_locus_index`, kept with the content: the settlement, the task map and the leaderboards read one.
+    pub fn locus_index(&self, repo: &RepoContent) -> Res<Arc<LocusIndex>> {
+        struct Kept(Value, Arc<LocusIndex>);
+        if let Some(kept) = repo.memo.peek::<Kept>().filter(|k| k.0 == *self.source) {
+            return Ok(kept.1.clone());
+        }
+        let index = Arc::new(self.build_locus_index(repo)?);
+        repo.memo.set(Kept(self.source.clone(), index.clone()));
+        Ok(index)
+    }
+
     /// Fast, zero-SHA locus index for points settlement, replenishment, and leaderboard attribution.
-    pub fn build_locus_index(&self, repo: &RepoContent) -> Res<LocusIndex> {
+    fn build_locus_index(&self, repo: &RepoContent) -> Res<LocusIndex> {
         let mut ix = LocusIndex::default();
         for p in &repo.pins {
             let key = p.str("key").unwrap_or("");
@@ -681,22 +700,28 @@ fn ref_pin_key(r: &str) -> Option<&'static str> {
 }
 
 /// `DeprioritizationCheckOpts`: the parts of a record that say whether it is about desktop Qt or the generic Core wallet.
-#[derive(Clone, Copy, Default)]
-pub struct Deprioritization<'a> {
+#[derive(Clone, Copy)]
+pub struct Deprioritization<'a, V = Value> {
     pub id: Option<&'a str>,
     pub targets: &'a [String],
-    pub pins: &'a [Value],
+    pub pins: &'a [V],
     /// The targets of the links.
     pub links: &'a [&'a str],
     /// Title, summary and claim.
     pub texts: [Option<&'a str>; 3],
 }
 
+impl<V> Default for Deprioritization<'_, V> {
+    fn default() -> Self {
+        Deprioritization { id: None, targets: &[], pins: &[], links: &[], texts: [None; 3] }
+    }
+}
+
 fn without_slashes(path: &str) -> &str {
     path.trim_start_matches('/')
 }
 
-impl Deprioritization<'_> {
+impl<V: AnyJson> Deprioritization<'_, V> {
     fn texts(&self) -> impl Iterator<Item = &str> {
         self.texts.iter().flatten().copied().filter(|t| !t.is_empty())
     }
@@ -758,8 +783,8 @@ impl Deprioritization<'_> {
 }
 
 /// `repo`: None for an empty index (`buildLocusIndex(null, sp)`).
-pub fn build_locus_index(repo: Option<&RepoContent>, policy: &Policy) -> Res<LocusIndex> {
-    match repo { Some(repo) => Strata::of(policy)?.build_locus_index(repo), None => Ok(LocusIndex::default()) }
+pub fn build_locus_index(repo: Option<&RepoContent>, policy: &Policy) -> Res<Arc<LocusIndex>> {
+    match repo { Some(repo) => Strata::of(policy)?.locus_index(repo), None => Ok(Arc::default()) }
 }
 
 pub fn classify_record_mission(record: &MissionInput, index: Option<&LocusIndex>, policy: &Policy, pp: Option<&PointsPolicy>) -> Res<MissionClassification> {
@@ -1028,7 +1053,7 @@ mod tests {
     }
 
     fn node(id: &str, pins: Value) -> RecordFile {
-        RecordFile { path: format!("graph/implementations/{id}.md"), data: json!({ "id": id, "type": "implementation", "pins": pins }), body: String::new() }
+        RecordFile { path: format!("graph/implementations/{id}.md"), data: json!({ "id": id, "type": "implementation", "pins": pins }).into(), body: "".into() }
     }
 
     #[test]
@@ -1094,8 +1119,8 @@ mod tests {
                 "pins": [null, 42, "x", {}, { "pin": 42, "path": {}, "symbol": [] }],
                 "links": [{ "type": "about" }, 42, "x"],
                 "targets": 42,
-            }),
-            body: String::new(),
+            }).into(),
+            body: "".into(),
         };
         assert_eq!(strata.classify_curated_node(&bad_node).unwrap(), "core-consensus");
 
@@ -1121,8 +1146,8 @@ mod tests {
             baseline_current: "R1".into(),
             tasks: vec![Arc::new(RecordFile {
                 path: "tasks/TASK-000001.md".into(),
-                data: json!({ "id": "TASK-000001", "type": "task", "title": "t", "summary": "s", "created": "2026-12-01" }),
-                body: String::new(),
+                data: json!({ "id": "TASK-000001", "type": "task", "title": "t", "summary": "s", "created": "2026-12-01" }).into(),
+                body: "".into(),
             })],
             findings: vec![super::super::model::FindingBundle {
                 dir: "findings/FND-000001".into(),
@@ -1135,8 +1160,8 @@ mod tests {
                         "pins": [null, { "pin": "PIN-R1-bip" }],
                         "claimed_severity": "bogus",
                         "misalignment_origin": "not-an-object",
-                    }),
-                    body: String::new(),
+                    }).into(),
+                    body: "".into(),
                 }),
                 reviews: vec![],
                 decisions: vec![],
@@ -1153,8 +1178,8 @@ mod tests {
                         "stratum": "bogus-stratum",
                         "records": [null, 7, {}, { "id": 42 }, { "id": "FND-000001", "sha256": {}, "state": 42 }],
                         "inputs_merkle_root": "0".repeat(64),
-                    }),
-                    body: String::new(),
+                    }).into(),
+                    body: "".into(),
                 }),
             ],
             ..Default::default()

@@ -1,11 +1,12 @@
 //! Tasks: import, synthesis, live state, answered questions, the public catalog.
 //! The public catalog goes into task_catalog.rs (part 9).
+use crate::checker::{interned::Id, packed_json::{Fields, Json}};
 use crate::{
     audit::{AuditInput, append_audit}, autoreview::{designation_lookup, enqueue_from_import},
     checker::{
         campaigns::{bypass_window_campaign_ids, campaign_by_id},
         derive::{ById, CountedReview, DeriveContext, FindingOutcome, ReviewerInfo, classify_reviews, derive_finding, derive_node_status, is_amnesty_promoted_graveyard},
-        knowledge_web::record_content_sha256, follow_ups::{FOLLOW_UP_SUBJECT_PREFIX, DerivedLead, FollowUpPolicy, follow_up_leads, follow_up_policy, normalise_text}, ids::{CONTRIBUTOR_TASK_ID_FLOOR, GENERATED_TASK_ID_FLOOR}, model::{GovernanceRoster, RecordFile, RepoContent},
+        knowledge_web::record_content_sha256, follow_ups::{FOLLOW_UP_SUBJECT_PREFIX, DerivedLead, FollowUpPolicy, follow_up_leads, follow_up_policy, prepared_selection, select_prepared}, ids::{CONTRIBUTOR_TASK_ID_FLOOR, GENERATED_TASK_ID_FLOOR}, model::{GovernanceRoster, RecordFile, RepoContent},
         policy::Policy,
         schema::is_lead_auto_id, text::tokens,
     },
@@ -158,7 +159,7 @@ pub const LIVE_LEASE_SQL: &str = "l.state = 'active' AND l.expires_at > clock.no
 /// Task kinds that ask a question: a merged deliverable that cites such a task answers it.
 pub const ANSWERABLE_KINDS: [&str; 1] = ["lead-research"];
 
-type Names = IndexMap<String, IndexSet<String>>;
+type Names = IndexMap<Id, Vec<Id>, rustc_hash::FxBuildHasher>;
 
 /// Records on `main` that can answer a task, indexed once per loaded repo. A withdrawn finding answers nothing.
 #[derive(Default)]
@@ -168,17 +169,17 @@ pub(crate) struct AnswerIndex {
     /// Lease ID → records whose `lease` field names it.
     pub(crate) by_lease: Names,
     /// Record ID → its `lease` field.
-    lease_of: HashMap<String, String>,
+    lease_of: FxHashMap<Id, Id>,
     /// Record ID → its explicit `TASK-...` ID (from `task` or `subject`), when one is named.
-    task_of: HashMap<String, String>,
+    task_of: FxHashMap<Id, Id>,
     /// Record ID → its author GitHub user IDs, used when a record omits the optional `lease` field.
-    authors_of: HashMap<String, Vec<i64>>,
+    authors_of: FxHashMap<Id, Box<[i64]>>,
 }
 
 impl AnswerIndex {
     fn put(m: &mut Names, key: &str, id: &str) {
         if !key.is_empty() {
-            m.entry(key.to_owned()).or_default().insert(id.to_owned());
+            m.entry(key.into()).or_default().push(id.into());
         }
     }
 
@@ -188,13 +189,13 @@ impl AnswerIndex {
         Self::put(&mut self.by_task, task.unwrap_or(""), id);
         Self::put(&mut self.by_lease, lease, id);
         if !lease.is_empty() {
-            self.lease_of.insert(id.to_owned(), lease.to_owned());
+            self.lease_of.insert(id.into(), lease.into());
         }
         if let Some(t) = task.filter(|t| t.starts_with("TASK-")) {
-            self.task_of.insert(id.to_owned(), t.to_owned());
+            self.task_of.insert(id.into(), t.into());
         }
-        if r.get("authors").is_some_and(Value::is_array) {
-            self.authors_of.insert(id.to_owned(), r.authors());
+        if r.get("authors").is_some_and(Json::is_array) {
+            self.authors_of.insert(id.into(), r.authors().into());
         }
     }
 
@@ -210,7 +211,7 @@ impl AnswerIndex {
             idx.add(g, subject.filter(|_| !foreign));
             if let Some(own) = own {
                 Self::put(&mut idx.by_task, own, g.id());
-                idx.task_of.insert(g.id().to_owned(), own.to_owned());
+                idx.task_of.insert(g.id().into(), own.into());
             }
         }
         for b in repo.findings.iter().filter(|b| b.withdrawal.is_none()) {
@@ -224,6 +225,12 @@ impl AnswerIndex {
                 idx.add(n, n.str("task"));
             }
         }
+        // Each record once, where it was first. Some keys name many thousands, too many to look through at each one.
+        let mut seen = FxHashSet::default();
+        for list in idx.by_task.values_mut().chain(idx.by_lease.values_mut()).filter(|l| l.len() > 1) {
+            seen.clear();
+            list.retain(|id| seen.insert(*id));
+        }
         idx
     }
 
@@ -234,7 +241,7 @@ impl AnswerIndex {
     /// lease on any open task and have that task retired as answered.
     pub(crate) fn lease_record_answers(&self, record: &str, task: &str, holder: i64) -> bool {
         match self.task_of.get(record) {
-            Some(explicit) => explicit == task,
+            Some(explicit) => *explicit == task,
             None => self.authors_of.get(record).is_some_and(|a| a.contains(&holder)),
         }
     }
@@ -249,13 +256,22 @@ pub fn prepare_content_for_import(repo: &RepoContent, policy: &Policy) {
     crate::checker::derive::superseding_records(repo);
     repo.memo.get(|| AnswerIndex::build(repo));
     repo_task_meta(repo);
-    follow_up_texts(repo);
     prepared_repo_task_files(repo, policy);
     prepared_follow_ups(repo);
+    let follow_ups = follow_up_policy(policy);
+    if follow_ups.auto_task {
+        prepared_selection(repo, &follow_ups);
+    }
     prepared_repo_ids(repo);
+    crate::existing_work::prepare_existing_work(repo);
     review_subject_authors(repo);
     crate::autoreview::prepare_content_for_autoreview(repo);
     crate::settle::prepare_settlement_key(repo, policy);
+}
+
+/// After the last step of an import: lets go of what only imports read. A later import of the same content makes it again.
+pub fn forget_import_preparations(repo: &RepoContent) {
+    repo.memo.forget::<PreparedRepoTaskFiles>();
 }
 
 pub(crate) fn answer_index(ctx: &Ctx) -> Option<Arc<AnswerIndex>> {
@@ -264,28 +280,31 @@ pub(crate) fn answer_index(ctx: &Ctx) -> Option<Arc<AnswerIndex>> {
 
 /// Lease recorded on a merged repo record, if any. Used to distinguish a holder's own answer from another's.
 pub fn answer_record_lease(ctx: &Ctx, record: &str) -> Option<String> {
-    answer_index(ctx)?.lease_of.get(record).cloned()
+    answer_index(ctx)?.lease_of.get(record).map(|l| l.to_string())
 }
 
 /// Author user IDs recorded on a merged repo record. Fallback when a record (e.g. graveyard) omits `lease`.
 pub fn answer_record_authors(ctx: &Ctx, record: &str) -> Vec<i64> {
-    answer_index(ctx).and_then(|i| i.authors_of.get(record).cloned()).unwrap_or_default()
+    answer_index(ctx).and_then(|i| i.authors_of.get(record).map(|a| a.to_vec())).unwrap_or_default()
 }
 
-/// Repo task ID → (kind, title, scope), so answered repo tasks need no SQLite read.
-struct RepoTaskMeta(HashMap<String, (String, String, QuestionScope)>);
+/// Repo task ID → its place in `repo.tasks`, so answered repo tasks need no SQLite read. Only tasks with a kind and a title.
+struct RepoTaskMeta(FxHashMap<Id, u32>);
+
+impl RepoTaskMeta {
+    fn get<'a>(&self, repo: &'a RepoContent, id: &str) -> Option<(&'a str, &'a str, QuestionScope)> {
+        let t = &repo.tasks[*self.0.get(id)? as usize];
+        Some((t.str("kind")?, t.str("title")?, QuestionScope::of_file(t)))
+    }
+}
 
 fn repo_task_meta(repo: &RepoContent) -> Arc<RepoTaskMeta> {
-    repo.memo.get(|| RepoTaskMeta(repo.tasks.iter().filter_map(|t| Some((t.str("id")?.to_owned(), (t.str("kind")?.to_owned(), t.str("title")?.to_owned(), QuestionScope::of_file(t))))).collect()))
+    repo.memo.get(|| RepoTaskMeta((0..).zip(&repo.tasks).filter(|(_, t)| t.str("kind").is_some() && t.str("title").is_some()).filter_map(|(i, t)| Some((Id::new(t.str("id")?), i))).collect()))
 }
 
-/// Follow-up lead ID → its title and question.
-struct FollowUpTexts(HashMap<String, Vec<String>>);
-
-fn follow_up_texts(repo: &RepoContent) -> Arc<FollowUpTexts> {
-    repo.memo.get(|| FollowUpTexts(
-        follow_up_leads(repo).0.iter().map(|d| (d.id.clone(), [&d.title, &d.question].into_iter().filter(|s| !s.is_empty()).cloned().collect())).collect(),
-    ))
+/// Title and question of a follow-up lead, those that are not empty.
+fn follow_up_texts(repo: &RepoContent, id: &str) -> Option<Vec<String>> {
+    follow_up_leads(repo).get(id).map(|d| [&d.title, &d.question].into_iter().filter(|s| !s.is_empty()).map(|s| s.to_string()).collect())
 }
 
 /// Authors of the subjects named by the non-finding reviews of a checkout; the finding loop already has its bundle's
@@ -363,9 +382,9 @@ fn repo_min_tokens_bits(policy: &Policy) -> u64 {
 }
 
 fn cited_pins(f: &RecordFile) -> Vec<Value> {
-    let refs = f.get("pins").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let refs = f.get("pins").and_then(Json::as_array).unwrap_or_default();
     let mut cited: Vec<Value> = Vec::new();
-    for pin in refs.iter().map(|p| p.get("pin").cloned().unwrap_or_default()) {
+    for pin in refs.iter().map(|p| p.get("pin").map_or(Value::Null, Json::to_value)) {
         if !cited.contains(&pin) {
             cited.push(pin);
         }
@@ -376,7 +395,7 @@ fn cited_pins(f: &RecordFile) -> Vec<Value> {
 fn task_file_stale(repo: &RepoContent, pins: &Pins<'_>, f: &RecordFile, cited: &[Value]) -> bool {
     let missing_pin = cited.iter().any(|p| !pins.known(p));
     let baseline_differs = f.get("baseline").is_some_and(|b| b.as_str() != Some(&repo.baseline_current));
-    let refs = f.get("pins").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let refs = f.get("pins").and_then(Json::as_array).unwrap_or_default();
     let compatible_carry = !missing_pin && baseline_differs && !refs.is_empty() && refs.iter().all(|r| pins.compatible_with_current(r));
     missing_pin || (baseline_differs && !compatible_carry)
 }
@@ -449,7 +468,7 @@ fn prepared_follow_ups(repo: &RepoContent) -> Arc<PreparedFollowUps> {
             .filter_map(|d| origins.get(d.source.as_str()).filter(|o| nonempty(&o.task).is_none()))
             .filter_map(|o| nonempty(&o.lease).map(str::to_owned))
             .collect();
-        let wanted_targets: HashSet<&str> = all.iter().flat_map(|d| d.targets.iter().map(String::as_str)).collect();
+        let wanted_targets: HashSet<&str> = all.iter().flat_map(|d| d.targets.iter().map(|t| t.as_str())).collect();
         let target_pins = target_pin_index(repo, &wanted_targets).into_iter().collect();
         PreparedFollowUps { origins, lease_ids: lease_ids.into_iter().collect(), target_pins }
     })
@@ -492,8 +511,7 @@ pub fn task_duplicate_texts(ctx: &Ctx, t: &TaskRow) -> Res<Vec<String>> {
     }
     if let Some(subject) = t.subject.as_deref().filter(|_| t.synthetic == 1 && t.kind == "lead-research") {
         if is_lead_auto_id(subject) {
-            let texts = ctx.repo.as_deref().map(follow_up_texts);
-            return Ok(texts.and_then(|t| t.0.get(subject).cloned()).unwrap_or_default());
+            return Ok(ctx.repo.as_deref().and_then(|repo| follow_up_texts(repo, subject)).unwrap_or_default());
         }
         if let Some(entry) = ENTRY.captures(subject) {
             let body = ctx.db.get::<String>("SELECT body FROM implementer_entries WHERE id = ?", [&entry[1]])?.unwrap_or_default();
@@ -505,16 +523,6 @@ pub fn task_duplicate_texts(ctx: &Ctx, t: &TaskRow) -> Res<Vec<String>> {
         }
     }
     Ok(vec![t.title.clone()])
-}
-
-enum DupTexts<'a> {
-    Borrowed(&'a [String]),
-    Owned(Vec<String>),
-}
-impl DupTexts<'_> {
-    fn as_slice(&self) -> &[String] {
-        match self { DupTexts::Borrowed(s) => s, DupTexts::Owned(v) => v }
-    }
 }
 
 crate::row! {
@@ -537,26 +545,26 @@ fn lean_is_focus_lab(t: &AnswerableTask) -> bool {
     t.synthetic == 1 && t.subject.as_deref().is_some_and(|s| s.ends_with(FOCUS_SUFFIX))
 }
 
-fn answerable_texts_for_index<'a>(ctx: &Ctx, t: &AnswerableTask, follow_up: Option<&'a FollowUpTexts>) -> Res<DupTexts<'a>> {
+fn answerable_texts_for_index(ctx: &Ctx, t: &AnswerableTask) -> Res<Vec<String>> {
     static ENTRY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^((?:ASK|IMN)-[0-9]+)#(?:question|focus)$").unwrap());
     static BLANK_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n\s*\n").unwrap());
     if lean_is_digest(t) {
-        return Ok(DupTexts::Owned(Vec::new()));
+        return Ok(Vec::new());
     }
     if let Some(subject) = t.subject.as_deref().filter(|_| t.synthetic == 1 && t.kind == "lead-research") {
         if is_lead_auto_id(subject) {
-            return Ok(DupTexts::Borrowed(follow_up.and_then(|t| t.0.get(subject)).map_or(&[][..], Vec::as_slice)));
+            return Ok(ctx.repo.as_deref().and_then(|repo| follow_up_texts(repo, subject)).unwrap_or_default());
         }
         if let Some(entry) = ENTRY.captures(subject) {
             let body = ctx.db.get::<String>("SELECT body FROM implementer_entries WHERE id = ?", [&entry[1]])?.unwrap_or_default();
             let parts: Vec<&str> = BLANK_LINE.split(&body).map(js::trim).filter(|s| !s.is_empty()).collect();
-            return Ok(DupTexts::Owned(match parts.split_first() {
+            return Ok(match parts.split_first() {
                 Some((first, rest)) if !rest.is_empty() => vec![(*first).to_owned(), rest.join(" ")],
                 _ => parts.into_iter().map(str::to_owned).collect(),
-            }));
+            });
         }
     }
-    Ok(DupTexts::Owned(vec![t.title.clone()]))
+    Ok(vec![t.title.clone()])
 }
 
 /// The local duplicate-question index of one import. Uses the keys prepared for repo task files without recomputing
@@ -714,15 +722,15 @@ impl AnsweredDupCache {
         };
         if !missing.is_empty() {
             let by_id: HashMap<&str, &TaskRow> = active.iter().map(|t| (t.id.as_str(), t)).collect();
-            let meta = ctx.repo.as_deref().map(repo_task_meta);
+            let meta = ctx.repo.as_deref().map(|repo| (repo, repo_task_meta(repo)));
             let mut unknown = vec![];
             for id in &missing {
                 if let Some(t) = by_id.get(id.as_str()) {
                     if !is_sourcing_task(t) {
                         add(&t.kind, id, &task_duplicate_texts(ctx, t)?, &QuestionScope::of_row(t));
                     }
-                } else if let Some((kind, title, scope)) = meta.as_ref().and_then(|m| m.0.get(id)) {
-                    add(kind, id, std::slice::from_ref(title), scope);
+                } else if let Some((kind, title, scope)) = meta.as_ref().and_then(|(repo, m)| m.get(repo, id)) {
+                    add(kind, id, &[title.to_owned()], &scope);
                 } else if id.starts_with("TASK-") {
                     unknown.push(id.as_str());
                 }
@@ -826,13 +834,13 @@ pub fn answer_of(ctx: &Ctx, id: &str, kind: &str) -> Res<Option<Answer>> {
         return Ok(None);
     }
     let idx = answer_index(ctx).unwrap_or_default();
-    let mut records: Vec<String> = idx.by_task.get(id).into_iter().flatten().cloned().collect();
+    let mut records: Vec<String> = idx.by_task.get(id).into_iter().flatten().map(|r| r.to_string()).collect();
     for (lease, holder) in ctx.db.all::<(String, i64)>("SELECT id, holder FROM leases WHERE task = ?", [id])? {
-        records.extend(idx.by_lease.get(&lease).into_iter().flatten().filter(|r| idx.lease_record_answers(r, id, holder)).cloned());
+        records.extend(idx.by_lease.get(lease.as_str()).into_iter().flatten().filter(|r| idx.lease_record_answers(r, id, holder)).map(|r| r.to_string()));
     }
     records.sort_by(|a, b| js::cmp(a, b));
     records.dedup();
-    let mut leases: Vec<String> = records.iter().filter_map(|r| idx.lease_of.get(r).cloned()).collect();
+    let mut leases: Vec<String> = records.iter().filter_map(|r| idx.lease_of.get(r.as_str()).map(|l| l.to_string())).collect();
     leases.extend(ctx.db.all::<String>(
         "SELECT DISTINCT s.lease FROM submissions s JOIN leases l ON l.id = s.lease JOIN prs p ON p.pr = s.pr
          WHERE l.task = ?1 AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND p.state = 'merged'
@@ -894,18 +902,18 @@ pub fn repo_answers(ctx: &Ctx, task: &str) -> Res<bool> {
         return Ok(true);
     }
     let leases = if idx.by_lease.is_empty() { vec![] } else { ctx.db.all::<(String, i64)>("SELECT id, holder FROM leases WHERE task = ?", [task])? };
-    Ok(leases.iter().any(|(lease, holder)| idx.by_lease.get(lease).into_iter().flatten().any(|r| idx.lease_record_answers(r, task, *holder))))
+    Ok(leases.iter().any(|(lease, holder)| idx.by_lease.get(lease.as_str()).into_iter().flatten().any(|r| idx.lease_record_answers(r, task, *holder))))
 }
 
 /// `answered_or_pending_task_ids` from the tables.
 pub fn read_answered_or_pending(ctx: &Ctx) -> Res<AnsweredOrPending> {
     let (mut answered, mut pending) = (IndexSet::new(), IndexSet::new());
     if let Some(idx) = answer_index(ctx) {
-        answered.extend(idx.by_task.keys().cloned());
+        answered.extend(idx.by_task.keys().map(|t| t.to_string()));
         if !idx.by_lease.is_empty() {
             let ids = js::stringify(&json!(idx.by_lease.keys().collect::<Vec<_>>()));
             for (lease, task, holder) in ctx.db.all::<(String, String, i64)>("SELECT id, task, holder FROM leases WHERE id IN (SELECT value FROM json_each(?))", [ids])? {
-                if idx.by_lease.get(&lease).into_iter().flatten().any(|r| idx.lease_record_answers(r, &task, holder)) {
+                if idx.by_lease.get(lease.as_str()).into_iter().flatten().any(|r| idx.lease_record_answers(r, &task, holder)) {
                     answered.insert(task);
                 }
             }
@@ -932,11 +940,11 @@ pub fn read_answered_or_pending(ctx: &Ctx) -> Res<AnsweredOrPending> {
 /// it counts a record that names no task but a lease of this one whoever wrote it: see "Behavior that may surprise you" in CONTRIBUTING.md.
 pub fn answered_in_catalog(ctx: &Ctx) -> Res<HashSet<String>> {
     let Some(idx) = answer_index(ctx) else { return Ok(HashSet::new()) };
-    let mut out: HashSet<String> = idx.by_task.keys().cloned().collect();
+    let mut out: HashSet<String> = idx.by_task.keys().map(|t| t.to_string()).collect();
     if !idx.by_lease.is_empty() {
         let ids = js::stringify(&json!(idx.by_lease.keys().collect::<Vec<_>>()));
         for (lease, task) in ctx.db.all::<(String, String)>("SELECT id, task FROM leases WHERE id IN (SELECT value FROM json_each(?))", [ids])? {
-            if idx.by_lease.get(&lease).into_iter().flatten().any(|r| idx.task_of.get(r).is_none_or(|explicit| *explicit == task)) {
+            if idx.by_lease.get(lease.as_str()).into_iter().flatten().any(|r| idx.task_of.get(r.as_str()).is_none_or(|explicit| *explicit == task)) {
                 out.insert(task);
             }
         }
@@ -1461,7 +1469,12 @@ fn insert_synthetic(ctx: &Ctx, spec: &SynthSpec, request_id: &str, actor: &str) 
     let backlog = place_new_task(ctx, &Windowable { kind, synthetic: true, subject: Some(subject), slots: spec.slots, unwindowed: spec.unwindowed, campaign: spec.campaign.as_deref() })?;
     let deliverable = spec.deliverable.as_deref().unwrap_or(if kind == "finding-review" { "One review file: findings/<FND>/reviews/<REV>.md" } else { "One review file: reviews/<REV>.md" });
     let imported_at = iso(now);
-    let pins_json = json_text(&unique_pin_ids(spec.pins.as_deref().unwrap_or_default()));
+    let raw_pins = spec.pins.as_deref().unwrap_or_default();
+    let pins_vec = match ctx.repo.as_deref().filter(|_| spec.restore.is_none()) {
+        Some(repo) => normalize_pins_for_baseline(repo, &spec.baseline, raw_pins),
+        None => unique_pin_ids(raw_pins),
+    };
+    let pins_json = json_text(&pins_vec);
     let authors_json = json_text(&spec.authors);
     ctx.db.run(
         "INSERT INTO tasks (id, kind, title, scope, scope_by_maintainer, targets, baseline, pins, skill_track, min_tier, tools, slots, badge_slots, priority,
@@ -1515,7 +1528,18 @@ fn update_synthetic(ctx: &Ctx, spec: &SynthSpec, t: &ExistingTask, request_id: &
     }
     // The subject moves to a new baseline or new pins after its task was made (a baseline-update PR, issue 948): an
     // open task follows it, so a lease names what the reviewer must check now. A done task keeps what it was reviewed at.
-    let pins = spec.pins.as_ref().map_or_else(|| t.pins.clone(), |p| json_text(&unique_pin_ids(p)));
+    // Also normalize synthetic pins to `spec.baseline` (even when `spec.pins` is `None`) so existing open R4 tasks
+    // carrying stale `PIN-R1-*` citations are repaired on import (#183271, #164867, #186045, #173005).
+    let pins = match (&spec.pins, ctx.repo.as_deref()) {
+        (Some(p), Some(repo)) if spec.restore.is_none() => json_text(&normalize_pins_for_baseline(repo, &spec.baseline, p)),
+        (Some(p), _) => json_text(&unique_pin_ids(p)),
+        (None, Some(repo)) if spec.restore.is_none() => {
+            let existing = strings(Some(&parse_json(Some(&t.pins))));
+            let normalized = normalize_pins_for_baseline(repo, &spec.baseline, &existing);
+            if normalized == existing { t.pins.clone() } else { json_text(&normalized) }
+        }
+        (None, _) => t.pins.clone(),
+    };
     if t.baseline != spec.baseline || t.pins != pins {
         ctx.db.run("UPDATE tasks SET baseline = ?, pins = ? WHERE id = ?", params![spec.baseline, &pins, t.id])?;
         let list = |text: &str| parse_json_or(text, json!([]));
@@ -1727,9 +1751,9 @@ fn seed_counters(ctx: &Ctx, repo: &RepoContent) -> Res {
 }
 
 /// The value of `paths` for a path: its own entry, else that of the first directory (`.../`) that holds it.
-fn lookup_pin_path<'a>(paths: Option<&'a Object>, rel: &str) -> Option<&'a Value> {
+fn lookup_pin_path<'a>(paths: Option<Fields<'a>>, rel: &str) -> Option<&'a Json> {
     let paths = paths?;
-    paths.get(rel).or_else(|| paths.iter().find(|(k, _)| k.ends_with('/') && rel.starts_with(k.as_str())).map(|(_, v)| v))
+    paths.get(rel).or_else(|| paths.iter().find(|(k, _)| k.ends_with('/') && rel.starts_with(*k)).map(|(_, v)| v))
 }
 
 /// The baseline pins of a checkout, for the question whether a task of an older baseline still holds.
@@ -1749,8 +1773,8 @@ impl<'a> Pins<'a> {
         pin.as_str().is_some_and(|p| self.by_id.contains_key(p))
     }
     /// `isPinCompatibleWithCurrent` of one `{ pin, path, blob }`.
-    fn compatible_with_current(&self, r: &Value) -> bool {
-        let Some(old) = r.get("pin").and_then(Value::as_str).and_then(|p| self.by_id.get(p)) else { return false };
+    fn compatible_with_current(&self, r: &Json) -> bool {
+        let Some(old) = r.get("pin").and_then(Json::as_str).and_then(|p| self.by_id.get(p)) else { return false };
         if old.str("baseline") == Some("EXT") {
             return true;
         }
@@ -1758,9 +1782,9 @@ impl<'a> Pins<'a> {
         if old.get("repo") != cur.get("repo") || old.get("commit") != cur.get("commit") {
             return false;
         }
-        let paths = |p: &'a RecordFile| p.get("paths").and_then(Value::as_object);
-        if let (Some(path), Some(now)) = (r.get("path").and_then(Value::as_str), paths(cur).filter(|p| !p.is_empty())) {
-            let unverified = |v: &Value| v.as_str() == Some("unverified");
+        let paths = |p: &'a RecordFile| p.get("paths").and_then(Json::as_object);
+        if let (Some(path), Some(now)) = (r.get("path").and_then(Json::as_str), paths(cur).filter(|p| !p.is_empty())) {
+            let unverified = |v: &Json| v.as_str() == Some("unverified");
             let Some(now) = lookup_pin_path(Some(now), path) else { return false };
             if r.get("blob").is_some_and(|b| !unverified(now) && now != b) {
                 return false;
@@ -1774,18 +1798,12 @@ impl<'a> Pins<'a> {
 }
 
 /// `String(v)` of a front matter value.
-fn js_text(v: Option<&Value>) -> String {
-    match v {
-        None => "undefined".into(),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(a)) => a.iter().map(|x| if x.is_null() { String::new() } else { js_text(Some(x)) }).collect::<Vec<_>>().join(","),
-        Some(Value::Object(_)) => "[object Object]".into(),
-        Some(v) => js::stringify(v),
-    }
+fn js_text(v: Option<&Json>) -> String {
+    js::text_of(v).into_owned()
 }
 
 /// `v ?? fallback`: absent and null are the same.
-fn given<'a>(r: &'a RecordFile, key: &str) -> Option<&'a Value> {
+fn given<'a>(r: &'a RecordFile, key: &str) -> Option<&'a Json> {
     r.get(key).filter(|v| !v.is_null())
 }
 
@@ -1820,16 +1838,16 @@ impl RepoTaskFields {
     /// `pins`: the pin IDs it cites.
     fn of_file_with_cap(repo: &RepoContent, f: &RecordFile, pins: &[Value], cap: Option<f64>) -> RepoTaskFields {
         let text = |k: &str| given(f, k).map(|v| js_text(Some(v)));
-        let whole = |k: &str| given(f, k).and_then(Value::as_i64);
+        let whole = |k: &str| given(f, k).and_then(Json::as_i64);
         let list = |k: &str| given(f, k).map_or_else(|| "[]".into(), js::stringify);
         let maintainer = js::truthy(f.get("scope_author_maintainer"));
-        let priority = given(f, "priority").and_then(Value::as_f64).unwrap_or(0.0);
+        let priority = given(f, "priority").and_then(Json::as_f64).unwrap_or(0.0);
         let cap = cap.filter(|_| f.str("kind") == Some("lead-research") && !maintainer);
         RepoTaskFields {
             kind: text("kind").unwrap_or_default(), title: text("title").unwrap_or_default(), scope: text("scope").unwrap_or_default(), scope_by_maintainer: maintainer.into(),
             targets: list("targets"), baseline: text("baseline").unwrap_or_else(|| repo.baseline_current.clone()), pins: json_text(&pins),
             skill_track: text("skill_track").unwrap_or_default(), min_tier: text("min_tier").unwrap_or_default(), tools: list("tools_needed"),
-            slots: f.get("slots").and_then(Value::as_f64).unwrap_or(0.0), priority: cap.map_or(priority, |cap| priority.min(cap)), points_basis: js_text(f.get("points_basis")),
+            slots: f.get("slots").and_then(Json::as_f64).unwrap_or(0.0), priority: cap.map_or(priority, |cap| priority.min(cap)), points_basis: js_text(f.get("points_basis")),
             deliverable: text("deliverable").unwrap_or_default(), path: Some(f.path.clone()), campaign: text("campaign"), parent_task: text("parent"),
             follow_up_depth: whole("follow_up_depth").unwrap_or(0), max_follow_up_depth: whole("max_follow_up_depth"), follow_up_min: whole("follow_up_min"), follow_up_max: whole("follow_up_max"),
         }
@@ -2224,12 +2242,12 @@ const CORE_CONSENSUS_PIN_PREFIXES: [&str; 5] = ["src/crypto/shrincs", "src/crypt
 pub fn is_deprioritized_finding_for_review(f: &RecordFile) -> bool {
     static NET_NODE_PIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^PIN-[A-Za-z0-9]+-net-node$").unwrap());
     static NET_WALLET_PIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^PIN-[A-Za-z0-9]+-net-wallet$").unwrap());
-    let list = |k: &str| f.get(k).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let list = |k: &str| f.get(k).and_then(Json::as_array).unwrap_or_default();
     let (pins, targets, links) = (list("pins"), f.strings("targets"), list("links"));
     // `p?.path ?? ""` in a template.
-    let part = |p: &Value, k: &str| p.get(k).filter(|v| !v.is_null()).map(|v| js_text(Some(v))).unwrap_or_default();
-    let pin_path = |p: &Value| {
-        let path = p.get("path").and_then(Value::as_str).unwrap_or("");
+    let part = |p: &Json, k: &str| p.get(k).filter(|v| !v.is_null()).map(|v| js_text(Some(v))).unwrap_or_default();
+    let pin_path = |p: &Json| {
+        let path = p.get("path").and_then(Json::as_str).unwrap_or("");
         let rest = path.strip_prefix('.').unwrap_or(path);
         let bare = rest.trim_start_matches('/');
         if bare.len() < rest.len() { bare } else { path }.to_lowercase()
@@ -2246,12 +2264,12 @@ pub fn is_deprioritized_finding_for_review(f: &RecordFile) -> bool {
         SITE_MENTION_RE.replace_all(&s, &b" "[..]).into_owned()
     };
     let nexus_text: Vec<Vec<u8>> = ["title", "summary", "claim", "evidence"].iter().map(|k| strip(f.str(k))).chain(targets.iter().map(|t| strip(Some(t))))
-        .chain(pins.iter().map(|p| [strip(p.get("path").and_then(Value::as_str)), strip(p.get("symbol").and_then(Value::as_str))].join(&b' '))).collect();
+        .chain(pins.iter().map(|p| [strip(p.get("path").and_then(Json::as_str)), strip(p.get("symbol").and_then(Json::as_str))].join(&b' '))).collect();
     let nexus_text = nexus_text.join(&b'\n');
     let has_nexus = SHRINCS_NEXUS_RE.is_match(&nexus_text) || SHRINCS_IDENT_RE.is_match(&nexus_text)
         || paths.iter().any(|p| SHRINCS_NEXUS_PATH_PREFIXES.iter().any(|pre| p.starts_with(pre)));
 
-    let field = |list: &[Value], k: &str| list.iter().filter_map(|v| v.get(k)?.as_str().map(str::to_owned)).collect::<Vec<_>>();
+    let field = |list: &[Json], k: &str| list.iter().filter_map(|v| v.get(k)?.as_str().map(str::to_owned)).collect::<Vec<_>>();
     let refs: Vec<String> = targets.iter().cloned().chain(field(links, "target")).chain(field(pins, "pin")).collect();
     let refs_net_node = refs.iter().any(|r| r == "IMP-net-node" || NET_NODE_PIN.is_match(r) || r.starts_with("COD-net-node-"));
     let refs_net_wallet = refs.iter().any(|r| r == "IMP-net-wallet" || NET_WALLET_PIN.is_match(r) || r.starts_with("COD-net-wallet-"))
@@ -2278,9 +2296,89 @@ pub fn unique_pin_ids(pins: &[String]) -> Vec<String> {
     pins.iter().collect::<IndexSet<_>>().into_iter().cloned().collect()
 }
 
+#[derive(Default)]
+struct PinBaselineMap {
+    /// `(baseline, key) -> canonical pin ID` for every baseline pin in `repo.pins`.
+    by_baseline_key: FxHashMap<(String, String), String>,
+    /// Numbered baselines that actually define at least one pin in `repo.pins`.
+    known_baselines: FxHashSet<String>,
+    /// `pin_id -> (baseline, key)` from pin front matter or parsed ID.
+    meta_by_id: FxHashMap<String, (String, String)>,
+}
+
+fn parse_pin_id(id: &str) -> Option<(&str, &str)> {
+    static PIN_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^PIN-(R[0-9]+|EXT)-([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)$").unwrap());
+    let m = PIN_ID.captures(id)?;
+    Some((m.get(1)?.as_str(), m.get(2)?.as_str()))
+}
+
+fn baseline_num(b: &str) -> Option<u32> {
+    b.strip_prefix('R')?.parse::<u32>().ok()
+}
+
+fn pin_baseline_map(repo: &RepoContent) -> Arc<PinBaselineMap> {
+    repo.memo.get(|| {
+        let mut by_baseline_key: FxHashMap<(String, String), String> = FxHashMap::default();
+        let mut known_baselines: FxHashSet<String> = FxHashSet::default();
+        let mut meta_by_id: FxHashMap<String, (String, String)> = FxHashMap::default();
+        for p in &repo.pins {
+            let id = p.id();
+            let parsed = parse_pin_id(id);
+            let bl = p.str("baseline").or_else(|| parsed.map(|(b, _)| b));
+            let key = p.str("key").or_else(|| parsed.map(|(_, k)| k));
+            if let (Some(bl), Some(key)) = (bl, key) {
+                meta_by_id.insert(id.to_owned(), (bl.to_owned(), key.to_owned()));
+                known_baselines.insert(bl.to_owned());
+                by_baseline_key.entry((bl.to_owned(), key.to_owned())).or_insert_with(|| id.to_owned());
+            }
+        }
+        PinBaselineMap { by_baseline_key, known_baselines, meta_by_id }
+    })
+}
+
+/// Normalize pin IDs for a task targeting `baseline` (#183271, #164867, #186045, #173005):
+/// - Preserves additive `PIN-EXT-*` external campaign pins unchanged.
+/// - Preserves pins already belonging to `baseline` (or newer baselines) unchanged.
+/// - Remaps older numbered-baseline pins `PIN-R<old>-<key>` (`old < target`) to `PIN-<baseline>-<key>` when that
+///   active-baseline pin exists in `repo.pins`.
+/// - Drops unmappable older-baseline pins rather than emitting invalid `pin.baseline-mismatch` citations.
+/// - When `repo.pins` defines no pins for `baseline` at all, leaves pins unchanged (deduplicated).
+/// - Preserves deduplication and stable first-seen order.
+pub fn normalize_pins_for_baseline(repo: &RepoContent, baseline: &str, pins: &[String]) -> Vec<String> {
+    if pins.is_empty() || baseline.is_empty() {
+        return unique_pin_ids(pins);
+    }
+    let Some(target_num) = baseline_num(baseline) else {
+        return unique_pin_ids(pins);
+    };
+    let map = pin_baseline_map(repo);
+    if !map.known_baselines.contains(baseline) {
+        return unique_pin_ids(pins);
+    }
+    let mut out = Vec::with_capacity(pins.len());
+    for pin in pins {
+        let meta = map
+            .meta_by_id
+            .get(pin)
+            .map(|(b, k)| (b.as_str(), k.as_str()))
+            .or_else(|| parse_pin_id(pin));
+        match meta {
+            Some(("EXT", _)) => out.push(pin.clone()),
+            Some((bl, _)) if bl == baseline => out.push(pin.clone()),
+            Some((bl, key)) if baseline_num(bl).is_some_and(|n| n < target_num) => {
+                if let Some(remapped) = map.by_baseline_key.get(&(baseline.to_owned(), key.to_owned())) {
+                    out.push(remapped.clone());
+                }
+            }
+            _ => out.push(pin.clone()),
+        }
+    }
+    unique_pin_ids(&out)
+}
+
 /// The pin IDs a record cites in its `pins` front matter, deduplicated.
 fn pin_ids_of(r: &RecordFile) -> Vec<String> {
-    let pins: Vec<String> = r.get("pins").and_then(Value::as_array).into_iter().flatten().filter_map(|p| p.get("pin")?.as_str().map(str::to_owned)).collect();
+    let pins: Vec<String> = r.get("pins").and_then(Json::as_array).into_iter().flatten().filter_map(|p| p.get("pin")?.as_str().map(str::to_owned)).collect();
     unique_pin_ids(&pins)
 }
 
@@ -2290,8 +2388,8 @@ fn index_target_record_pins(by_id: &mut FxHashMap<String, Vec<String>>, wanted: 
     }
 }
 
-/// The first record for each wanted ID in repo scan order: baseline pins, nodes, findings, then the other records.
-/// One pass over the corpus serves every follow-up task in an import.
+/// The first record for each wanted ID in repo scan order: baseline pins, nodes, findings, then the other records,
+/// normalized to `repo.baseline_current`. One pass over the corpus serves every follow-up task in an import.
 fn target_pin_index(repo: &RepoContent, wanted: &HashSet<&str>) -> FxHashMap<String, Vec<String>> {
     let mut by_id: FxHashMap<String, Vec<String>> = FxHashMap::default();
     if wanted.is_empty() {
@@ -2311,18 +2409,21 @@ fn target_pin_index(repo: &RepoContent, wanted: &HashSet<&str>) -> FxHashMap<Str
     for r in repo.graveyard.iter().chain(&repo.leads).chain(&repo.tasks).chain(&repo.reviews).chain(&repo.decisions).chain(&repo.coverage) {
         index_target_record_pins(&mut by_id, wanted, r);
     }
+    for pins in by_id.values_mut() {
+        *pins = normalize_pins_for_baseline(repo, &repo.baseline_current, pins);
+    }
     by_id
 }
 
-/// Pin IDs cited by one task's targets from the shared index, deduplicated in target order.
-fn target_pin_ids(index: &FxHashMap<String, Vec<String>>, targets: &[String]) -> Vec<String> {
+/// Pin IDs cited by one task's targets from the shared index, normalized to `baseline` and deduplicated in target order.
+fn target_pin_ids(repo: &RepoContent, index: &FxHashMap<String, Vec<String>>, baseline: &str, targets: &[impl AsRef<str>]) -> Vec<String> {
     let mut pins = vec![];
     for t in targets {
-        if let Some(found) = index.get(t) {
+        if let Some(found) = index.get(t.as_ref()) {
             pins.extend(found.iter().cloned());
         }
     }
-    unique_pin_ids(&pins)
+    normalize_pins_for_baseline(repo, baseline, &pins)
 }
 
 /// The synthetic review kinds whose subject is a graph node, a deliverable or a graveyard record (round 1, subject = its ID).
@@ -2343,13 +2444,13 @@ fn counted(reviews: &[CountedReview]) -> Vec<(i64, Option<String>)> {
 }
 
 fn without_keys(r: &RecordFile, keys: &[&str]) -> RecordFile {
-    let mut out = r.clone();
-    if let Some(o) = out.data.as_object_mut() {
+    let mut data = r.data.to_value();
+    if let Some(o) = data.as_object_mut() {
         for k in keys {
             o.shift_remove(*k);
         }
     }
-    out
+    RecordFile { path: r.path.clone(), data: data.into(), body: r.body.clone() }
 }
 
 fn merge_desired_match(slot: &mut Option<i64>, candidate: Option<i64>) {
@@ -2436,7 +2537,7 @@ impl ReviewHistoryIndex {
     }
 
     fn record(&mut self, ctx: &Ctx, review: &RecordFile, authors: &[i64], subject: &str) -> Res {
-        let Some(reviewer) = review.get("authors").and_then(|a| a.get(0)).and_then(Value::as_i64) else { return Ok(()) };
+        let Some(reviewer) = review.get("authors").and_then(|a| a.get(0)).and_then(Json::as_i64) else { return Ok(()) };
         let at = review.str("created").unwrap_or("");
         for &author in authors.iter().filter(|a| **a != reviewer) {
             if self.0.get(subject).is_some_and(|rows| rows.contains_key(&(reviewer, author))) {
@@ -2748,8 +2849,40 @@ fn synthesize(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64> {
             }
         }
     }
-    let f = synthesize_follow_ups(ctx, repo, by)?;
+    let f = synthesize_follow_ups(ctx, repo, Some(by))?;
+    repair_open_synthetic_pins(ctx, repo, by)?;
     Ok(n + f)
+}
+
+/// Repair any remaining open synthetic tasks (e.g., `ASK-*#question`, `IMN-*#focus`, `<area>#sourcing`) whose
+/// stored `pins` still cite an older numbered baseline than their own `baseline` (#183271, #164867, #186045, #173005).
+fn repair_open_synthetic_pins(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res {
+    let rows = ctx.db.all::<(String, String, String)>(
+        "SELECT id, baseline, pins FROM tasks WHERE synthetic = 1 AND base_state = 'open' AND pins LIKE '%PIN-R%' ORDER BY id",
+        [],
+    )?;
+    for (id, baseline, raw_pins) in rows {
+        if baseline.is_empty() {
+            continue;
+        }
+        let existing = strings(Some(&parse_json(Some(&raw_pins))));
+        let normalized = normalize_pins_for_baseline(repo, &baseline, &existing);
+        if normalized != existing {
+            let next_pins = json_text(&normalized);
+            ctx.db.run("UPDATE tasks SET pins = ? WHERE id = ?", params![&next_pins, &id])?;
+            append_audit(ctx, AuditInput {
+                at: ctx.now_iso(), actor: by.actor.into(), op: "task.rebaseline", object: id,
+                prior_state: Some("open".into()), new_state: Some("open".into()), request_id: by.request_id.into(),
+                reason: Some("normalized synthetic pins to task baseline".into()),
+                data: json!({
+                    "baseline": baseline,
+                    "pins": normalized,
+                    "prior": { "baseline": baseline, "pins": existing },
+                }),
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Retire the open `finding-review` and escalation tasks of a finding whose round is before `current` (issue 1563).
@@ -2825,35 +2958,55 @@ struct FollowUpMeta<'a> {
     pins: Vec<String>,
 }
 
-/// `auto_task_follow_ups` over borrowed leads: same selection, without cloning every selected lead.
-fn selected_follow_ups<'a>(leads: &'a [DerivedLead], p: &FollowUpPolicy, bypass_daily_cap: &HashSet<String>, exclude: &HashSet<String>) -> Vec<&'a DerivedLead> {
+/// The last selection of one content, with all that decided it.
+#[derive(Default)]
+struct LastSelection(parking_lot::Mutex<Option<Arc<Selection>>>);
+
+struct Selection {
+    policy: FollowUpPolicy,
+    bypass_daily_cap: HashSet<String>,
+    exclude: HashSet<String>,
+    places: Vec<usize>,
+}
+
+/// `auto_task_follow_ups_in_repo` over `leads`, which are `follow_up_leads(repo)`: same selection with `PreparedSimilarity` dedup against
+/// earlier proposed follow-ups and merged findings/graveyard/tasks on overlapping targets (#150029).
+fn selected_follow_ups<'a>(
+    leads: &'a [DerivedLead],
+    repo: &RepoContent,
+    p: &FollowUpPolicy,
+    bypass_daily_cap: HashSet<String>,
+    exclude: HashSet<String>,
+) -> Vec<&'a DerivedLead> {
     if !p.auto_task {
         return Vec::new();
     }
-    let mut seen = HashSet::new();
-    let mut per_day: HashMap<(Option<i64>, String), i64> = HashMap::new();
-    let mut out = Vec::new();
-    for d in leads.iter().filter(|d| d.state == "proposed" && !exclude.contains(&d.id)) {
-        let key = Some(normalise_text(&d.question)).filter(|k| !k.is_empty()).unwrap_or_else(|| normalise_text(&d.title));
-        if key.is_empty() || !seen.insert(key) {
-            continue;
+    let last = repo.memo.get(LastSelection::default);
+    let kept = last.0.lock().clone();
+    let selection = match kept.filter(|k| k.policy == *p && k.bypass_daily_cap == bypass_daily_cap && k.exclude == exclude) {
+        Some(same) => same,
+        None => {
+            let places = select_prepared(leads, &prepared_selection(repo, p), p, &bypass_daily_cap, &exclude);
+            let new = Arc::new(Selection { policy: *p, bypass_daily_cap, exclude, places });
+            *last.0.lock() = Some(new.clone());
+            new
         }
-        if !bypass_daily_cap.contains(&d.id) {
-            let n = per_day.entry((d.credited.first().copied(), js::slice(&d.created, 0, 10).into_owned())).or_default();
-            if *n as f64 >= p.auto_tasks_per_person_per_day {
-                continue;
-            }
-            *n += 1;
-        }
-        out.push(d);
-    }
-    out
+    };
+    selection.places.iter().map(|&i| &leads[i]).collect()
+}
+
+/// Before `ImportStep::Synthesize` takes the writer: selects the follow-ups that become tasks, on a reader. That was 5 of the 7 seconds
+/// for which the step kept every other write waiting. The step reads what decides the selection again and uses this one only
+/// when that is still the same.
+pub fn plan_follow_ups(ctx: &Ctx, repo: &RepoContent) -> Res {
+    synthesize_follow_ups(ctx, repo, None).map(drop)
 }
 
 /// ADR 0033: every open follow-up (proposed, not promoted, deduped, rate-limited by `auto_task_follow_ups`) becomes a
 /// synthetic lead-research task whose subject is the derived lead ID. `subject_authors` holds the askers, who cannot
 /// claim it (`independence:own-question` in eligible_for). Promoted or vanished follow-ups close their open task.
-fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64> {
+/// Without `by` it writes nothing and only selects, which `selected_follow_ups` keeps.
+fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: Option<&Change>) -> Res<i64> {
     let pol = follow_up_policy(&ctx.policy);
     let derived = follow_up_leads(repo);
     let all = &derived.0;
@@ -2892,6 +3045,40 @@ fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64>
     }
     let mut campaign_counts: FxHashMap<String, i64> =
         ctx.db.all::<(String, i64)>("SELECT campaign, COUNT(*) AS n FROM tasks WHERE campaign IS NOT NULL GROUP BY campaign", [])?.into_iter().collect();
+    let target_pins = &prepared.target_pins;
+
+    let mut metas: FxHashMap<&str, FollowUpMeta> = FxHashMap::default();
+    let (mut exclude, mut bypass_daily_cap) = (HashSet::new(), HashSet::new());
+    for d in all {
+        let parent = task_of(&d.source).and_then(|t| parents.get(&t));
+        let campaign = parent.and_then(|p| p.campaign.as_deref()).filter(|c| !c.is_empty()).and_then(|c| campaigns.get(c).copied());
+        let enabled = campaign.is_some_and(|c| js::truthy(fan_out(c, "enabled").as_ref()));
+        let parent_depth = parent.map_or(0, |p| p.follow_up_depth);
+        let max_depth = parent.and_then(|p| p.max_follow_up_depth).or_else(|| campaign.filter(|_| enabled).and_then(|c| whole(fan_out(c, "max_depth"))));
+        // Depth cap reached (e.g. depth 1 of max_depth 1): terminal deliverables never spawn further follow-up tasks.
+        if (campaign.is_some() && !enabled)
+            || max_depth.is_some_and(|m| parent_depth >= m)
+            || crate::checker::finding_scope::is_qt_gui_out_of_scope_text(&d.title)
+            || crate::checker::finding_scope::is_qt_gui_out_of_scope_text(&d.question)
+        {
+            exclude.insert(d.id.to_string());
+            continue;
+        }
+        if campaign.is_some_and(|c| js::truthy(fan_out(c, "bypass_daily_asker_cap").as_ref())) {
+            bypass_daily_cap.insert(d.id.to_string());
+        }
+        let parent_pins = parent.map(|p| unique_pin_ids(&strings(Some(&parse_json(Some(&p.pins)))))).unwrap_or_default();
+        let inherited_pins = if parent_pins.is_empty() { origins.get(d.source.as_str()).map(|o| o.pins.clone()).unwrap_or_default() } else { parent_pins };
+        // Target pins name the source under review; inherited parent pins stay as context after them,
+        // normalized to `repo.baseline_current` (#183271, #164867, #186045, #173005).
+        let mut pins = target_pin_ids(repo, target_pins, &repo.baseline_current, &d.targets);
+        pins.extend(inherited_pins);
+        let pins = normalize_pins_for_baseline(repo, &repo.baseline_current, &pins);
+        metas.insert(&d.id, FollowUpMeta { campaign, parent, child_depth: parent_depth + 1, max_depth, pins });
+    }
+
+    let selected = selected_follow_ups(all, repo, &pol, bypass_daily_cap, exclude);
+    let Some(by) = by else { return Ok(0) };
     let like = format!("{FOLLOW_UP_SUBJECT_PREFIX}%");
     let mut upper_bytes = FOLLOW_UP_SUBJECT_PREFIX.as_bytes().to_vec();
     if let Some(last) = upper_bytes.last_mut() {
@@ -2912,41 +3099,14 @@ fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64>
         },
     })).collect();
 
-    let target_pins = &prepared.target_pins;
-
-    let mut metas: FxHashMap<&str, FollowUpMeta> = FxHashMap::default();
-    let (mut exclude, mut bypass_daily_cap) = (HashSet::new(), HashSet::new());
-    for d in all {
-        let parent = task_of(&d.source).and_then(|t| parents.get(&t));
-        let campaign = parent.and_then(|p| p.campaign.as_deref()).filter(|c| !c.is_empty()).and_then(|c| campaigns.get(c).copied());
-        let enabled = campaign.is_some_and(|c| js::truthy(fan_out(c, "enabled").as_ref()));
-        let parent_depth = parent.map_or(0, |p| p.follow_up_depth);
-        let max_depth = parent.and_then(|p| p.max_follow_up_depth).or_else(|| campaign.filter(|_| enabled).and_then(|c| whole(fan_out(c, "max_depth"))));
-        // Depth cap reached (e.g. depth 1 of max_depth 1): terminal deliverables never spawn further follow-up tasks.
-        if (campaign.is_some() && !enabled) || max_depth.is_some_and(|m| parent_depth >= m) {
-            exclude.insert(d.id.clone());
-            continue;
-        }
-        if campaign.is_some_and(|c| js::truthy(fan_out(c, "bypass_daily_asker_cap").as_ref())) {
-            bypass_daily_cap.insert(d.id.clone());
-        }
-        let parent_pins = parent.map(|p| unique_pin_ids(&strings(Some(&parse_json(Some(&p.pins)))))).unwrap_or_default();
-        let inherited_pins = if parent_pins.is_empty() { origins.get(d.source.as_str()).map(|o| o.pins.clone()).unwrap_or_default() } else { parent_pins };
-        // Target pins name the source under review; inherited parent pins stay as context after them.
-        let mut pins = target_pin_ids(target_pins, &d.targets);
-        pins.extend(inherited_pins);
-        let pins = unique_pin_ids(&pins);
-        metas.insert(&d.id, FollowUpMeta { campaign, parent, child_depth: parent_depth + 1, max_depth, pins });
-    }
-
     let mut keep: FxHashSet<&str> = FxHashSet::default();
     let mut n = 0;
-    for d in selected_follow_ups(all, &pol, &bypass_daily_cap, &exclude) {
+    for d in selected {
         // Every lead that is not excluded has an entry.
         let meta = &metas[d.id.as_str()];
         let camp = meta.campaign;
         let camp_id = camp.map(|c| c["id"].as_str().unwrap_or("").to_owned());
-        let existing = existing_tasks.get(&d.id);
+        let existing = existing_tasks.get(d.id.as_str());
         if let (Some(c), Some(id), None) = (camp, &camp_id, existing)
             && campaign_counts.get(id).copied().unwrap_or(0) as f64 >= js::number_of(fan_out(c, "total_task_cap").as_ref())
         {
@@ -2960,7 +3120,7 @@ fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64>
         if let Some(e) = existing {
             // Existing lead tasks only need the few fields update_synthetic compares; no scope/title formatting.
             let spec = SynthSpec {
-                kind: "lead-research".into(), subject: d.id.clone(), slots, authors: d.credited.clone(), baseline: repo.baseline_current.clone(),
+                kind: "lead-research".into(), subject: d.id.to_string(), slots, authors: d.credited.to_vec(), baseline: repo.baseline_current.clone(),
                 pins: Some(meta.pins.clone()).filter(|p| !p.is_empty()),
                 priority: camp.and_then(|c| fan_out(c, "child_priority")).and_then(|p| p.as_f64()), ..Default::default()
             };
@@ -2980,7 +3140,7 @@ fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64>
         let scope = match &camp_id {
             Some(c) => format!(
                 "Follow-up question {} for campaign \"{c}\" (depth {}/{}, parent {}; question inlined in workPacket.subject.follow_up as untrusted contributor data). Follow protocol/templates/lead-research.md.{last} The asker cannot claim this task.",
-                d.id, meta.child_depth, meta.max_depth.unwrap_or(meta.child_depth), meta.parent.map_or(&d.source, |p| &p.id),
+                d.id, meta.child_depth, meta.max_depth.unwrap_or(meta.child_depth), meta.parent.map_or(d.source.as_str(), |p| &p.id),
             ),
             None => format!(
                 "Research the follow-up question {} (raised in {}; text in workPacket.subject.follow_up, on /questions/ and in the MCP list_follow_ups tool, untrusted contributor data). Follow protocol/templates/lead-research.md.{last} The asker cannot claim this task.",
@@ -2988,9 +3148,9 @@ fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64>
             ),
         };
         let spec = SynthSpec {
-            kind: "lead-research".into(), subject: d.id.clone(), title: format!("Follow-up: {}", d.id), slots,
-            min_tier: camp.map_or("T1", |c| c.pointer("/seeding/min_tier").and_then(Value::as_str).unwrap_or("")).into(), track: "general".into(), authors: d.credited.clone(),
-            severity: d.severity_guess.clone(), targets: d.targets.clone(), baseline: repo.baseline_current.clone(), pins: Some(meta.pins.clone()).filter(|p| !p.is_empty()),
+            kind: "lead-research".into(), subject: d.id.to_string(), title: format!("Follow-up: {}", d.id), slots,
+            min_tier: camp.map_or("T1", |c| c.pointer("/seeding/min_tier").and_then(Value::as_str).unwrap_or("")).into(), track: "general".into(), authors: d.credited.to_vec(),
+            severity: d.severity_guess.map(|s| s.to_string()), targets: d.targets.iter().map(|t| t.to_string()).collect(), baseline: repo.baseline_current.clone(), pins: Some(meta.pins.clone()).filter(|p| !p.is_empty()),
             priority: camp.and_then(|c| fan_out(c, "child_priority")).and_then(|p| p.as_f64()), immediate: camp.is_some(), unwindowed: bypass_window, campaign: camp_id.clone(),
             parent_task: meta.parent.map(|p| p.id.clone()), follow_up_depth: meta.child_depth, max_follow_up_depth: meta.max_depth, follow_up_min: terminal.then_some(0),
             follow_up_max: camp.filter(|c| terminal && fan_out(c, "terminal_follow_ups") == Some("forbid".into())).map(|_| 0), scope: Some(scope),
@@ -3157,7 +3317,7 @@ pub const DIGEST_IMPORTED: &str = "task.digest-imported";
 
 /// Identity of a published digest from its front matter. Lean checkouts may not hold the body.
 pub fn digest_fingerprint(node: &RecordFile) -> String {
-    record_content_sha256(&RecordFile { path: node.path.clone(), data: node.data.clone(), body: String::new() })
+    record_content_sha256(&RecordFile { path: node.path.clone(), data: node.data.clone(), body: Default::default() })
 }
 
 /// Whether the digest on `main` includes this merged task's work. A refresh often keeps the task and lease of the
@@ -3267,15 +3427,14 @@ fn settle_answered_tasks(ctx: &Ctx, by: &Change) -> Res {
     // and exact question text (operators, punctuation and case preserved). Deliverables of one kind never retire tasks of
     // another kind, and record prose or title similarity is never evidence here.
     let mut index: FxHashMap<&str, DuplicateIndex> = strict.iter().map(|k| (k.as_str(), DuplicateIndex::new(&ctx.policy))).collect();
-    let follow_up = ctx.repo.as_deref().map(follow_up_texts);
     for t in tasks.iter().filter(|t| answered.contains(&t.id) && !lean_is_sourcing(t) && !lean_is_focus_symposium(t)) {
         if let Some(idx) = index.get_mut(t.kind.as_str()) {
             if let Some(key) = task_key_for(t, prepared_files) {
                 idx.add_prepared(&t.id, key);
             } else {
-                let texts = answerable_texts_for_index(ctx, t, follow_up.as_deref())?;
+                let texts = answerable_texts_for_index(ctx, t)?;
                 let scope = question_scope_key(&t.baseline, &t.targets);
-                idx.add_texts(&t.id, texts.as_slice(), &scope);
+                idx.add_texts(&t.id, &texts, &scope);
             }
         }
     }
@@ -3288,9 +3447,9 @@ fn settle_answered_tasks(ctx: &Ctx, by: &Change) -> Res {
                 let hit = if let Some(key) = task_key_for(t, prepared_files) {
                     idx.find_prepared(key, Some(&t.id)).is_some()
                 } else {
-                    let texts = answerable_texts_for_index(ctx, t, follow_up.as_deref())?;
+                    let texts = answerable_texts_for_index(ctx, t)?;
                     let scope = question_scope_key(&t.baseline, &t.targets);
-                    idx.find_texts(texts.as_slice(), &scope, Some(&t.id)).is_some()
+                    idx.find_texts(&texts, &scope, Some(&t.id)).is_some()
                 };
                 if !hit {
                     settle_answered(ctx, &t.id, by.request_id, by.actor, Some(None))?;
@@ -3304,9 +3463,9 @@ fn settle_answered_tasks(ctx: &Ctx, by: &Change) -> Res {
         let hit = if let Some(key) = task_key_for(t, prepared_files) {
             idx.find_prepared(key, Some(&t.id)).map(str::to_owned)
         } else {
-            let texts = answerable_texts_for_index(ctx, t, follow_up.as_deref())?;
+            let texts = answerable_texts_for_index(ctx, t)?;
             let scope = question_scope_key(&t.baseline, &t.targets);
-            idx.find_texts(texts.as_slice(), &scope, Some(&t.id)).map(str::to_owned)
+            idx.find_texts(&texts, &scope, Some(&t.id)).map(str::to_owned)
         };
         if let Some(hit) = hit {
             by.state(ctx, &t.id, "open", "done", ANSWERED_RETIRED, json!({ "rule": DUPLICATE_ANSWERED, "matched_id": hit }))?;

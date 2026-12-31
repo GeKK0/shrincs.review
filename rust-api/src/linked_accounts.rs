@@ -1,11 +1,11 @@
 //! Linked accounts (REQ-593 rings/clusters, REQ-596 independence violations, REQ-204 conflicts register). One source for
 //! settlement (a linked reviewer's own review payout is withheld) and derivation (a linked reviewer's review does not
 //! count toward quorum, `DeriveContext.notCounted`).
+use crate::checker::packed_json::Json;
 use crate::{
     checker::{derive::ById, governance::second_account_target, model::{Records, RepoContent}},
     context::Ctx, controls::clusters, util::Res,
 };
-use serde_json::Value;
 use std::{cell::RefCell, collections::{HashMap, HashSet}, rc::Rc, sync::Arc};
 
 /// Directed (a, b) links plus symmetric cluster / second-account equivalence classes.
@@ -94,7 +94,7 @@ pub fn linked_accounts(ctx: &Ctx, repo: Option<&RepoContent>) -> Res<LinkedAccou
         // so renaming a GitHub account to a maintainer's or contributor's login can never overwrite their ID.
         let mut authoritative: HashMap<String, Vec<i64>> = HashMap::new();
         for p in repo.iter().flat_map(|r| &r.people) {
-            if let (Some(id), Some(login)) = (p.get("id").and_then(Value::as_i64), p.str("login")) {
+            if let (Some(id), Some(login)) = (p.get("id").and_then(Json::as_i64), p.str("login")) {
                 push_unique(&mut authoritative, login, id);
             }
         }

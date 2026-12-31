@@ -70,12 +70,17 @@ hoarding:
   cooldown_release_reasons: [cannot-assess, time-exhausted, other]
 premise_flag_releases: 3
 attention_block_hours: 24
-# Stuck leases (session 21). Progress = a note that does not say blocked/waiting, or a linked submission (heartbeats
-# alone are not progress). A note says blocked/waiting only when its type is in `blocked_note_types` and its text
-# matches `blocked_note_pattern` (issue 356: a progress note "no longer blocked" is progress). A lease is stuck from
-# its last blocked/waiting note, or from `no_progress_minutes` after its last progress (issue time if none). It shows
-# on /me/attention `attention_after_minutes` into being stuck and the sweep releases it (reason no-progress, notes
-# kept, slot freed) `release_after_minutes` into being stuck.
+# Stuck leases (session 21; anti-squatting rules #61385). Progress = a substantive note or an open/merged linked
+# submission (heartbeats alone are not progress). A note immediately marks the lease blocked/waiting (90 m limit) only
+# when its type is in `blocked_note_types` and its text matches `blocked_note_pattern` (issue 356: a progress note
+# "no longer blocked" is progress). To prevent lease squatting (#61385), consecutive `progress` notes with identical
+# normalized text and consecutive `progress` notes that both match `blocked_note_pattern` (without unblocked wording
+# such as "no longer blocked" / "not waiting") do not advance the no-progress clock; POST /leases/:id/notes warns
+# (`resets_no_progress: false`) whenever a progress note does not reset the timer. A lease is stuck from its last
+# blocked/waiting note, or from `no_progress_minutes` after its last progress (issue time if none). It shows on
+# /me/attention `attention_after_minutes` into being stuck and the sweep releases it (reason no-progress, notes kept,
+# slot freed) `release_after_minutes` into being stuck. A `no-progress` sweep release receives the same `grace_minutes`
+# (60 m) PR-linking grace window as an expired lease.
 stuck:
   no_progress_minutes: 60
   attention_after_minutes: 30

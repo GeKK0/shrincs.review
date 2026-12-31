@@ -27,7 +27,7 @@ bip_window: "aba7b302fbd97059a52f06c3feb2acde9d3f56e0"
 adapter: null
 constant_time_claim: false
 date_pinned: "2026-12-14"
-changed_since_previous: "New secondary key in R3, succeeding `PIN-R2-bip` (`4a01ad5`) on `SHRINCS/shrincs-bip` after `PIN-R4-bip` became the BIP submission (`SHRINCS/bips` `7bfbd44`). Moved 7 commits ahead (`4a01ad5..aba7b30`, merged 2026-12-11..13): `SHRINCS.md` +2/−2 ('hash invocations' → 'SHA256 compressions'), `docs/state.md` +5/−4 (fresh-address state-reuse wording, commit state before computing), and `tools/pre-commit` +12/−18."
+changed_since_previous: "New secondary key in R3, succeeding `PIN-R2-bip` (`4a01ad5`) on `SHRINCS/shrincs-bip` after `PIN-R4-bip` became the BIP submission (`SHRINCS/bips` `7bfbd44`). Moved 7 commits ahead (`4a01ad5..aba7b30`, merged 2026-12-11..13): `SHRINCS.md` +2/−2 (L382 'hash invocations' → 'SHA256 compressions'; L2992 normative rule 'before returning' → 'before computing' an FXMSS signature, resolving FND-005955 here while `PIN-R4-bip` L2992 still says 'before returning'), `docs/state.md` +5/−4 (L47 'available' → 'configured' storage media; L181–184 fresh-address state-reuse wording), and `tools/pre-commit` +12/−18."
 links:
   - type: "supersedes"
     target: "PIN-R2-bip"
@@ -84,4 +84,4 @@ Nothing from this repository is copied into shrincs.review (link-and-pin, C17, R
 
 ## Changed since R3
 
-Succeeds `PIN-R2-bip` (`4a01ad55578d83931ffa4b29f6a8931691725a12`) as a secondary drafting-repo pin now that `PIN-R4-bip` points at the BIP submission (`SHRINCS/bips` `7bfbd44`). Moved 7 commits ahead (`0870b893a94a` through `aba7b302fbd9`, merged 2026-12-11..13): `SHRINCS.md` (+2/−2, "hash invocations" → "SHA256 compressions"), `docs/state.md` (+5/−4, state-reuse wording under fresh addresses and committing state before computing rather than returning), and `tools/pre-commit` (+12/−18).
+Succeeds `PIN-R2-bip` (`4a01ad55578d83931ffa4b29f6a8931691725a12`) as a secondary drafting-repo pin now that `PIN-R4-bip` points at the BIP submission (`SHRINCS/bips` `7bfbd44`). Moved 7 commits ahead (`0870b893a94a` through `aba7b302fbd9`, merged 2026-12-11..13): `SHRINCS.md` (+2/−2: L382 "hash invocations" → "SHA256 compressions", and L2992 changing the normative rule from incrementing the state counter "_before_ returning an FXMSS signature to the caller" to "_before_ computing an FXMSS signature"—so accepted finding `FND-005955` is resolved in `PIN-R4-bip-src` while still applying to `PIN-R4-bip` `bip-XXXX.md` L2992), `docs/state.md` (+5/−4: L47 "all available storage media" → "all configured storage media", and L181–184 state-reuse wording under fresh addresses), and `tools/pre-commit` (+12/−18).

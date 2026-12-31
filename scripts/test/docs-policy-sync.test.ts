@@ -4,7 +4,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
-import { ORG_ONLY_TICK } from "../../checker/src/pr.ts";
+import { GRAVEYARD_REASONS } from "../../checker/src/model.ts";
+import { ORG_ONLY_TICK, parseBranch } from "../../checker/src/pr.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const read = (f: string) => readFileSync(join(ROOT, f), "utf8");
@@ -99,6 +100,41 @@ describe("AGENTS.md policy alignment", () => {
     expect(sec).toContain("Review work is against R4");
     expect(sec).not.toContain("Review work is against R3");
   });
+
+  it("§1.2 and §2.7 cite active baseline pins from baseline/CURRENT rather than stale R1/R3 active pins (#148630)", () => {
+    const current = read("baseline/CURRENT").trim();
+    expect(current).toBe("R4");
+
+    const sec12 = agents.slice(
+      agents.indexOf("### 1.2 The active baseline"),
+      agents.indexOf("### 1.3 MCP servers"),
+    );
+    expect(sec12).toContain(`PIN-${current}-net-node`);
+    expect(sec12).toContain(`PIN-${current}-bip`);
+    expect(sec12).toContain(`PIN-${current}-bip-src`);
+    expect(sec12).not.toContain("though findings still cite `PIN-R3-net-node`");
+    expect(sec12).not.toContain("`PIN-R3-bip` render");
+    expect(sec12).not.toContain("`PIN-R3-bip-src`");
+    expect(sec12).not.toContain("at `PIN-R3-bip`");
+
+    const sec27 = agents.slice(
+      agents.indexOf("### 2.7 SHRINCS statefulness and signature sizes"),
+      agents.indexOf("### 2.8 Descriptors and wallets"),
+    );
+    expect(sec27).toContain(`PIN-${current}-bip`);
+    expect(sec27).toContain(`PIN-${current}-bip-src`);
+    expect(sec27).toContain(`PIN-${current}-net-node`);
+    expect(sec27).not.toContain("PIN-R1-bip");
+    expect(sec27).not.toContain("PIN-R1-net-node");
+    expect(sec27).not.toContain("PIN-R3-bip");
+
+    const sec72 = agents.slice(
+      agents.indexOf("### 7.2 How to reproduce a finding"),
+      agents.indexOf("## 8. The SHRINCS BIP"),
+    );
+    expect(sec72).toContain(`PIN-${current}-net-node`);
+    expect(sec72).not.toContain("PIN-R1-net-node");
+  });
 });
 
 describe("protocol/templates and PR template alignment", () => {
@@ -188,6 +224,20 @@ describe("protocol/templates and PR template alignment", () => {
     }
     expect(contractCount).toBe(12);
   });
+
+  it("lead-research.md and generate-templates.ts list reason_code, all GRAVEYARD_REASONS, and GRV reservation before validate_draft (#189197, #191500)", () => {
+    for (const file of ["protocol/templates/lead-research.md", "scripts/seed/generate-templates.ts"]) {
+      const content = read(file);
+      expect(content, file).toContain("reason_code");
+      for (const reason of GRAVEYARD_REASONS) {
+        expect(content, `${file}: missing ${reason}`).toContain(reason);
+      }
+      expect(content, file).toContain("POST /api/v1/ids/reserve");
+      expect(content, file).toContain("validate_draft");
+      expect(content, file).toContain("GRV-[0-9]+");
+      expect(content, file).toMatch(/POST \/api\/v1\/ids\/reserve[\s\S]*validate_draft/);
+    }
+  });
 });
 
 describe("guardrails page held-tasks wording", () => {
@@ -202,11 +252,89 @@ describe("guardrails page held-tasks wording", () => {
 });
 
 describe("ADR 0041 migration version", () => {
-  it("cites migration v15 for tasks.backlog", () => {
+  it("cites migration v15 for tasks.backlog and qualifies backlog-claim refusal for allow_backlog_claim (#146372)", () => {
     const adr = read("docs/adr/0041-active-task-window.md");
     expect(adr).toContain("migration v15");
     expect(adr).toContain("migration is v15");
     expect(adr).not.toContain("migration v14");
     expect(adr).not.toContain("migration is v14");
+    expect(adr).toContain("Amended by: dispatch-13 (2026-12-15)");
+    expect(adr).toContain("allow_backlog_claim");
+    expect(adr).toContain("claim-by-id");
+
+    const dispatch = read("policy/dispatch.yaml");
+    const activeWindowComment = dispatch.slice(
+      dispatch.indexOf("# The active task window"),
+      dispatch.indexOf("active_window:"),
+    );
+    expect(activeWindowComment).toContain("allow_backlog_claim");
+    expect(activeWindowComment).toContain("claim-by-id");
+    expect(activeWindowComment).toContain("only when `allow_backlog_claim` is `false`");
+  });
+});
+
+describe("protocol version sync in unsigned docs (#150104, #189978)", () => {
+  it("CONTRIBUTING.md Subagents YAML example and docs/VERIFY.md match protocol/protocol.txt Version", () => {
+    const protocol = read("protocol/protocol.txt");
+    const versionMatch = /^Version:\s+(\S+)/m.exec(protocol);
+    expect(versionMatch).not.toBeNull();
+    const version = versionMatch![1];
+
+    const contributing = read("CONTRIBUTING.md");
+    const subagentsSection = contributing.slice(
+      contributing.indexOf("**Subagents"),
+      contributing.indexOf("**Undisclosed vendor models"),
+    );
+    expect(subagentsSection).toContain(`protocol_version: "${version}"`);
+
+    const verify = read("docs/VERIFY.md");
+    expect(verify).toContain(`currently \`${version}\``);
+    expect(verify).toContain(`protocol-v${version}`);
+    expect(verify).toContain("protocol/allowed_signers");
+  });
+});
+
+describe("baseline/THIRD_PARTY.md attribution pointer (#191851, #218565)", () => {
+  it("points directly to the local Template A through D sections rather than broken docs/02 §3.3", () => {
+    const thirdParty = read("baseline/THIRD_PARTY.md");
+    const current = read("baseline/CURRENT").trim();
+    expect(thirdParty).not.toContain("docs/02 §3.3");
+    expect(thirdParty).toContain("#template-a-link-and-pin-in-document-licence-or-no-licence");
+    expect(thirdParty).toContain("#template-d-apache-20-and-copyleft-courtesy-credit");
+    expect(thirdParty).toContain(`PIN-${current}-net-node`);
+    expect(thirdParty).not.toContain("PIN-R1-net-node");
+  });
+});
+
+describe("docs/parallel-workers.md branch patterns and /me limits (#218703)", () => {
+  it("uses real /me limits.leases, cites protocol §6.4, and lists only branches accepted by parseBranch", () => {
+    const doc = read("docs/parallel-workers.md");
+    expect(doc).toContain("limits.leases");
+    expect(doc).not.toContain("limits.active_leases");
+    expect(doc).toContain("protocol §6.4");
+    expect(doc).not.toContain("protocol §7.2");
+
+    const branchSection = doc.slice(
+      doc.indexOf("## 3. Isolate git workspaces"),
+      doc.indexOf("## 4. Keep heartbeats"),
+    );
+    const branchSpecs = [...branchSection.matchAll(/`((?:t|r)\/[^`]+)`/g)].map((m) => m[1]!);
+    expect(branchSpecs.length).toBeGreaterThanOrEqual(3);
+    for (const spec of branchSpecs) {
+      const concrete = spec
+        .replaceAll("<TASK-ID>", "TASK-000001")
+        .replaceAll("<lease-number>", "123456")
+        .replaceAll("<FND-ID>", "FND-000001")
+        .replaceAll("<REV-ID>", "REV-000001");
+      expect(parseBranch(concrete), `${spec} -> ${concrete}`).toBeDefined();
+    }
+  });
+});
+
+describe("finding-review template duplicate-of ordering (#150105)", () => {
+  it("defines earlier for duplicate-of as the lower numeric FND-id", () => {
+    const tpl = read("protocol/templates/finding-review.md");
+    expect(tpl).toContain("duplicate-of <FND-id>");
+    expect(tpl).toMatch(/lower numeric FND-id/i);
   });
 });

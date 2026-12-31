@@ -16,7 +16,7 @@ ENV_FILE="${SHRINCS_ENV_FILE:-/etc/shrincs/api.env}"
 DROP_IN=/etc/systemd/system/$UNIT.d/50-rust.conf
 SELF=/usr/local/sbin/shrincs-release
 # Seconds until the release must be healthy. It imports the content before it listens.
-TIMEOUT=${SHRINCS_HEALTHZ_TIMEOUT:-120}
+TIMEOUT=${SHRINCS_HEALTHZ_TIMEOUT:-300}
 
 say() { echo "shrincs-release: $*" 2>/dev/null || true; logger -t shrincs-release -- "$*" || true; }
 die() { say "$1"; exit "${2:-1}"; }

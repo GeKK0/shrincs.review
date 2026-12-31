@@ -66,6 +66,7 @@ struct Candidate {
     pr: i64,
     orphan: bool,
     failing: bool,
+    prio: i64,
 }
 
 /// Recorded-open pull requests to ask GitHub about, most urgent first: those on an attention list (`failing_since`),
@@ -74,8 +75,8 @@ struct Candidate {
 /// first. Rows touched in the last `SETTLE` and rows seen open in the last `RECHECK` wait.
 fn candidate_rows(ctx: &Ctx, checked: &CheckedAt, limit: usize) -> Res<Vec<Candidate>> {
     let now = ctx.now();
-    let rows = ctx.db.all::<(i64, i64, i64)>(
-        "SELECT pr, orphan, failing FROM (
+    let rows = ctx.db.all::<(i64, i64, i64, i64)>(
+        "SELECT pr, orphan, failing, prio FROM (
           SELECT p.pr AS pr,
             0 AS orphan,
             CASE WHEN p.failing_since IS NOT NULL THEN 1 ELSE 0 END AS failing,
@@ -100,7 +101,13 @@ fn candidate_rows(ctx: &Ctx, checked: &CheckedAt, limit: usize) -> Res<Vec<Candi
     )?;
     let waits = |pr: &i64| checked.get(pr).is_some_and(|at| (0..RECHECK).contains(&(now - at)));
     // As in TypeScript, the limit is looked at after a row is taken.
-    Ok(rows.into_iter().filter(|r| !waits(&r.0)).take(limit.max(1)).map(|(pr, orphan, failing)| Candidate { pr, orphan: orphan == 1, failing: failing == 1 }).collect())
+    Ok(rows.into_iter().filter(|r| !waits(&r.0)).take(limit.max(1)).map(|(pr, orphan, failing, prio)| Candidate { pr, orphan: orphan == 1, failing: failing == 1, prio }).collect())
+}
+
+/// Rotate never-checked and least-recently-checked candidates ahead of recently-expired `RECHECK` rows within each
+/// priority tier so fallback single-PR passes make guaranteed round-robin progress without starving tail rows (#209339).
+fn prioritize_unchecked_and_lru(candidates: &mut [Candidate], checked: &CheckedAt) {
+    candidates.sort_by_key(|c| (c.prio, checked.get(&c.pr).copied().unwrap_or(i64::MIN)));
 }
 
 /// `limit` defaults to `BATCH`.
@@ -381,6 +388,7 @@ pub fn reconcile_prs(ctx: &Ctx, checked: &mut CheckedAt, stopped: &dyn Fn() -> b
             candidates = rest;
         }
     }
+    prioritize_unchecked_and_lru(&mut candidates, checked);
     for Candidate { pr, .. } in candidates.into_iter().take(BATCH) {
         if stopped() {
             break;
@@ -414,8 +422,8 @@ pub fn reconcile_prs(ctx: &Ctx, checked: &mut CheckedAt, stopped: &dyn Fn() -> b
 
 // ---- the client -----------------------------------------------------------------------------------------------------------------
 
-/// Maximum 100-row REST pages walked by `open_pull_numbers` (4,000 open PRs).
-const MAX_OPEN_PULL_PAGES: usize = 40;
+/// Maximum 100-row REST pages walked by `open_pull_numbers` (15,000 open PRs; raised from 40 for #209339).
+const MAX_OPEN_PULL_PAGES: usize = 150;
 
 /// GitHub REST with the API's read credential. Each request, credential and body included, is bounded by `timeout`.
 pub struct GitHubPullReader {
@@ -632,5 +640,44 @@ mod tests {
         backfill_pr(&ctx, 9999, Some(0), "req-zero").unwrap();
         backfill_pr(&ctx, 9999, Some(-1), "req-neg").unwrap();
         assert_eq!(ctx.db.count("SELECT COUNT(*) FROM prs WHERE pr = 9999", []).unwrap(), 0);
+    }
+
+    #[test]
+    fn reconcile_candidates_rotates_unchecked_and_lru_rows_without_starvation() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let content = Content { policy: loader::load_policy(root).unwrap().into(), governance: loader::load_governance(root).unwrap().into(), repo: None, repo_root: "".into() };
+        let app = Arc::new(App::new(
+            Box::new(Clock), Box::new(Reader { asked: Arc::new(AtomicUsize::new(0)), author: 7001 }), Box::new(DiskLoader),
+            ApiConfig::default(), ApiSecrets::default(), Flags::default(), content,
+        ));
+        let db = open_db(None).unwrap();
+        let ctx = app.ctx(Db::hold(&db));
+        // Insert 4 open PRs in priority 2 with ascending updated_at, plus 1 failing PR (priority 0).
+        for (pr, age_min, failing) in [
+            (1001_i64, 90, false),
+            (1002_i64, 80, false),
+            (1003_i64, 70, false),
+            (1004_i64, 60, false),
+            (1005_i64, 10, true),
+        ] {
+            let updated = iso(NOW_MS - age_min * MIN);
+            let failing_since = failing.then(|| updated.clone());
+            ctx.db.run(
+                "INSERT INTO prs (pr, author, state, failing_since, lease, updated_at) VALUES (?, 7001, 'open', ?, NULL, ?)",
+                params![pr, failing_since, updated],
+            ).unwrap();
+        }
+        // PRs 1001 and 1002 were checked > RECHECK ago (expired back into eligibility); 1002 was checked earlier than 1001.
+        // PR 1003 was checked within RECHECK (must still wait). PR 1004 has never been checked.
+        let mut checked = CheckedAt::new();
+        checked.insert(1001, NOW_MS - 25 * MIN);
+        checked.insert(1002, NOW_MS - 30 * MIN);
+        checked.insert(1003, NOW_MS - 5 * MIN);
+        // Priority 0 (1005) first, then never-checked (1004), then oldest-checked (1002), then newer-checked (1001); 1003 waits.
+        let mut rows = candidate_rows(&ctx, &checked, 10).unwrap();
+        prioritize_unchecked_and_lru(&mut rows, &checked);
+        let ordered: Vec<i64> = rows.into_iter().map(|c| c.pr).collect();
+        assert_eq!(ordered, vec![1005, 1004, 1002, 1001]);
+        const _: () = assert!(MAX_OPEN_PULL_PAGES >= 150);
     }
 }

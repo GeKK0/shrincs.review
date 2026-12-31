@@ -35,11 +35,11 @@ targets:
       - "bip-0363/docs/state.md"
       - "bip-0363/impl/shrincs.py"
 
-  - pin_key: "ext-hashstone-crypto"
+  - pin_key: "ext-hashstone-crypto-r2"
     repo: "bitcoin-hashstone/bitcoin"
     branch: "hashstone-crypto"
-    commit: "99618baa373ec6071356d464ae70a91950b965db"
-    diff_base: "885e9edab6b0622819b9a270637d1c1c28563543"
+    commit: "ef3f209768f628f0eea45066aed37f47af6f518e"
+    diff_base: "d3567655c823fdb3669ceb232428381f6e846286"
     constant_time_claim: false
     include_paths:
       - "COPYING"
@@ -60,6 +60,7 @@ targets:
       - "test/functional/test_framework/crypto/shrincs.py"
       - "test/functional/test_framework/p521.py"
       - "test/lint/test_runner/src/lint_docs.rs"
+      - "test/sanitizer_suppressions/ubsan"
       - "src/secp521r1/COPYING"
       - "src/secp521r1/p521/include/"
       - "src/secp521r1/p521/src/secp521r1.c"
@@ -117,11 +118,11 @@ targets:
       - "src/secp521r1/src/int128_struct_impl.h"
       - "src/secp521r1/src/util.h"
 
-  - pin_key: "ext-hashstone-rest"
+  - pin_key: "ext-hashstone-rest-r2"
     repo: "bitcoin-hashstone/bitcoin"
     branch: "hashstone-rest"
-    commit: "b469e9c9409301429f46a1fbeda005df702e7ca0"
-    diff_base: "99618baa373ec6071356d464ae70a91950b965db"
+    commit: "50004e9dcfe7e6350e0bea4981dc7e67b986c1a2"
+    diff_base: "ef3f209768f628f0eea45066aed37f47af6f518e"
     constant_time_claim: false
     include_paths:
       - "COPYING"
@@ -196,17 +197,21 @@ targets:
       - "src/test/script_standard_tests.cpp"
       - "src/test/script_tests.cpp"
       - "src/test/shrincs_tests.cpp"
+      - "src/test/tapscript_c2_tests.cpp"
       - "src/test/transaction_tests.cpp"
       - "src/test/data/p521_schnorr_vectors.json"
       - "src/test/data/pq_script_assets.json"
       - "src/test/data/shrincs_vectors.json"
+      - "src/test/fuzz/CMakeLists.txt"
       - "src/test/fuzz/script_interpreter.cpp"
       - "src/test/fuzz/script.cpp"
       - "src/test/fuzz/script_flags.cpp"
+      - "src/test/fuzz/tapscript_c2.cpp"
       - "test/functional/feature_p2mr.py"
       - "test/functional/feature_p521_tapscript.py"
       - "test/functional/feature_taproot.py"
       - "test/functional/feature_tapscript_c2.py"
+      - "test/functional/mempool_hashstone_activation.py"
       - "test/functional/p2p_segwit.py"
       - "test/functional/rpc_blockchain.py"
       - "test/functional/test_framework/crypto/shrincs.py"
@@ -214,6 +219,7 @@ targets:
       - "test/functional/test_framework/script.py"
       - "test/functional/test_framework/script_assets.py"
       - "test/functional/test_runner.py"
+      - "test/sanitizer_suppressions/ubsan"
 
   - pin_key: "ext-hashstone-interop"
     repo: "bitcoin-hashstone/bitcoin"
@@ -233,7 +239,7 @@ cross_reference_pins:
   - "PIN-R4-anthropic-000002"
 
 seeding:
-  seed_count: 1500
+  seed_count: 2500
   task_kind: "lead-research"
   min_tier: "T1"
   slots: 1
@@ -242,15 +248,15 @@ seeding:
   scope_author_maintainer: true
 
 fan_out:
-  enabled: true
-  max_depth: 1
-  per_task_min: 2
-  per_task_max: 2
+  enabled: false
+  max_depth: 0
+  per_task_min: 0
+  per_task_max: 0
   child_priority: 90
   child_slots: 1
-  child_inline_prompt: true
-  terminal_follow_ups: "forbid"
-  total_task_cap: 9000
+  child_inline_prompt: false
+  terminal_follow_ups: "ignore_auto_task"
+  total_task_cap: 15000
   bypass_daily_asker_cap: true
 
 dispatch:

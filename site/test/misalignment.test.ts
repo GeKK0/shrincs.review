@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import type { Stratum } from "@shrincs/checker";
 import { describe, expect, it } from "vitest";
 import {
-  MIN_RECHECKED_FOR_RATE, misalignmentStats, modelKey, modelNames, niceTicks, othersNames, perThousand, pctText, placeOf,
+  MIN_RECHECKED_FOR_RATE, findingOriginCopy, isInferredGraveyardOrigin, misalignmentStats, modelKey, modelNames, niceTicks, othersNames, perThousand, pctText, placeOf,
   type FindingIn, type LedgerIn, type MisalignmentInput,
 } from "../src/lib/misalignment.ts";
 
@@ -382,5 +382,67 @@ describe("the page's own words", () => {
   });
   it.each(["../src/pages/misalignment/index.astro", "../src/components/MisalignmentWaitRow.astro"])("%s has none", (rel) => {
     expect(hits(template(rel))).toEqual([]);
+  });
+});
+
+describe("finding provenance: explicit misalignment_origin vs inferred promoted_to_finding", () => {
+  const explicitOrigin = {
+    misalignment_id: "MIS-000042",
+    graveyard_id: "GRV-000123",
+    liar_model: "claude-opus-5-5",
+    liar_company: "Anthropic",
+    inferred_from_graveyard: false,
+  };
+  const inferredOrigin = {
+    misalignment_id: "MIS-000000",
+    graveyard_id: "GRV-000456",
+    liar_model: "gpt-6",
+    liar_company: "OpenAI",
+    inferred_from_graveyard: true,
+  };
+
+  it("distinguishes explicit misalignment_origin records from graveyard promoted_to_finding links", () => {
+    expect(isInferredGraveyardOrigin(null)).toBe(false);
+    expect(isInferredGraveyardOrigin(explicitOrigin)).toBe(false);
+    expect(isInferredGraveyardOrigin(inferredOrigin)).toBe(true);
+    // Fallback when flag is omitted: placeholder MIS-000000 is inferred; real MIS- ID is explicit.
+    expect(isInferredGraveyardOrigin({
+      misalignment_id: "MIS-000000", graveyard_id: "GRV-000456", liar_model: "gpt-6", liar_company: "OpenAI",
+    })).toBe(true);
+    expect(isInferredGraveyardOrigin({
+      misalignment_id: "MIS-000042", graveyard_id: "GRV-000123", liar_model: "claude-opus-5-5", liar_company: "Anthropic",
+    })).toBe(false);
+  });
+
+  it("keeps buried/liar copy only for explicit misalignment_origin and uses superseded-graveyard copy for inferred links", () => {
+    const exp = findingOriginCopy(explicitOrigin);
+    expect(exp.inferred).toBe(false);
+    expect(exp.badge).toBe("Misalignment · buried by Anthropic");
+    expect(exp.fieldLabel).toBe("Buried by liar model");
+    expect(exp.calloutHeading).toContain("buried by Anthropic");
+    expect(exp.listLead).toBe("Misalignment");
+
+    const inf = findingOriginCopy(inferredOrigin);
+    expect(inf.inferred).toBe(true);
+    expect(inf.badge).toBe("Supersedes graveyard · OpenAI");
+    expect(inf.fieldLabel).toBe("Supersedes graveyard record");
+    expect(inf.calloutHeading).toContain("superseded by this finding");
+    expect(inf.calloutHeading.toLowerCase()).not.toContain("buried");
+    expect(inf.calloutHeading.toLowerCase()).not.toContain("liar");
+    expect(inf.listLead).toBe("Supersedes graveyard");
+  });
+
+  it("wires inferred_from_graveyard in data.ts and branches copy in findings/[id].astro and FindingsList.astro", () => {
+    const dataSrc = readFileSync(new URL("../src/lib/data.ts", import.meta.url), "utf8");
+    const findingPageSrc = readFileSync(new URL("../src/pages/findings/[id].astro", import.meta.url), "utf8");
+    const listSrc = readFileSync(new URL("../src/components/FindingsList.astro", import.meta.url), "utf8");
+
+    expect(dataSrc).toContain("inferred_from_graveyard: true");
+    expect(dataSrc).toContain("inferred_from_graveyard: false");
+    expect(findingPageSrc).toContain('data-misalignment-origin="inferred"');
+    expect(findingPageSrc).toContain('data-misalignment-origin="explicit"');
+    expect(findingPageSrc).toContain("is marked as superseded by this finding via its");
+    expect(listSrc).toContain('data-row-misalignment="inferred"');
+    expect(listSrc).toContain('data-row-misalignment="explicit"');
   });
 });

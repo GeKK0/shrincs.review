@@ -7,7 +7,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { RUST_API_DEFAULT, RUST_API_DOCKERFILE, rustSourceDigest, rustSourceFiles } from "./host.ts";
+import { RUST_API_DEFAULT, RUST_API_DOCKERFILE, rustApiDockerPlatform, rustSourceDigest, rustSourceFiles } from "./host.ts";
 import { sha256Hex } from "./util.ts";
 
 const repoRoot = resolve(import.meta.dirname, "..", "..");
@@ -31,7 +31,8 @@ try {
     copyFileSync(join(repoRoot, f), to);
   }
   const built = join(work, "out");
-  const r = spawnSync("docker", ["build", ...extra, "--platform", "linux/amd64", "--file", join(import.meta.dirname, "rust-api.Dockerfile"), "--build-arg", `TARGET=${target}`, "--build-arg", `SOURCE=${rustSourceDigest(repoRoot)}`,
+  const platform = rustApiDockerPlatform(process.arch, target);
+  const r = spawnSync("docker", ["build", ...extra, "--platform", platform, "--file", join(import.meta.dirname, "rust-api.Dockerfile"), "--build-arg", `TARGET=${target}`, "--build-arg", `SOURCE=${rustSourceDigest(repoRoot)}`,
     "--output", `type=local,dest=${built}`, context], { stdio: "inherit", env: { ...process.env, DOCKER_BUILDKIT: "1" } });
   if (r.error) throw r.error;
   if (r.status !== 0) throw new Error("docker build failed");

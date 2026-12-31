@@ -5,8 +5,8 @@
 //!
 //! The jobs of the server (sweep, import) are few and do not wait here. They lock the connection itself, which a turn locks too.
 use crate::util::{ApiError, Category};
-use parking_lot::Mutex;
-use std::{collections::VecDeque, sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::Duration};
+use parking_lot::{Condvar, Mutex};
+use std::{collections::VecDeque, sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::{Duration, Instant}};
 use tokio::sync::oneshot;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -19,6 +19,13 @@ pub enum Class {
     Other,
 }
 const CLASSES: usize = 3;
+
+impl Class {
+    /// Its name in the live status.
+    pub fn label(self) -> &'static str {
+        match self { Class::Quick => "quick", Class::Assign => "assign", Class::Other => "other" }
+    }
+}
 /// One round: the first class in it that has somebody waiting goes next.
 const ROUND: [Class; 5] = [Class::Quick, Class::Other, Class::Quick, Class::Assign, Class::Quick];
 /// Of the open connections, how many may belong to each class: `n` of 8. Two of 8 always remain for reads.
@@ -28,17 +35,37 @@ pub const PATIENCE: Duration = Duration::from_secs(20);
 
 pub fn class_of(method: &str, path: &str) -> Class {
     match (method, path) {
-        ("POST", "/api/v1/leases/:id/heartbeat" | "/api/v1/leases/:id/extend" | "/api/v1/leases/:id/notes" | "/api/v1/leases/:id/release" | "/api/v1/ids/reserve"
+        ("POST", "/api/v1/leases/:id/heartbeat" | "/api/v1/leases/:id/extend" | "/api/v1/leases/:id/notes" | "/api/v1/leases/:id/release"
+            | "/api/v1/leases/:id/submissions" | "/api/v1/ids/reserve"
             | "/api/v1/leases/reservations/:id/cancel" | "/api/v1/auth/device/poll" | "/api/v1/auth/refresh" | "/internal/events") => Class::Quick,
         ("POST", "/api/v1/leases/next" | "/api/v1/leases/claim" | "/api/v1/leases/reserve" | "/api/v1/leases/confirm") => Class::Assign,
         _ => Class::Other,
     }
 }
 
+struct SyncWaiter {
+    turn: Option<Turn>,
+    cancelled: bool,
+}
+
+enum Waiter {
+    Async(oneshot::Sender<Turn>),
+    Sync(Arc<(Mutex<SyncWaiter>, Condvar)>),
+}
+
+impl Waiter {
+    fn is_closed(&self) -> bool {
+        match self {
+            Waiter::Async(tx) => tx.is_closed(),
+            Waiter::Sync(pair) => pair.0.lock().cancelled,
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     taken: bool,
-    waiting: [VecDeque<oneshot::Sender<Turn>>; CLASSES],
+    waiting: [VecDeque<Waiter>; CLASSES],
     next: usize,
 }
 
@@ -107,7 +134,7 @@ impl Turns {
             queue.retain(|w| !w.is_closed());
         }
         let (tell, told) = oneshot::channel();
-        queue.push_back(tell);
+        queue.push_back(Waiter::Async(tell));
         Place::Wait(told)
     }
 
@@ -125,6 +152,41 @@ impl Turns {
         }
     }
 
+    /// Waits on this thread in `class` up to `deadline`, returning `None` if no turn arrives in time (#182545).
+    /// When uncontended (`!taken`), grants the turn immediately without failing on an already-elapsed deadline.
+    pub fn back_for_until(self: &Arc<Turns>, class: Class, deadline: Instant) -> Option<Turn> {
+        let pair = {
+            let mut s = self.state.lock();
+            if !s.taken {
+                s.taken = true;
+                return Some(Turn(Some(self.clone())));
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let queue = &mut s.waiting[class as usize];
+            if queue.len() >= 2 * self.bounds[class as usize] {
+                queue.retain(|w| !w.is_closed());
+            }
+            let pair = Arc::new((Mutex::new(SyncWaiter { turn: None, cancelled: false }), Condvar::new()));
+            queue.push_back(Waiter::Sync(pair.clone()));
+            pair
+        };
+        let mut g = pair.0.lock();
+        loop {
+            if let Some(turn) = g.turn.take() {
+                return Some(turn);
+            }
+            if pair.1.wait_until(&mut g, deadline).timed_out() {
+                if let Some(turn) = g.turn.take() {
+                    return Some(turn);
+                }
+                g.cancelled = true;
+                return None;
+            }
+        }
+    }
+
     fn pass(self: Arc<Turns>) {
         let mut s = self.state.lock();
         loop {
@@ -132,9 +194,20 @@ impl Turns {
             let Some(i) = found else { break s.taken = false };
             s.next = (i + 1) % ROUND.len();
             let waiter = s.waiting[ROUND[i] as usize].pop_front().expect("somebody waits");
-            match waiter.send(Turn(Some(self.clone()))) {
-                Ok(()) => break,
-                Err(mut turn) => drop(turn.0.take()), // Gave up. The turn must not pass itself on while the queue is locked.
+            match waiter {
+                Waiter::Async(tx) => match tx.send(Turn(Some(self.clone()))) {
+                    Ok(()) => break,
+                    Err(mut turn) => drop(turn.0.take()), // Gave up. The turn must not pass itself on while the queue is locked.
+                },
+                Waiter::Sync(pair) => {
+                    let mut g = pair.0.lock();
+                    if g.cancelled {
+                        continue;
+                    }
+                    g.turn = Some(Turn(Some(self.clone())));
+                    pair.1.notify_one();
+                    break;
+                }
             }
         }
     }

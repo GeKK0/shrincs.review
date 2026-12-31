@@ -1,6 +1,6 @@
 // Git plumbing on the bare mirror (ADR 5098). No working tree: merge commits are built with `merge-tree --write-tree`
 // and `commit-tree`, so what is pushed is fixed before any check reads PR content.
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -8,6 +8,56 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 export const OID = /^[0-9a-f]{40}$/;
+
+/** Minimum Git version required for `git merge-tree --write-tree --no-messages` (introduced in Git 2.38). */
+export const MIN_GIT_VERSION = { major: 2, minor: 38 } as const;
+
+export interface GitVersion {
+  readonly major: number;
+  readonly minor: number;
+  readonly patch: number;
+  readonly raw: string;
+}
+
+const GIT_VERSION_RE = /\bgit version (\d+)\.(\d+)(?:\.(\d+))?/i;
+
+/**
+ * Parse `git --version` output (e.g. `git version 2.43.0`, `git version 2.39.5 (Apple Git-154)`,
+ * `git version 2.47.1.windows.1`, or `git version 2.38.0-rc0`). Returns `undefined` if unparseable.
+ */
+export function parseGitVersion(stdout: string): GitVersion | undefined {
+  const trimmed = stdout.trim();
+  const m = GIT_VERSION_RE.exec(trimmed);
+  if (!m) return undefined;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = m[3] !== undefined ? Number(m[3]) : 0;
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) {
+    return undefined;
+  }
+  return { major, minor, patch, raw: trimmed };
+}
+
+/** True when `version` is at least `minimum` (`major.minor`). */
+export function isGitVersionSupported(
+  version: Pick<GitVersion, "major" | "minor">,
+  minimum: { readonly major: number; readonly minor: number } = MIN_GIT_VERSION,
+): boolean {
+  return version.major > minimum.major || (version.major === minimum.major && version.minor >= minimum.minor);
+}
+
+export class GitVersionError extends Schema.TaggedError<GitVersionError>()(
+  "TrainGit.VersionError",
+  {
+    detected: Schema.String,
+    minimum: Schema.String,
+    detail: Schema.String,
+  },
+) {
+  override get message() {
+    return `git version ${this.detected} is unsupported (minimum required: ${this.minimum}): ${this.detail}`;
+  }
+}
 
 export class GitCommandError extends Schema.TaggedError<GitCommandError>()(
   "TrainGit.CommandError",
@@ -46,6 +96,8 @@ export interface GitRunOptions {
 }
 
 export const DEFAULT_GIT_TIMEOUT_MS = 180_000;
+/** Most stdout (or stderr) one git command may return before it is killed. */
+export const MAX_GIT_OUTPUT_BYTES = 256 * 1024 * 1024;
 
 export interface Interface {
   readonly run: (args: readonly string[], opts?: GitRunOptions) => Effect.Effect<GitResult, GitCommandError>;
@@ -68,25 +120,72 @@ export function make(dir: string, baseEnv: Record<string, string | undefined> = 
         ...opts.env,
       } as Record<string, string>;
       const timeout = opts.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
-      const child = execFile(
-        "git",
-        ["-C", dir, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args],
-        { env, maxBuffer: 256 * 1024 * 1024, encoding: "utf8", timeout, killSignal: "SIGKILL" },
-        (err, stdout, stderr) => {
-        const code = err ? (typeof (err as { code?: unknown }).code === "number" ? (err as { code: number }).code : 1) : 0;
+      const gitArgs = args.length === 1 && args[0] === "--version"
+        ? ["--version"]
+        : ["-C", dir, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args];
+      // `detached` makes git the leader of its own process group. git does its slow work in children (`remote-https`,
+      // `index-pack`, `pack-objects`, `multi-pack-index`), and a signal to git alone leaves them running: on 2026-12-30 a
+      // core of the train host stayed busy for over 20 minutes after a repack was killed at its timeout. `execFile` does
+      // not pass `detached` on, hence `spawn`.
+      const child = spawn("git", gitArgs, { env, stdio: ["pipe", "pipe", "pipe"], detached: true });
+      const killGroup = () => {
+        if (child.pid === undefined) return; // git never started
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          child.kill("SIGKILL"); // ESRCH: the group is already gone
+        }
+      };
+      const chunks: { stdout: Buffer[]; stderr: Buffer[] } = { stdout: [], stderr: [] };
+      const bytes = { stdout: 0, stderr: 0 };
+      let stopped = "";
+      const stop = (reason: string) => {
+        if (stopped) return;
+        stopped = reason;
+        killGroup();
+      };
+      for (const name of ["stdout", "stderr"] as const) {
+        child[name].on("data", (chunk: Buffer) => {
+          if (stopped) return;
+          bytes[name] += chunk.length;
+          if (bytes[name] > MAX_GIT_OUTPUT_BYTES) return stop(`over ${MAX_GIT_OUTPUT_BYTES} bytes of ${name}`);
+          chunks[name].push(chunk);
+        });
+      }
+      const timer = setTimeout(
+        () => stop(`after the ${timeout >= 1000 ? `${Math.round(timeout / 1000)} s` : `${timeout} ms`} timeout`),
+        timeout,
+      );
+      let settled = false;
+      const settle = (exitCode: number | null, signal: NodeJS.Signals | null, spawnError = "") => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const stdout = Buffer.concat(chunks.stdout).toString("utf8");
+        const stderr = Buffer.concat(chunks.stderr).toString("utf8");
+        const code = stopped ? 1 : exitCode ?? 1;
+        // Killed at its timeout (or by a signal), git has no exit code and, run with -q, no stderr either: the log read
+        // "git repack exited 1: " (2026-12-24) and "git push exited 1: " under allowFail (2026-12-25 17:18Z). Name the
+        // signal and the timeout on both paths.
+        const killed = stopped ? `killed by SIGKILL ${stopped}` : signal ? `killed by ${signal}` : spawnError;
+        const diagStderr = killed ? [killed, stderr.trim()].filter(Boolean).join("; ") : stderr;
         if (code !== 0 && !opts.allowFail) {
           resume(Effect.fail(new GitCommandError({
             command: args[0] ?? "git",
             code,
-            stderr: stderr.trim().slice(0, 500),
+            stderr: diagStderr.trim().slice(0, 500),
           })));
         } else {
-          resume(Effect.succeed({ code, stdout, stderr }));
+          resume(Effect.succeed({ code, stdout, stderr: diagStderr }));
         }
-      });
-      if (opts.input !== undefined) child.stdin?.end(opts.input);
+      };
+      child.on("error", (e) => settle(null, null, e.message));
+      child.on("close", (code, signal) => settle(code, signal));
+      child.stdin.on("error", () => {}); // EPIPE when git exits before it has read its input: its exit code says why
+      if (opts.input !== undefined) child.stdin.end(opts.input);
       return Effect.sync(() => {
-        child.kill("SIGKILL");
+        clearTimeout(timer);
+        killGroup();
       });
     });
   });
@@ -96,6 +195,34 @@ export function make(dir: string, baseEnv: Record<string, string | undefined> = 
 
 export const layer = (dir: string, baseEnv?: Record<string, string | undefined>) =>
   Layer.sync(Service, () => make(dir, baseEnv));
+
+/**
+ * Startup probe verifying the installed `git` supports `git merge-tree --write-tree --no-messages` (>= 2.38).
+ * Fails fast with `GitVersionError` naming both the detected version and minimum required version (`2.38`).
+ */
+export const checkGitVersion = Effect.fn("TrainGit.checkGitVersion")(function* (
+  minimum: { readonly major: number; readonly minor: number } = MIN_GIT_VERSION,
+) {
+  const git = yield* Service;
+  const r = yield* git.run(["--version"]);
+  const minStr = `${minimum.major}.${minimum.minor}`;
+  const parsed = parseGitVersion(r.stdout);
+  if (!parsed) {
+    return yield* new GitVersionError({
+      detected: r.stdout.trim().slice(0, 100) || "<empty>",
+      minimum: minStr,
+      detail: `could not parse \`git --version\` output; git >= ${minStr} is required for \`git merge-tree --write-tree --no-messages\``,
+    });
+  }
+  if (!isGitVersionSupported(parsed, minimum)) {
+    return yield* new GitVersionError({
+      detected: `${parsed.major}.${parsed.minor}.${parsed.patch}`,
+      minimum: minStr,
+      detail: `\`git merge-tree --write-tree --no-messages\` requires git >= ${minStr}`,
+    });
+  }
+  return parsed;
+});
 
 export const revParse = Effect.fn("TrainGit.revParse")(function* (rev: string) {
   const git = yield* Service;

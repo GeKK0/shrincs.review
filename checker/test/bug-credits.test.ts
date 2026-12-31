@@ -188,11 +188,11 @@ describe("platform bug, feature and security credits (governance/bug-credits.yam
     const repo = emptyRepo({ governance: roster(credits) });
     const drafts = objectPoints(repo, ctx(), pp);
     expect(drafts).toEqual([
-      { person: 10, centipoints: 500, event: "bug-report-accepted", subject: "ISSUE-101", policy_version: "points-12" },
-      { person: 10, centipoints: 200, event: "bug-report-accepted", subject: "ISSUE-205", policy_version: "points-12" },
-      { person: 30, centipoints: 300, event: "bug-report-accepted", subject: "ISSUE-300", policy_version: "points-12" },
-      { person: 40, centipoints: 150, event: "bug-report-accepted", subject: "ISSUE-400", policy_version: "points-12" },
-      { person: 20, centipoints: 50, event: "bug-report-accepted", subject: "ISSUE-502", policy_version: "points-12" },
+      { person: 10, centipoints: 500, event: "bug-report-accepted", subject: "ISSUE-101", policy_version: "points-13" },
+      { person: 10, centipoints: 200, event: "bug-report-accepted", subject: "ISSUE-205", policy_version: "points-13" },
+      { person: 30, centipoints: 300, event: "bug-report-accepted", subject: "ISSUE-300", policy_version: "points-13" },
+      { person: 40, centipoints: 150, event: "bug-report-accepted", subject: "ISSUE-400", policy_version: "points-13" },
+      { person: 20, centipoints: 50, event: "bug-report-accepted", subject: "ISSUE-502", policy_version: "points-13" },
     ]);
 
     // Order-independent
@@ -212,9 +212,9 @@ describe("platform bug, feature and security credits (governance/bug-credits.yam
     );
     const delta = reconcileLedger(drafts, updated, pp.version);
     expect(delta).toEqual([
-      { person: 20, centipoints: -50, event: "reversal", subject: "ISSUE-502", policy_version: "points-12", note: "reversal-of:bug-report-accepted" },
-      { person: 40, centipoints: -150, event: "reconcile-adjust", subject: "ISSUE-400", policy_version: "points-12", note: "reversal-of:bug-report-accepted" },
-      { person: 40, centipoints: 300, event: "bug-report-accepted", subject: "ISSUE-400", policy_version: "points-12" },
+      { person: 20, centipoints: -50, event: "reversal", subject: "ISSUE-502", policy_version: "points-13", note: "reversal-of:bug-report-accepted" },
+      { person: 40, centipoints: -150, event: "reconcile-adjust", subject: "ISSUE-400", policy_version: "points-13", note: "reversal-of:bug-report-accepted" },
+      { person: 40, centipoints: 300, event: "bug-report-accepted", subject: "ISSUE-400", policy_version: "points-13" },
     ]);
   });
   it("pays security credits as security-report-accepted on the advisory subject, uncapped", () => {
@@ -228,8 +228,8 @@ describe("platform bug, feature and security credits (governance/bug-credits.yam
     const drafts = objectPoints(emptyRepo({ governance: roster(credits) }), ctx(), pp);
     const security = drafts.filter((d) => d.event === SECURITY_REPORT_ACCEPTED_EVENT);
     expect(security).toEqual([
-      { person: 10, centipoints: 500, event: "security-report-accepted", subject: "GHSA-2c3v-4w5x-6pqr", policy_version: "points-12" },
-      { person: 10, centipoints: 25, event: "security-report-accepted", subject: "GHSA-mmmm-qqqq-wwww", policy_version: "points-12" },
+      { person: 10, centipoints: 500, event: "security-report-accepted", subject: "GHSA-2c3v-4w5x-6pqr", policy_version: "points-13" },
+      { person: 10, centipoints: 25, event: "security-report-accepted", subject: "GHSA-mmmm-qqqq-wwww", policy_version: "points-13" },
     ]);
     // Security does not use up the bug cap: 300 + 300 + 300 + 100, then nothing.
     expect(drafts.filter((d) => d.event === BUG_REPORT_ACCEPTED_EVENT).map((d) => [d.subject, d.centipoints])).toEqual([
@@ -265,11 +265,11 @@ describe("platform bug, feature and security credits (governance/bug-credits.yam
     expect(bugCreditPoints(credits, uncapped).reduce((s, d) => s + d.centipoints, 0)).toBe(200 * 4 + 300 + 25 + 100 + 300 + 25 + 300);
   });
 
-  it("keeps the shipped entry's legacy feature credit at 200 cp under points-12", () => {
+  it("keeps the shipped entry's legacy feature credit at 200 cp under points-13", () => {
     const real = loadGovernance(ROOT);
     const drafts = bugCreditPoints(real.bug_credits ?? [], pointsPolicy(policy));
     expect(drafts.find((d) => d.subject === "ISSUE-24522")).toEqual({
-      person: 261454507, centipoints: 200, event: "bug-report-accepted", subject: "ISSUE-24522", policy_version: "points-12",
+      person: 261454507, centipoints: 200, event: "bug-report-accepted", subject: "ISSUE-24522", policy_version: "points-13",
     });
   });
 
@@ -300,6 +300,18 @@ describe("platform bug, feature and security credits (governance/bug-credits.yam
       expect(rulesOf(file(legacy, item({ issue: 30000, granted_at: "2026-12-21" })))).toEqual(["bug-credit.backdated"]);
       expect(rulesOf(file(legacy, item({ issue: 30000, granted_at: "2099-01-01" })))).toEqual(["bug-credit.backdated"]);
       expect(rulesOf(file(legacy, item({ issue: 30000, granted_at: "2026-12-17" })))).toEqual(["bug-credit.backdated"]);
+    });
+    // 2026-12-25: a credit PR re-gated by the merge train after the window was failed and closed.
+    it("dates the window's start from submission and its end from now", () => {
+      const head = (day: string) => file(legacy, item({ issue: 30000, granted_at: day }));
+      const at = (day: string, submittedAt?: string) => checkBugCreditChanges(base, head(day), "2026-12-23T00:14:00Z", submittedAt).map((i) => i.rule);
+      expect(at("2026-12-17", "2026-12-19T18:05:00Z")).toEqual([]);
+      expect(at("2026-12-16", "2026-12-19T18:05:00Z")).toEqual(["bug-credit.backdated"]);
+      expect(at("2026-12-17")).toEqual(["bug-credit.backdated"]);
+      expect(at("2026-12-17", "garbage")).toEqual(["bug-credit.backdated"]);
+      expect(at("2026-12-17", "2026-12-24T00:00:00Z")).toEqual(["bug-credit.backdated"]);
+      expect(at("2026-12-23", "2026-12-19T18:05:00Z")).toEqual([]);
+      expect(at("2026-12-24", "2026-12-19T18:05:00Z")).toEqual(["bug-credit.backdated"]);
     });
     it("refuses a legacy grade on a new entry, whatever its date", () => {
       expect(rulesOf(file(legacy, item({ issue: 30000, severity: "blocker", granted_at: "2026-12-20" })))).toEqual(["bug-credit.backdated"]);

@@ -140,8 +140,10 @@ function stubDir(name: string): string {
 function readCalls(d: string): string[][] {
   const f = join(d, "calls.log");
   if (!existsSync(f)) return [];
-  return readFileSync(f, "utf8")
-    .trim()
+  const text = readFileSync(f, "utf8");
+  // A stub may be mid-append while killAfter polls: parse only newline-terminated records.
+  return text
+    .slice(0, text.lastIndexOf("\n") + 1)
     .split("\n")
     .filter(Boolean)
     .map((l) => JSON.parse(l) as string[]);

@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify } from "yaml";
@@ -119,5 +119,47 @@ describe("lint-pr-body (REQ-1218, before the PR is opened)", () => {
     const r = run(join(tmpdir(), "shrincs-no-such-body.md"), ROOT);
     expect(r.status).toBe(2);
     expect(r.stderr).toContain("cannot read");
+  });
+});
+
+describe("checker CLI help & unknown flag fast-exit (#190105) and template HTML comments (#150619)", () => {
+  const cli = join(ROOT, "checker/src/cli.ts");
+  const runCliProc = (...a: string[]) => spawnSync("bun", [cli, ...a], { encoding: "utf8" });
+
+  it("prints usage and exits 0 on --help and -h without starting progress or taking a slot", () => {
+    for (const flag of ["--help", "-h"]) {
+      const r = runCliProc(flag);
+      expect(r.status).toBe(0);
+      expect(r.stdout).toContain("Usage: bun checker/src/cli.ts");
+      expect(r.stdout).toContain("validate");
+      expect(r.stdout).toContain("presubmit");
+      expect(r.stdout).toContain("lint-pr-body");
+      expect(r.stderr).toBe("");
+    }
+  });
+
+  it("prints usage to stderr and exits 2 on unknown leading flags without taking a slot", () => {
+    for (const flag of ["--bogus-flag", "-z"]) {
+      const r = runCliProc(flag);
+      expect(r.status).toBe(2);
+      expect(r.stdout).toBe("");
+      expect(r.stderr).toContain(`unknown flag: ${flag}`);
+      expect(r.stderr).toContain("Usage: bun checker/src/cli.ts");
+      expect(r.stderr).not.toContain("starting (");
+    }
+  });
+
+  it("templates contain no HTML comments and lead-research mentions presubmit alongside lint-pr-body", () => {
+    const tplDir = join(ROOT, "protocol/templates");
+    const files = readdirSync(tplDir).filter((f) => f.endsWith(".md"));
+    expect(files.length).toBeGreaterThanOrEqual(17);
+    for (const f of files) {
+      const text = readFileSync(join(tplDir, f), "utf8");
+      expect(text, f).not.toContain("<!--");
+      expect(text, f).not.toContain("-->");
+    }
+    const leadResearch = readFileSync(join(tplDir, "lead-research.md"), "utf8");
+    expect(leadResearch).toContain("presubmit");
+    expect(leadResearch).toContain("lint-pr-body");
   });
 });

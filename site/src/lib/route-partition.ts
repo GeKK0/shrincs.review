@@ -2,12 +2,14 @@
 // - Full builds (default): shard heavy O(N) routes across parallel worker processes via SITE_SHARD_COUNT / SITE_SHARD_INDEX.
 // - Sampled verification builds (SITE_SAMPLE_ROUTES=1 in merge-group CI): load and derive 100% of live records in data.ts,
 //   then render a deterministic stratified subset covering every record kind, finding state, and template branch.
+// - `/node/[id]/` is served by rust-api (ADR 0050 Phase 1b): every build renders only `sampleNodeEntries`, on shard 0.
 import type { AskedQuestionView, FindingRow, NodeEntry } from "./data.ts";
 
 const shardCount = Math.max(1, Number.parseInt(process.env.SITE_SHARD_COUNT ?? "1", 10) || 1);
 const shardIndex = Math.max(0, Number.parseInt(process.env.SITE_SHARD_INDEX ?? "0", 10) || 0);
 export const isSampledBuild = process.env.SITE_SAMPLE_ROUTES === "1";
 
+// No page passes a primary share since `/node/[id]/` left the sharded routes (ADR 0050 Phase 1b).
 export const NODE_PRIMARY_SHARD_SHARE = 0.14;
 
 export interface PartitionOptions {
@@ -50,6 +52,10 @@ export function partitionShardedRoute<T>(
   return partitionItemsForShard(items, shardIndex, shardCount, opts?.primaryShare);
 }
 
+/**
+ * At most 11 entries per record type (the first 6, the last 4 and the longest body); all of them when there are 240
+ * or fewer. The size does not grow with the corpus, only with the number of record types.
+ */
 export function sampleNodeEntries(nodes: NodeEntry[]): NodeEntry[] {
   if (nodes.length <= 240) return nodes;
   const byType = new Map<string, NodeEntry[]>();

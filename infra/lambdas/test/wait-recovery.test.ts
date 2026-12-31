@@ -78,9 +78,9 @@ describe("backlog Dec 16 verification holds", () => {
     expect(leaseDown.labels.remove).toContain("hygiene:author-unverified");
     expect(leaseDown.close).toBeNull();
 
-    // Both holds tell the author the PR is re-checked automatically (issue 43281); a merge group gets no note.
-    expect(unverified.notes).toEqual([expect.stringMatching(/^author-unverified: a lookup the gate needs .*checked again automatically.*within 30 minutes.*do not need to push again/)]);
-    expect(leaseDown.notes).toEqual([expect.stringMatching(/^lease-unverified: a lookup the gate needs .*checked again automatically.*within 30 minutes.*do not need to push again/)]);
+    // Both holds tell the author the PR is re-checked automatically (issue 43281, #132295); a merge group gets no note.
+    expect(unverified.notes).toEqual([expect.stringMatching(/^author-unverified: a lookup the gate needs .*checked again automatically once the lookup recovers.*do not need to push again/)]);
+    expect(leaseDown.notes).toEqual([expect.stringMatching(/^lease-unverified: a lookup the gate needs .*checked again automatically once the lookup recovers.*do not need to push again/)]);
     expect(evaluateGate(gateBase({ event: "merge_group", lease: { status: "unreachable" } }), policy).notes).toEqual([]);
 
     const recovered = evaluateGate(gateBase(), policy);

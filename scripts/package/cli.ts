@@ -75,7 +75,7 @@ export async function main(argv: string[]): Promise<void> {
     return;
   }
   if (!a.hostOnly) {
-    packageLambdas({ repoRoot, lambdasDir: resolve(a.lambdasDir ?? join(repoRoot, "infra", "lambdas")), outDir: join(out, "lambda"), version, external: a.external });
+    await packageLambdas({ repoRoot, lambdasDir: resolve(a.lambdasDir ?? join(repoRoot, "infra", "lambdas")), outDir: join(out, "lambda"), version, external: a.external });
   }
   if (!a.lambdasOnly) {
     await packageHost({

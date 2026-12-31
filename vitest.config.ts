@@ -1,6 +1,20 @@
 import { availableParallelism } from "node:os";
 import { defineConfig } from "vitest/config";
 
+// With core.fsmonitor=true in ~/.gitconfig, every temp repo a test runs git in starts a detached
+// fsmonitor daemon that outlives the test and its deleted repo. Workers and their children inherit this.
+{
+  const n = Number.parseInt(process.env.GIT_CONFIG_COUNT ?? "", 10);
+  const count = Number.isInteger(n) && n > 0 ? n : 0;
+  const keys = Array.from({ length: count }, (_, i) => process.env[`GIT_CONFIG_KEY_${i}`]?.toLowerCase());
+  const last = keys.lastIndexOf("core.fsmonitor");
+  if (last < 0 || process.env[`GIT_CONFIG_VALUE_${last}`] !== "false") {
+    process.env[`GIT_CONFIG_KEY_${count}`] = "core.fsmonitor";
+    process.env[`GIT_CONFIG_VALUE_${count}`] = "false";
+    process.env.GIT_CONFIG_COUNT = String(count + 1);
+  }
+}
+
 const ALL_INCLUDES = [
   "checker/test/**/*.test.ts",
   "site/test/**/*.test.ts",
@@ -44,7 +58,7 @@ function resolveMaxWorkers(): number {
   if (Number.isInteger(override) && override > 0) return override;
   return process.env.CI
     ? Math.min(8, Math.max(4, availableParallelism()))
-    : 1;
+    : Math.min(4, Math.max(1, availableParallelism()));
 }
 
 const IS_BUN = Boolean(process.versions.bun);
@@ -84,7 +98,7 @@ export default defineConfig({
           name: "integration",
           pool: "forks",
           isolate: false,
-          sequence: { groupOrder: 0 },
+          sequence: { groupOrder: 1 },
           execArgv: WORKER_EXEC_ARGV,
           include: INTEGRATION_SUITES,
         },
@@ -95,7 +109,7 @@ export default defineConfig({
           name: "process",
           pool: "forks",
           isolate: false,
-          sequence: { groupOrder: 0 },
+          sequence: { groupOrder: 2 },
           execArgv: WORKER_EXEC_ARGV,
           include: PROCESS_SUITES,
         },
@@ -106,7 +120,7 @@ export default defineConfig({
           name: "live",
           pool: "forks",
           isolate: false,
-          sequence: { groupOrder: 0 },
+          sequence: { groupOrder: 3 },
           execArgv: WORKER_EXEC_ARGV,
           include: LIVE_SUITES,
         },
@@ -117,7 +131,7 @@ export default defineConfig({
           name: "isolated",
           pool: "forks",
           isolate: true,
-          sequence: { groupOrder: 1 },
+          sequence: { groupOrder: 4 },
           execArgv: WORKER_EXEC_ARGV,
           include: ISOLATED_SUITES,
         },

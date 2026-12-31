@@ -30,7 +30,7 @@ const REV_SECOND: &str = "REV-009430";
 fn review(id: &str, reviewer: i64, round: i64, verdict: &str, created: &str) -> Arc<RecordFile> {
     Arc::new(RecordFile {
         path: format!("findings/{FINDING}/reviews/{id}.md"),
-        body: String::new(),
+        body: "".into(),
         data: json!({
             "id": id,
             "type": "review",
@@ -45,7 +45,7 @@ fn review(id: &str, reviewer: i64, round: i64, verdict: &str, created: &str) -> 
             "verdict": verdict,
             "reproduction": "not-applicable",
             "reviewer_confidence": 0.9
-        }),
+        }).into(),
     })
 }
 
@@ -53,7 +53,7 @@ fn repo(reviews: Vec<Arc<RecordFile>>, decisions: Vec<Arc<RecordFile>>) -> Arc<R
     let dir = format!("findings/{FINDING}");
     let finding = Arc::new(RecordFile {
         path: format!("{dir}/finding.md"),
-        body: String::new(),
+        body: "".into(),
         data: json!({
             "id": FINDING,
             "type": "finding",
@@ -67,7 +67,7 @@ fn repo(reviews: Vec<Arc<RecordFile>>, decisions: Vec<Arc<RecordFile>>) -> Arc<R
             "targets": ["IMP-net-node"],
             "links": [],
             "pins": [{"pin": "PIN-R4-net-node", "path": "src/qt/bitcoin.cpp", "blob": "a".repeat(40)}]
-        }),
+        }).into(),
     });
     Arc::new(RepoContent {
         findings: vec![FindingBundle { dir, finding, decisions, reviews, withdrawal: None, evidence: vec![] }],
@@ -82,7 +82,7 @@ fn outcome(ctx: &Ctx, repo: &Arc<RepoContent>) -> FindingOutcome {
 fn reopen_decision(id: &str) -> Arc<RecordFile> {
     Arc::new(RecordFile {
         path: format!("findings/{FINDING}/decisions/{id}.md"),
-        body: String::new(),
+        body: "".into(),
         data: json!({
             "id": id,
             "subject": FINDING,
@@ -91,14 +91,14 @@ fn reopen_decision(id: &str) -> Arc<RecordFile> {
             "review_round_new": 2,
             "authors": [99],
             "created": "2026-12-02"
-        }),
+        }).into(),
     })
 }
 
 fn object_review(id: &str, subject: &str, reviewer: i64, round: i64, verdict: &str, created: &str) -> Arc<RecordFile> {
     Arc::new(RecordFile {
         path: format!("reviews/{id}.md"),
-        body: String::new(),
+        body: "".into(),
         data: json!({
             "id": id,
             "type": "review",
@@ -113,15 +113,15 @@ fn object_review(id: &str, subject: &str, reviewer: i64, round: i64, verdict: &s
             "verdict": verdict,
             "reproduction": "not-applicable",
             "reviewer_confidence": 0.9
-        }),
+        }).into(),
     })
 }
 
 fn graph_repo(nodes: Vec<Arc<RecordFile>>, reviews: Vec<Arc<RecordFile>>, decisions: Vec<Arc<RecordFile>>) -> Arc<RepoContent> {
     let pin = Arc::new(RecordFile {
         path: "pins/bip.md".into(),
-        body: String::new(),
-        data: json!({"id": "PIN-R0-bip", "type": "baseline-pin", "repo": "SHRINCS/shrincs-bip", "key": "bip", "baseline": "R0"}),
+        body: "".into(),
+        data: json!({"id": "PIN-R0-bip", "type": "baseline-pin", "repo": "SHRINCS/shrincs-bip", "key": "bip", "baseline": "R0"}).into(),
     });
     Arc::new(RepoContent { baseline_current: "R0".into(), pins: vec![pin], nodes, reviews, decisions, ..Default::default() })
 }
@@ -129,7 +129,7 @@ fn graph_repo(nodes: Vec<Arc<RecordFile>>, reviews: Vec<Arc<RecordFile>>, decisi
 fn graph_node(id: &str) -> Arc<RecordFile> {
     Arc::new(RecordFile {
         path: format!("graph/spec/{id}.md"),
-        body: String::new(),
+        body: "".into(),
         data: json!({
             "id": id,
             "type": "spec-section",
@@ -141,7 +141,7 @@ fn graph_node(id: &str) -> Arc<RecordFile> {
             "license": "MIT",
             "pins": [{"pin": "PIN-R0-bip"}],
             "links": [{"type": "part-of", "target": "PIN-R0-bip"}]
-        }),
+        }).into(),
     })
 }
 
@@ -182,7 +182,7 @@ fn settle_records_the_outcome_change_round_and_deciding_reviews() {
     // Round 2 reopens the finding, and two later valid-narrower reviews move it to accepted.
     let reopened = Arc::new(RecordFile {
         path: format!("findings/{FINDING}/decisions/DEC-90056673.md"),
-        body: String::new(),
+        body: "".into(),
         data: json!({
             "id": "DEC-90056673",
             "subject": FINDING,
@@ -191,7 +191,7 @@ fn settle_records_the_outcome_change_round_and_deciding_reviews() {
             "review_round_new": 2,
             "authors": [99],
             "created": "2026-12-02"
-        }),
+        }).into(),
     });
     let accepted = repo(vec![
         review("REV-000001", R1, 1, "invalid", "2026-12-01"),
@@ -429,7 +429,7 @@ fn finding_review_matched_and_mismatched_reversals_name_the_new_outcome() {
     let mut ctx = env.app.ctx(Db::hold(&env.db));
     let accept = Arc::new(RecordFile {
         path: format!("findings/{FINDING}/decisions/DEC-90056672.md"),
-        body: String::new(),
+        body: "".into(),
         data: json!({
             "id": "DEC-90056672",
             "subject": FINDING,
@@ -438,7 +438,7 @@ fn finding_review_matched_and_mismatched_reversals_name_the_new_outcome() {
             "verified_severity": "low",
             "authors": [99],
             "created": "2026-12-01"
-        }),
+        }).into(),
     });
     let accepted = repo(vec![
         review("REV-000101", R1, 1, "valid", "2026-12-01"),
@@ -492,7 +492,7 @@ fn graph_reversals_name_reviews_or_maintainer_decision() {
 
     let decision = Arc::new(RecordFile {
         path: "decisions/DEC-90056674.md".into(),
-        body: String::new(),
+        body: "".into(),
         data: json!({
             "id": "DEC-90056674",
             "subject": b,
@@ -500,7 +500,7 @@ fn graph_reversals_name_reviews_or_maintainer_decision() {
             "outcome": "rejected",
             "authors": [99],
             "created": "2026-12-02"
-        }),
+        }).into(),
     });
     let changed = graph_repo(
         vec![graph_node(a), graph_node(b)],

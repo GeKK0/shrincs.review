@@ -19,7 +19,7 @@ type Reservation = QueueAttempt & { owner: string | null; until: number };
 type Revocation = { revoked: true; published?: true; corrections?: number[] };
 type QueueState = Reservation | { empty: true } | Revocation;
 
-export const QUEUE_LEASE_TTL_MS = 660_000;
+export const QUEUE_LEASE_TTL_MS = 960_000;
 
 function port<A>(call: () => Promise<A>): Effect.Effect<A, unknown> {
   return Effect.tryPromise({ try: call, catch: error => error });
@@ -107,8 +107,9 @@ const advanceQueueAttemptEffect = Effect.fnUntraced(function* (
 ) {
   if (!validAttempt(attempt)) return yield* Effect.fail(new Error("hygiene: invalid queue attempt"));
   const { id, run_number, run_attempt } = attempt;
-  // Longer than hygiene's 600 s invocation timeout (infra/modules/github-app-broker, fn_settings); a crashed writer
-  // cannot block a retry for longer than this.
+  // Longer than hygiene's 900 s invocation timeout (infra/modules/github-app-broker, fn_settings), so a lease can
+  // only expire once its writer is gone; a crashed writer cannot block a retry for longer than this. Raise the two
+  // together, and deploy this constant no later than the timeout (a test compares them).
   const now = owner ? yield* Clock.currentTimeMillis : 0;
   const reservation: Reservation = { id, run_number, run_attempt, owner, until: owner ? now + QUEUE_LEASE_TTL_MS : 0 };
   const key = yield* writeQueueStateEffect(checkpoint, sha, reservation);

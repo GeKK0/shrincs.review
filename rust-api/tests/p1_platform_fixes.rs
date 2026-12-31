@@ -159,7 +159,7 @@ fn issue_104324_rejects_unmodified_bitcoin_core_paths_absent_from_pin_r4_net_nod
     repo.baseline_current = "R4".into();
     repo.pins.push(Arc::new(RecordFile {
         path: "baseline/R4/PIN-R4-net-node.md".into(),
-        body: String::new(),
+        body: "".into(),
         data: json!({
             "id": "PIN-R4-net-node",
             "type": "baseline-pin",
@@ -173,11 +173,11 @@ fn issue_104324_rejects_unmodified_bitcoin_core_paths_absent_from_pin_r4_net_nod
                 "src/script/p2mr.cpp": "278cd0967b1820b5cfd21f2438c3ae7f04743952",
                 "src/rpc/rawtransaction.cpp": "ef643ba153c1d7722846b81e52fcc898bb943d78"
             }
-        }),
+        }).into(),
     }));
     repo.pins.push(Arc::new(RecordFile {
         path: "baseline/external/PIN-EXT-ext-bdk-hashcover-miniscript.md".into(),
-        body: String::new(),
+        body: "".into(),
         data: json!({
             "id": "PIN-EXT-ext-bdk-hashcover-miniscript",
             "type": "baseline-pin",
@@ -188,7 +188,7 @@ fn issue_104324_rejects_unmodified_bitcoin_core_paths_absent_from_pin_r4_net_nod
             "paths": {
                 "src/psbt/mod.rs": "f6ef8a3ee0c8d2f4f2f8cff948d0d48e801d9021"
             }
-        }),
+        }).into(),
     }));
 
     let ctx = env.app.ctx(Db::hold(&env.db));

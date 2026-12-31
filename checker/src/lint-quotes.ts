@@ -144,9 +144,36 @@ function blocks(lines: string[]): Block[] {
 
 const HAS_QUOTE_OR_FENCE = /^ {0,3}(?:>|`{3,}|~{3,})/m;
 
+/**
+ * Same test as HAS_QUOTE_OR_FENCE, cheaper on the common LF-only body: scan line starts with indexOf. Any other line
+ * terminator (\r, U+2028, U+2029) also starts a line for `/m` `^`, so those fall back to the regex.
+ */
+function hasQuoteOrFence(body: string): boolean {
+  if (body.includes("\r") || body.includes("\u2028") || body.includes("\u2029")) return HAS_QUOTE_OR_FENCE.test(body);
+  const n = body.length;
+  let i = 0;
+  while (i < n) {
+    let j = i;
+    let spaces = 0;
+    while (spaces < 3 && j < n && body.charCodeAt(j) === 32) {
+      j++;
+      spaces++;
+    }
+    if (j < n) {
+      const c = body.charCodeAt(j);
+      if (c === 62) return true; // >
+      if ((c === 96 || c === 126) && j + 2 < n && body.charCodeAt(j + 1) === c && body.charCodeAt(j + 2) === c) return true; // ``` or ~~~
+    }
+    const nl = body.indexOf("\n", i);
+    if (nl < 0) break;
+    i = nl + 1;
+  }
+  return false;
+}
+
 /** Find attributed quotes in a Markdown body. */
 export function findQuotes(body: string, pins: PinFrontMatter[], policy: QuotesPolicy): { quotes: Quote[]; unattributed: { line: number; words: number }[] } {
-  if (!HAS_QUOTE_OR_FENCE.test(body)) return { quotes: [], unattributed: [] };
+  if (!hasQuoteOrFence(body)) return { quotes: [], unattributed: [] };
   const lines = (body.includes("\r") ? body.replace(/\r\n/g, "\n") : body).split("\n");
   const quotes: Quote[] = [];
   const unattributed: { line: number; words: number }[] = [];

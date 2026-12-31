@@ -151,7 +151,7 @@ const PROMPTS: [Prompt; 3] = [
 
 /// `JSON.stringify(text)`.
 fn quoted(s: &str) -> String {
-    js::stringify(&s.into())
+    js::stringify::<Value>(&s.into())
 }
 
 fn report_bug_prompt(symptom: &str) -> String {
@@ -364,7 +364,7 @@ impl McpAuth {
 }
 
 fn call_ask_question(ctx: &Ctx, args: Option<&Value>, auth: &McpAuth) -> Answer<Value> {
-    let a = validate_args(schema_of("ask_question"), args)?;
+    let mut a = validate_args(schema_of("ask_question"), args)?;
     let Some(person) = auth.person else {
         let context = draft_context(ctx, a["title"].as_str().unwrap_or(""), a["question"].as_str().unwrap_or(""))?;
         let mut out = json!({
@@ -375,6 +375,31 @@ fn call_ask_question(ctx: &Ctx, args: Option<&Value>, auth: &McpAuth) -> Answer<
         out.as_object_mut().unwrap().extend(context);
         return Ok(out);
     };
+    // #210036: If the caller omitted `lease` while holding an active question-sourcing lease whose area target
+    // matches `targets`, bind it automatically so `sourcing-done` counts MCP-submitted questions.
+    if a.get("lease").is_none_or(Value::is_null)
+        && let Some(targets) = a.get("targets").and_then(Value::as_array)
+    {
+        let target_strs: Vec<&str> = targets.iter().filter_map(Value::as_str).collect();
+        if !target_strs.is_empty() {
+            let suffix = crate::replenish::SOURCING_SUFFIX;
+            let active_sourcing = ctx.db.all::<(String, String)>(
+                "SELECT l.id, t.subject FROM leases l JOIN tasks t ON t.id = l.task
+                 WHERE l.holder = ? AND l.state = 'active' AND t.synthetic = 1 AND t.kind = 'lead-research' AND t.subject LIKE ?",
+                rusqlite::params![person, format!("%{suffix}")],
+            )?;
+            let matched: Vec<String> = active_sourcing
+                .into_iter()
+                .filter_map(|(lease_id, subj)| {
+                    let area = subj.strip_suffix(suffix)?;
+                    target_strs.contains(&area).then_some(lease_id)
+                })
+                .collect();
+            if matched.len() == 1 {
+                a.insert("lease".into(), matched[0].clone().into());
+            }
+        }
+    }
     // An ApiError of the rate limit is not one of `askQuestion`: "internal error".
     auth.take_write(ctx, person)?;
     match ask_question(ctx, person, &a, &auth.request_id) {

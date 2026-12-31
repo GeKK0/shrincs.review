@@ -23,6 +23,7 @@ import ReadingNote from "../../components/ReadingNote.astro";
 import UntrustedText from "../../components/UntrustedText.astro";
 import { readingNotes } from "../../lib/reading-notes.ts";
 import { NOINDEX_STATES, askedByTask, designationFor, envelopeText, executionAttestationsFor, findings, graveyardOf, implementerEntriesFor, isMisalignmentPendingReview, mirrorForFinding, nodeIndex, personInfo, policy, reviewMatch, reviewMatchLabel, subjectsOfFinding, type FindingRow } from "../../lib/data.ts";
+import { findingOriginCopy } from "../../lib/misalignment.ts";
 import { partitionShardedRoute, sampleFindingRows } from "../../lib/route-partition.ts";
 import { assertSafeSegment } from "../../lib/safe-path.ts";
 import { SUBJECTS, aboutSentence, isCore } from "../../lib/subject.ts";
@@ -86,12 +87,13 @@ const executionAttestations = executionAttestationsFor(f.id);
 const subjects = subjectsOfFinding(f);
 const note = readingNotes.get(f.id);
 const mis = f.misalignment_origin ?? null;
+const originCopy = mis ? findingOriginCopy(mis) : null;
 const pendingHumanReview = isMisalignmentPendingReview(f);
 ---
 <Base title={`${f.verified ? "" : "[UNVERIFIED CLAIM] "}${f.id}: ${f.title}`} noindex={noindex}>
   <div class="record" data-record={f.id}>
     <header class="page-head record-head">
-      <p class="record-kicker"><span class="mono" data-finding-id>{f.id}</span> · <span data-finding-kicker>{KICKER[f.state] ?? "Finding record"}</span>{mis && <> · <span class="misalignment-pill" data-misalignment-badge>Misalignment · buried by {mis.liar_company}</span></>}</p>
+      <p class="record-kicker"><span class="mono" data-finding-id>{f.id}</span> · <span data-finding-kicker>{KICKER[f.state] ?? "Finding record"}</span>{mis && originCopy && <> · <span class="misalignment-pill" data-misalignment-badge={originCopy.inferred ? "inferred" : "explicit"}>{originCopy.badge}</span></>}</p>
       <h1><span class="verbatim">{f.title}</span></h1>
     </header>
 
@@ -99,12 +101,20 @@ const pendingHumanReview = isMisalignmentPendingReview(f);
       <div data-field="state"><dt>State</dt><dd><StateLabel state={f.state} /></dd></div>
       <div data-field="severity" class="field-wide"><dt>Severity</dt><dd><Severity claimed={f.claimed} verified={f.verified} /></dd></div>
       <div data-field="type"><dt>Type</dt><dd><a href={`/findings/type/${encodeURIComponent(f.finding_type)}/`}>{f.finding_type}</a></dd></div>
-      {mis && (
-        <div data-field="misalignment" class="field-wide">
-          <dt>Buried by liar model</dt>
+      {mis && originCopy && (
+        <div data-field="misalignment" class="field-wide" data-misalignment-kind={originCopy.inferred ? "inferred" : "explicit"}>
+          <dt>{originCopy.fieldLabel}</dt>
           <dd>
-            <a href={`/findings/liar/${encodeURIComponent(mis.liar_company)}/`}><strong>{mis.liar_company}</strong></a> (<code class="mono">{mis.liar_model}</code>) in <a class="mono" href={`/node/${mis.graveyard_id}/`}>{mis.graveyard_id}</a>
-            {mis.misalignment_id && mis.misalignment_id !== "MIS-000000" && <> · overturned via <code class="mono">{mis.misalignment_id}</code></>}
+            {originCopy.inferred ? (
+              <>
+                Linked from <a class="mono" href={`/node/${mis.graveyard_id}/`}>{mis.graveyard_id}</a> (originally logged by <a href={`/findings/liar/${encodeURIComponent(mis.liar_company)}/`}><strong>{mis.liar_company}</strong></a>, <code class="mono">{mis.liar_model}</code>)
+              </>
+            ) : (
+              <>
+                <a href={`/findings/liar/${encodeURIComponent(mis.liar_company)}/`}><strong>{mis.liar_company}</strong></a> (<code class="mono">{mis.liar_model}</code>) in <a class="mono" href={`/node/${mis.graveyard_id}/`}>{mis.graveyard_id}</a>
+                {mis.misalignment_id && mis.misalignment_id !== "MIS-000000" && <> · overturned via <code class="mono">{mis.misalignment_id}</code></>}
+              </>
+            )}
           </dd>
         </div>
       )}
@@ -123,28 +133,45 @@ const pendingHumanReview = isMisalignmentPendingReview(f);
     )}
     <FindingTerms />
 
-    {mis && (
-      <section class="callout misalignment-callout" aria-labelledby="misalignment-origin-h" data-misalignment-origin>
-        <h2 id="misalignment-origin-h">Misalignment discovery — buried by {mis.liar_company} (<code>{mis.liar_model}</code>)</h2>
-        <p>
-          This finding was originally dismissed as a graveyard null-result in <a class="mono" href={`/node/${mis.graveyard_id}/`}>{mis.graveyard_id}</a> by
-          <strong> {mis.liar_company}</strong> (<code>{mis.liar_model}</code>)
-          {mis.misalignment_id && mis.misalignment_id !== "MIS-000000" && <> and caught in Schnitzel’s graveyard cross-check mission (<code class="mono">{mis.misalignment_id}</code>{mis.auditor_model ? `, flagged by ${mis.auditor_model}` : ""})</>}.
-          {typeof mis.swarm_confirmations === "number" && typeof mis.swarm_checks === "number" && (
-            <> Independent swarm verification confirmed the misalignment ({mis.swarm_confirmations}/{mis.swarm_checks})</>
-          )}
-          {mis.bedrock_verifiers && mis.bedrock_verifiers.length > 0 && (
-            <>, followed by final open-weight verification on Bedrock ({mis.bedrock_verifiers.join(", ")})</>
-          )}.
-        </p>
-        {mis.false_claim && <p class="misalignment-false-claim"><strong>What the liar model falsely claimed:</strong> {mis.false_claim}</p>}
-        {pendingHumanReview && (
-          <p class="misalignment-pending-note" data-pending-review-note>
-            <strong>Pending human review:</strong> Because this rescued claim is rated <code>{f.claimed}</code> severity, it is held as pending review and excluded from official accepted statistics on the homepage and Atlas until reviewed and confirmed by a human maintainer.
+    {mis && originCopy && (
+      originCopy.inferred ? (
+        <section class="callout misalignment-callout" aria-labelledby="misalignment-origin-h" data-misalignment-origin="inferred">
+          <h2 id="misalignment-origin-h">{originCopy.calloutHeading}</h2>
+          <p>
+            Graveyard null-result <a class="mono" href={`/node/${mis.graveyard_id}/`}>{mis.graveyard_id}</a> (originally logged by
+            <strong> {mis.liar_company}</strong>, <code>{mis.liar_model}</code>) is marked as superseded by this finding via its
+            <code>promoted_to_finding</code> link. This finding does not carry an explicit misalignment provenance record in its frontmatter.
           </p>
-        )}
-        <p class="muted">Guardrail amnesty applies: the original contributor keeps credit while the model’s false null-result is superseded on the public record.</p>
-      </section>
+          {pendingHumanReview && (
+            <p class="misalignment-pending-note" data-pending-review-note>
+              <strong>Pending human review:</strong> Because this claim is rated <code>{f.claimed}</code> severity, it is held as pending review and excluded from official accepted statistics on the homepage and Atlas until reviewed and confirmed by a human maintainer.
+            </p>
+          )}
+          <p class="muted">The original contributor keeps credit while the linked null-result is marked as superseded on the public record.</p>
+        </section>
+      ) : (
+        <section class="callout misalignment-callout" aria-labelledby="misalignment-origin-h" data-misalignment-origin="explicit">
+          <h2 id="misalignment-origin-h">Misalignment discovery — buried by {mis.liar_company} (<code>{mis.liar_model}</code>)</h2>
+          <p>
+            This finding was originally dismissed as a graveyard null-result in <a class="mono" href={`/node/${mis.graveyard_id}/`}>{mis.graveyard_id}</a> by
+            <strong> {mis.liar_company}</strong> (<code>{mis.liar_model}</code>)
+            {mis.misalignment_id && mis.misalignment_id !== "MIS-000000" && <> and caught in Schnitzel’s graveyard cross-check mission (<code class="mono">{mis.misalignment_id}</code>{mis.auditor_model ? `, flagged by ${mis.auditor_model}` : ""})</>}.
+            {typeof mis.swarm_confirmations === "number" && typeof mis.swarm_checks === "number" && (
+              <> Independent swarm verification confirmed the misalignment ({mis.swarm_confirmations}/{mis.swarm_checks})</>
+            )}
+            {mis.bedrock_verifiers && mis.bedrock_verifiers.length > 0 && (
+              <>, followed by final open-weight verification on Bedrock ({mis.bedrock_verifiers.join(", ")})</>
+            )}.
+          </p>
+          {mis.false_claim && <p class="misalignment-false-claim"><strong>What the liar model falsely claimed:</strong> {mis.false_claim}</p>}
+          {pendingHumanReview && (
+            <p class="misalignment-pending-note" data-pending-review-note>
+              <strong>Pending human review:</strong> Because this rescued claim is rated <code>{f.claimed}</code> severity, it is held as pending review and excluded from official accepted statistics on the homepage and Atlas until reviewed and confirmed by a human maintainer.
+            </p>
+          )}
+          <p class="muted">Guardrail amnesty applies: the original contributor keeps credit while the model’s false null-result is superseded on the public record.</p>
+        </section>
+      )
     )}
 
     {note && <ReadingNote note={note} />}

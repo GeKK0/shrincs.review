@@ -224,11 +224,15 @@ fn main() -> ExitCode {
     if needs_sample {
         sample(&records);
     }
-    // Each Bun process needs up to some GB for the whole content: two at a time.
+    // Each Bun process needs up to some GB for the whole content: two at a time on a full checkout,
+    // up to four for the sampled or generated shards, whose input is O(1).
+    let full_checkout = std::env::var_os("SHRINCS_RULES_INPUT_DIR").is_none()
+        && rules_content_root(&records).as_ref() != records.as_path();
+    let generators = if full_checkout { 2 } else { std::thread::available_parallelism().map_or(2, |n| n.get().min(4)) };
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|s| {
-        for _ in 0..2 {
+        for _ in 0..generators {
             s.spawn(|| while let Some(part) = parts.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                 let t = Instant::now();
                 let (n, found) = run(part, &bun, &temp.0, &records);

@@ -83,6 +83,37 @@ fn real_addresses_are_refused() {
     assert!(s.issue_filer_absence.is_none() && s.content_sync.is_some() && matches!(s.outside.lambda.unwrap().keys, KeySource::Instance { .. }));
 }
 
+/// The stylesheet manifest of `/node/` pages: from the site bucket where SITE_BUCKET is set (the API host, whose egress proxy does not
+/// let it reach SITE_ORIGIN), from SITE_ORIGIN elsewhere, and from nowhere without ALLOW_REAL_CLIENTS=1 or with SSR_ASSETS_POLL=0.
+#[test]
+fn the_stylesheet_manifest_comes_from_the_site_bucket_on_the_host() {
+    use shrincs_api::node_ssr::{SSR_ASSETS_KEY, SsrAssetsSource};
+    let host = [("ALLOW_REAL_CLIENTS", "1"), ("SITE_ORIGIN", "https://shrincs.review"), ("SITE_BUCKET", "shrincs-review-site-123456789012"), ("AWS_REGION", "us-east-1"),
+        ("AWS_METADATA_BASE", "http://169.254.169.254")];
+    let Some(SsrAssetsSource::Bucket(o)) = load(checkout(), &host).unwrap().outside.ssr_assets else { panic!("not the bucket") };
+    assert_eq!((o.base.host(), o.key.as_str(), o.key.as_str(), o.region.as_str()), ("shrincs-review-site-123456789012.s3.us-east-1.amazonaws.com".to_owned(), SSR_ASSETS_KEY, "site/data/ssr-assets.json", "us-east-1"));
+    assert!(matches!(o.keys, KeySource::Instance { .. }));
+    // With the NO_PROXY of the host (infra/modules/web-host/main.tf, local.no_proxy) the bucket is reached directly, through the
+    // gateway endpoint. The site's own name goes to the egress proxy, whose list for the API host does not have it.
+    use shrincs_api::http_client::proxy_for;
+    let proxy = "http://10.42.0.10:3128";
+    let no_proxy = "169.254.169.254,169.254.169.123,localhost,127.0.0.1,.s3.us-east-1.amazonaws.com,s3.us-east-1.amazonaws.com,s3.amazonaws.com,.s3.amazonaws.com,dynamodb.us-east-1.amazonaws.com";
+    let env: std::collections::HashMap<String, String> = [("HTTPS_PROXY", proxy), ("NO_PROXY", no_proxy)].map(|(k, v)| (k.to_owned(), v.to_owned())).into();
+    assert_eq!(proxy_for(&url::Url::parse(&o.base.at("/site/data/ssr-assets.json")).unwrap(), &env), None);
+    assert_eq!(proxy_for(&url::Url::parse("https://shrincs.review/data/ssr-assets.json").unwrap(), &env).as_deref(), Some(proxy));
+    let origin = load(checkout(), &host[..2]).unwrap().outside.ssr_assets;
+    assert!(matches!(origin, Some(SsrAssetsSource::Origin(b)) if b.host() == "shrincs.review"));
+    let off = [host.as_slice(), &[("SSR_ASSETS_POLL", "0")]].concat();
+    assert!(load(checkout(), &off).unwrap().outside.ssr_assets.is_none());
+    assert!(load(checkout(), &host[1..4]).unwrap().outside.ssr_assets.is_none(), "without ALLOW_REAL_CLIENTS=1");
+    for bad in ["shrincs.review.site", "Site", "-a-", "ab"] {
+        let more = [&host[..2], &[("SITE_BUCKET", bad)], &host[3..]].concat();
+        assert_eq!(error(load(checkout(), &more)), "invalid environment variable SITE_BUCKET", "{bad}");
+    }
+    assert_eq!(error(load(checkout(), &[&host[..3], &host[4..]].concat())), "missing required environment variable AWS_REGION");
+    assert_eq!(error(load(checkout(), &host[..4])), "missing required environment variable AWS_ACCESS_KEY_ID");
+}
+
 /// reqwest leaves out a proxy that it cannot read, and would connect directly.
 #[test]
 fn a_proxy_that_cannot_be_used_stops_the_start() {
@@ -138,6 +169,58 @@ fn links_do_not_lead_out_of_the_checkout() {
     // A limit that JSON cannot hold must not become "no limit".
     fs::write(tree.join("policy/rates.yaml"), "a: 1\nb: .inf\n").unwrap();
     assert_eq!(loader::load_policy(&tree).err().unwrap(), "policy/rates.yaml: .nan and .inf are not supported");
+}
+
+/// The content loader walks and reads records without a per-file realpath; a link must still not lead out of the checkout.
+#[test]
+fn walked_records_do_not_lead_out_of_the_checkout() {
+    let t = Temp::new();
+    let (tree, outside) = (t.join("tree"), t.join("outside"));
+    content_tree(&tree, None);
+    fs::create_dir_all(&outside).unwrap();
+    let record = |id: &str| format!("---\nid: {id}\ntype: task\ntitle: {id}\n---\nbody\n");
+    // (a) A task link to an outside file is no task.
+    let outside_task = outside.join("TASK-000009.md");
+    fs::write(&outside_task, record("TASK-000009")).unwrap();
+    symlink(&outside_task, tree.join("tasks/TASK-000009.md")).unwrap();
+    // (b) A finding dir link to an outside dir whose finding.md links back inside: its other dirs stay outside.
+    let d = outside.join("fnd");
+    fs::create_dir_all(d.join("reviews")).unwrap();
+    fs::create_dir_all(d.join("decisions")).unwrap();
+    fs::create_dir_all(d.join("evidence")).unwrap();
+    symlink(tree.join("findings/FND-000001/finding.md"), d.join("finding.md")).unwrap();
+    fs::write(d.join("reviews/REV-1.md"), record("REV-1")).unwrap();
+    fs::write(d.join("decisions/DEC-1.md"), record("DEC-1")).unwrap();
+    fs::write(d.join("evidence/poc.txt"), "outside").unwrap();
+    symlink(&d, tree.join("findings/FND-000002")).unwrap();
+    // (c) A real finding dir whose reviews link leads outside reads no reviews.
+    let c = tree.join("findings/FND-000003");
+    fs::create_dir_all(&c).unwrap();
+    fs::write(c.join("finding.md"), record("FND-000003")).unwrap();
+    let outside_reviews = outside.join("reviews");
+    fs::create_dir_all(&outside_reviews).unwrap();
+    fs::write(outside_reviews.join("REV-000001.md"), record("REV-000001")).unwrap();
+    symlink(&outside_reviews, c.join("reviews")).unwrap();
+    // (d) Links within the checkout are followed, and keep the link path as their display path.
+    let inside = tree.join("store/fnd");
+    fs::create_dir_all(inside.join("reviews")).unwrap();
+    fs::write(inside.join("finding.md"), record("FND-000004")).unwrap();
+    fs::write(inside.join("reviews/REV-000002.md"), record("REV-000002")).unwrap();
+    symlink(&inside, tree.join("findings/FND-000004")).unwrap();
+    symlink(tree.join("tasks/TASK-000001.md"), tree.join("tasks/TASK-000010.md")).unwrap();
+
+    let repo = loader::load_repo(&tree).unwrap();
+    let tasks: Vec<&str> = repo.tasks.iter().map(|r| r.path.as_str()).collect();
+    assert!(!tasks.contains(&"tasks/TASK-000009.md"), "{tasks:?}");
+    assert!(tasks.contains(&"tasks/TASK-000010.md"), "{tasks:?}");
+    let finding = |dir: &str| repo.findings.iter().find(|f| f.dir == dir).unwrap_or_else(|| panic!("{dir}"));
+    let b = finding("findings/FND-000002");
+    assert_eq!(b.dir, "findings/FND-000002");
+    assert!(b.reviews.is_empty() && b.decisions.is_empty() && b.evidence.is_empty(), "{b:?}");
+    let c = finding("findings/FND-000003");
+    assert!(c.reviews.is_empty(), "{:?}", c.reviews.iter().map(|r| &r.path).collect::<Vec<_>>());
+    let d = finding("findings/FND-000004");
+    assert_eq!(d.reviews.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), ["findings/FND-000004/reviews/REV-000002.md"]);
 }
 
 #[test]

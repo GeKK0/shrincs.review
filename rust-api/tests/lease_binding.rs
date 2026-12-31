@@ -549,8 +549,8 @@ fn review_eligibility_rejects_cluster_peers_holding_or_reviewing_the_subject() {
 fn review_record(id: &str, reviewer: i64, subject: &str) -> Arc<RecordFile> {
     Arc::new(RecordFile {
         path: format!("findings/FND-000001/reviews/{id}.md"),
-        data: json!({ "id": id, "type": "review", "subject": subject, "authors": [reviewer] }),
-        body: String::new(),
+        data: json!({ "id": id, "type": "review", "subject": subject, "authors": [reviewer] }).into(),
+        body: "".into(),
     })
 }
 
@@ -569,8 +569,8 @@ fn linked_accounts_exclude_later_linked_peer_reviews_of_the_same_subject() {
     }
     let finding = Arc::new(RecordFile {
         path: "findings/FND-000001/finding.md".into(),
-        data: json!({ "id": "FND-000001", "type": "finding", "authors": [9001] }),
-        body: String::new(),
+        data: json!({ "id": "FND-000001", "type": "finding", "authors": [9001] }).into(),
+        body: "".into(),
     });
     let repo = Arc::new(RepoContent {
         findings: vec![FindingBundle {

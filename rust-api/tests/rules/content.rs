@@ -23,7 +23,7 @@ pub fn compare(lines: &[Value]) -> Vec<String> {
 // into its slot instead of rebuilding the entire YAML object through Serde.
 fn record_value(record: Arc<RecordFile>) -> Value {
     let mut record = Arc::unwrap_or_clone(record);
-    let data = record.data.take();
+    let data = take(&mut record.data).to_value();
     let mut value = json!(record);
     *value.get_mut("data").unwrap() = data;
     value

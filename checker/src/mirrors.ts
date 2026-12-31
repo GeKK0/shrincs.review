@@ -63,6 +63,8 @@ export interface MirrorEntryConfig {
   pin_key: string;
   /** Optional additional pin keys whose findings also route to this mirror (e.g., `bip-impl`, `bip-vectors`, `bip`). */
   extra_pin_keys?: string[];
+  /** Optional explicit knowledge-graph target prefixes (e.g., `COD-hashstone-`, `IMP-hashstone-bitcoin`) owned by this mirror. */
+  target_prefixes?: string[];
   /** `"spec-only"` excludes findings targeting external implementations that only cite the spec as reference. */
   scope?: MirrorScope;
   /** `"curated"` lets the 6h sync Lambda reconcile/track while the proposal pipeline publishes consolidated Draft PRs & grouped Decision Issues. */
@@ -92,6 +94,9 @@ const SPEC_REFERENCE_PINS = new Set([
   "bip-vectors",
   "ext-bip363",
   "ext-hashstone-bips",
+  "ext-waystone-pr1-wayscript",
+  "ext-waystone-pr2-waystone",
+  "ext-waystone-pr3-secp521r1",
   "sa",
   "sa-lean-1",
   "sa-lean-2",
@@ -150,22 +155,38 @@ export function findingBelongsToMirror(
   if (mirror.scope === "spec-only") {
     if (EXTERNAL_IMPL_IN_SPEC_RE.test(headText)) return false;
     const allowedPins = new Set([...mKeys, ...SPEC_ANALYSIS_COMPANION_PINS]);
-    if (pins.some((k) => !allowedPins.has(k))) return false;
-    const hasExternalImplTarget = targets.some((t) => {
-      if (PIN_ID_PREFIX_RE.test(t)) return !allowedPins.has(t.replace(PIN_ID_PREFIX_RE, ""));
-      if (/^(?:IMP|COD)-/.test(t)) return !/^(?:IMP|COD)-(?:bip|sa)(?:-|$)/.test(t);
-      return false;
-    });
-    return !hasExternalImplTarget;
+    const hasSpecTarget = targets.some((t) => /^SPC-/.test(t));
+    const hasExternalPinTarget = targets.some(
+      (t) => PIN_ID_PREFIX_RE.test(t) && !allowedPins.has(t.replace(PIN_ID_PREFIX_RE, "")),
+    );
+    const hasExternalImplTarget = targets.some(
+      (t) => /^(?:IMP|COD)-/.test(t) && !/^(?:IMP|COD)-(?:bip|sa)(?:-|$)/.test(t),
+    );
+    if (hasExternalPinTarget) return false;
+    if (pins.some((k) => !allowedPins.has(k))) {
+      // Allow spec-targeted findings (e.g. `targets: [SPC-hashstone-p521-schnorr]`) that cite an external
+      // implementation pin solely as comparison evidence, provided zero external impl targets are named.
+      return hasSpecTarget && !hasExternalImplTarget;
+    }
+    if (hasExternalImplTarget) {
+      // Pure spec-pin findings with an explicit `SPC-*` target stay on the spec mirror even when a companion
+      // `COD-*`/`IMP-*` graph node is also tagged; without an `SPC-*` target, reject external impl findings.
+      return hasSpecTarget;
+    }
+    return true;
   }
 
   const nonSpecPins = pins.filter((k) => !SPEC_REFERENCE_PINS.has(k));
   if (nonSpecPins.length > 0 && nonSpecPins.every((k) => mKeys.has(k))) return true;
+  const targetPrefixes = mirror.target_prefixes ?? [];
   return targets.some((t) => {
     const cleanPin = t.replace(PIN_ID_PREFIX_RE, "");
     if (mKeys.has(cleanPin)) return true;
     for (const k of mKeys) {
       if (t === `IMP-${k}` || t === `COD-${k}` || t.startsWith(`COD-${k}-`)) return true;
+    }
+    for (const pre of targetPrefixes) {
+      if (pre.endsWith("-") ? t.startsWith(pre) : t === pre || t.startsWith(`${pre}-`)) return true;
     }
     return false;
   });
@@ -235,6 +256,9 @@ export function loadMirrorsConfig(root: string): MirrorsConfig | null {
           const extraPinKeys = Array.isArray(m.extra_pin_keys)
             ? m.extra_pin_keys.map(String).map((s) => s.trim()).filter(Boolean)
             : [];
+          const targetPrefixes = Array.isArray(m.target_prefixes)
+            ? m.target_prefixes.map(String).map((s) => s.trim()).filter(Boolean)
+            : [];
           const stackedPrs: MirrorStackedPrConfig[] = Array.isArray(m.stacked_prs)
             ? m.stacked_prs.map((sp) => ({
                 id: String(sp?.id ?? "").trim(),
@@ -252,6 +276,7 @@ export function loadMirrorsConfig(root: string): MirrorsConfig | null {
             key: String(m.key ?? ""),
             pin_key: String(m.pin_key ?? ""),
             ...(extraPinKeys.length > 0 ? { extra_pin_keys: extraPinKeys } : {}),
+            ...(targetPrefixes.length > 0 ? { target_prefixes: targetPrefixes } : {}),
             ...(m.scope === "spec-only" || m.scope === "impl" ? { scope: m.scope } : {}),
             ...(m.publish_mode === "curated" || m.publish_mode === "issues" ? { publish_mode: m.publish_mode } : {}),
             source_repo: String(m.source_repo ?? ""),
@@ -616,6 +641,9 @@ export function routeFindingToStackedPr(
     }
   }
 
+  const pinKeyMatches = (a: string, b: string): boolean =>
+    a === b || a.replace(/-r\d+$/, "") === b.replace(/-r\d+$/, "");
+
   const targets = (input.targets ?? []).map((t) => t.trim()).filter(Boolean);
   for (const t of targets) {
     const mPr = /(?:^|-)pr(\d+)(?:-|$)/i.exec(t);
@@ -632,9 +660,9 @@ export function routeFindingToStackedPr(
       }
     }
     const cleanPin = t.replace(PIN_ID_PREFIX_RE, "");
-    const byPinTarget = stack.find((pr) => pr.pin_key === cleanPin);
+    const byPinTarget = stack.find((pr) => pinKeyMatches(pr.pin_key, cleanPin));
     if (byPinTarget) {
-      const loc = relevantPins.find((p) => p.pinKey === cleanPin && p.path);
+      const loc = relevantPins.find((p) => pinKeyMatches(p.pinKey, cleanPin) && p.path);
       return {
         stackedPr: byPinTarget,
         reason: "target-id",
@@ -644,7 +672,7 @@ export function routeFindingToStackedPr(
   }
 
   for (const loc of relevantPins) {
-    const hit = stack.find((pr) => pr.pin_key === loc.pinKey);
+    const hit = stack.find((pr) => pinKeyMatches(pr.pin_key, loc.pinKey));
     if (hit) {
       return {
         stackedPr: hit,

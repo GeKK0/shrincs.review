@@ -253,12 +253,12 @@ variable "webhook_reserved_concurrency" {
 }
 
 variable "hygiene_reserved_concurrency" {
-  description = "Reserved concurrency of the hygiene Lambda; -1 = unreserved. A reservation is also a cap: the gate reached 188 concurrent runs on 2026-12-17, and the 400 account limit, the 100 AWS keeps unreserved and the other reservations leave no room for a cap that high. Set one only after the account limit is raised."
+  description = "Reserved concurrency of the hygiene Lambda, which is also its cap; -1 = unreserved. Capped at 20 on 2026-12-25 for cost: most of hygiene's GB-seconds are 200-400 s base-archive loads at 10 GB, and each extra warm instance adds its own loads. Raised to 50 on 2026-12-27 once warm instances stopped dying of Runtime.OutOfMemory (they now reuse their base for 10-20 runs): at 20 slots hygiene ran 1,100-1,750 times an hour against 2,000-3,000 events, its asynchronous events waited 142-160 minutes on average (AsyncEventAge), 600-1,300 an hour expired at the 6-hour limit, and merge-group gates arrived after GitHub's queue had timed them out. 50 leaves 108 of the account's 400 unreserved, above Lambda's floor of 100. Lower it again once the backlog has drained if cost matters more than gate latency."
   type        = number
-  default     = -1
+  default     = 50
   validation {
-    condition     = var.hygiene_reserved_concurrency == -1 || var.hygiene_reserved_concurrency >= 200
-    error_message = "hygiene_reserved_concurrency must be -1 (unreserved) or at least 200, above the gate's observed peak."
+    condition     = var.hygiene_reserved_concurrency == -1 || var.hygiene_reserved_concurrency >= 10
+    error_message = "hygiene_reserved_concurrency must be -1 (unreserved) or at least 10."
   }
 }
 
@@ -326,6 +326,16 @@ variable "train_verdict_memory_mb" {
   validation {
     condition     = var.train_verdict_memory_mb >= 1024 && var.train_verdict_memory_mb <= 10240
     error_message = "train_verdict_memory_mb must be between 1024 and 10240 MB."
+  }
+}
+
+variable "train_verdict_reserved_concurrency" {
+  description = "Reserved concurrency of the train-verdict Lambda. The train invokes it 4 chunks at a time (VERDICT_CONCURRENCY); without a reservation it shared the account's unreserved pool with hygiene and was throttled while hygiene re-gated a backlog, and a cycle pushed nothing (2026-12-24). -1: unreserved."
+  type        = number
+  default     = 8
+  validation {
+    condition     = var.train_verdict_reserved_concurrency == -1 || (var.train_verdict_reserved_concurrency >= 4 && var.train_verdict_reserved_concurrency <= 50)
+    error_message = "train_verdict_reserved_concurrency must be -1 or between 4 and 50."
   }
 }
 

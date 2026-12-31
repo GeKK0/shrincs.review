@@ -292,7 +292,7 @@ export function checkTitle(title: string, b: BranchInfo, opts: { taskKind?: Task
 /** REQ-711: branch, title prefix and form fields must agree on the task / lease / finding / review IDs. */
 export function checkPrNaming(branch: string, title: string, form: PrForm = {}, opts: { taskKind?: TaskKind } = {}): Issue[] {
   const b = parseBranch(branch);
-  if (!b) return [err("branch", "pr.branch", `branch ${branch} matches no row of the §7.2 naming table`)];
+  if (!b) return [err("branch", "pr.branch", `branch ${branch} matches no row of the naming table (protocol 6.4)`)];
   const out = checkTitle(title, b, { ...opts, subject: form.subject });
   const cmp = (field: keyof PrForm, want: string | undefined) => {
     const got = form[field];
@@ -745,6 +745,41 @@ export function checkWitnessManifests(
   return out;
 }
 
+/**
+ * Issue #123416: new graveyard records with `kind: failed-refutation` are only allowed for `refute-attempt` tasks
+ * (closing the payout loophole where a `lead-research` null-result claimed `failed-refutation` at 250 cp / 1000 cap).
+ */
+export function checkGraveyardFailedRefutationTaskKind(
+  branch: BranchInfo | undefined,
+  files: PrFile[],
+  contents: Record<string, string> | undefined,
+  taskKind: TaskKind | undefined,
+): Issue[] {
+  if (!contents || !taskKind || taskKind === "refute-attempt" || branch?.kind === "maintainer") return [];
+  const out: Issue[] = [];
+  for (const f of files) {
+    if (f.status !== "added" || !/^graveyard\/GRV-[^/]+\.md$/.test(f.path)) continue;
+    const text = contents[f.path];
+    if (text === undefined) continue;
+    let data: Record<string, unknown>;
+    try {
+      data = parseFrontMatter(text, f.path).data;
+    } catch {
+      continue;
+    }
+    if (data.kind === "failed-refutation") {
+      out.push(
+        err(
+          f.path,
+          "graveyard.failed-refutation-task-kind",
+          `graveyard records with kind: failed-refutation are only allowed for refute-attempt tasks (this task has kind ${taskKind}; use kind: null-result)`,
+        ),
+      );
+    }
+  }
+  return out;
+}
+
 /** All PR-level hygiene checks in one call. Content/schema checks run separately on the merged tree (validate.ts). */
 export function checkPr(input: PrInput, policy: Policy): PrCheckResult {
   const issues: Issue[] = [];
@@ -767,6 +802,7 @@ export function checkPr(input: PrInput, policy: Policy): PrCheckResult {
     issues.push(err("files", "paths.kind", "task kind unknown; cannot apply path rules"));
   }
   issues.push(...checkGraveyardTaskRequired(branch, files, input.contents));
+  issues.push(...checkGraveyardFailedRefutationTaskKind(branch, files, input.contents, input.taskKind));
   issues.push(...checkRecordTaskBinding(branch, files, input.contents, { taskTargets: input.taskTargets }));
   issues.push(...checkWitnessManifests(files, input.contents, { validPins: input.validPins, evidenceFiles: input.evidenceFiles }));
   return {

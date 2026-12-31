@@ -181,7 +181,7 @@ fn failure_line(source: &str, text: &str, request: Option<&str>) -> Option<Strin
     if let Some(seq) = seq {
         line.insert("seq".into(), seq.into());
     }
-    Some(format!("http.unexpected_failure {}", js::stringify(&line.into())))
+    Some(format!("http.unexpected_failure {}", js::stringify::<Value>(&line.into())))
 }
 pub fn log_failure(source: &str, text: &str) {
     if let Some(line) = failure_line(source, text, None) {

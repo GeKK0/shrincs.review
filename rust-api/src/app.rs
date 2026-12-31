@@ -155,11 +155,21 @@ impl App {
     pub fn answer_timed(self: &Arc<App>, Call { c, route, .. }: Call, db: Db) -> Reply {
         let started = std::time::Instant::now();
         let ctx = self.ctx(db);
-        let reply = {
+        let out = {
             let _current = http::Current::new(&c, route.method, route.path);
-            finish(&c, answer(&ctx, &c, route))
+            answer(&ctx, &c, route)
         };
-        crate::links::sync_after_write(&ctx);
+        let reply = if ctx.db.reacquire_timed_out() {
+            let (_, retry) = self.record_write_refusal_now(Some(crate::turns::class_of(route.method, route.path)), "regain");
+            refusal(&c, crate::turns::busy_with(retry).into())
+        } else {
+            let reply = finish(&c, out);
+            if is_internal_error_reply(&reply) {
+                self.record_write_internal_error();
+            }
+            crate::links::sync_after_write(&ctx);
+            reply
+        };
         let released = ctx.db.released_duration();
         drop(ctx);
         let held = started.elapsed().saturating_sub(released).as_millis() as u64;
@@ -317,12 +327,39 @@ pub fn refusal(c: &TaskRequest, e: Error) -> Reply {
     }
 }
 
+/// Whether a mutation route never calls an outbound service (safe to wrap in an outer SQLite transaction).
+/// `POST /api/v1/leases/:id/submissions` runs in `Class::Quick` for scheduling priority (#144676) but can call
+/// `pullReader` via `Db::released`, so it must not be wrapped in an outer transaction.
+fn calls_nobody(method: &str, path: &str) -> bool {
+    class_of(method, path) != Class::Other && !(method == "POST" && path == "/api/v1/leases/:id/submissions")
+}
+
+fn is_internal_error_reply(reply: &Reply) -> bool {
+    reply.status == 503
+        && serde_json::from_slice::<serde_json::Value>(&reply.body)
+            .ok()
+            .and_then(|v| v.get("reason")?.as_str().map(|r| r == "internal-error"))
+            .unwrap_or(false)
+}
+
+thread_local! {
+    static SAW_STILL_BUILDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn answer(ctx: &Ctx, c: &TaskRequest, route: &'static Route) -> Res<Reply> {
-    match route.kind {
+    let mcp = is_mcp(route);
+    if mcp {
+        SAW_STILL_BUILDING.set(false);
+    }
+    let out = match route.kind {
         Kind::Plain(handler) => handler(ctx, c),
         Kind::Cached(handler) => snapshot_cache(ctx, c, handler),
-        Kind::Mutation(access, command) => mutation_boundary::mutate(ctx, c, access, command, class_of(route.method, route.path) != Class::Other),
+        Kind::Mutation(access, command) => mutation_boundary::mutate(ctx, c, access, command, calls_nobody(route.method, route.path)),
+    };
+    if mcp && SAW_STILL_BUILDING.replace(false) {
+        ctx.app.record_mcp_still_building();
     }
+    out
 }
 
 fn finish(c: &TaskRequest, out: Res<Reply>) -> Reply {
@@ -508,11 +545,22 @@ pub fn cache_key(c: &TaskRequest) -> String {
     if parts.is_empty() { c.path.clone() } else { format!("{}?{}", c.path, parts.join("&")) }
 }
 
-// Keep the bounded public cache and its single-flight behaviour during a refusal burst.
-// An already cached green response must not mask the first `writes-overloaded`.
+// Keep the bounded public cache and its single-flight behaviour during degradation bursts.
+// An already cached green response must not mask write-overload, write internal-error, or MCP degradation
+// (#128844, #130237, #169297).
 fn public_cache_key(app: &App, c: &TaskRequest) -> String {
-    if c.path == "/api/v1/status" && let Some(since) = app.write_overload_since() {
-        return format!("/api/v1/status#overloaded-{since}");
+    if c.path == "/api/v1/status" {
+        let overload = app.write_overload_cache_tag();
+        let write_err = app.write_error_cache_tag();
+        let mcp = app.mcp_status_tag();
+        if overload.is_some() || write_err.is_some() || mcp.is_some() {
+            return format!(
+                "/api/v1/status#o={}&e={}&m={}",
+                overload.unwrap_or_default(),
+                write_err.unwrap_or_default(),
+                mcp.unwrap_or_default(),
+            );
+        }
     }
     cache_key(c)
 }
@@ -611,7 +659,8 @@ impl Drop for Landing<'_> {
 }
 
 /// For a request that has waited long enough for an answer that others make.
-fn still_building() -> ApiError {
+pub(crate) fn still_building() -> ApiError {
+    SAW_STILL_BUILDING.set(true);
     ApiError::new(Category::Unavailable, "still-building").retry(5.0)
 }
 
@@ -636,6 +685,24 @@ fn page_etag_path(path: &str) -> bool {
 
 /// A weak validator over the semantic JSON: `generated_at` changes on every refresh and is left out.
 fn semantic_etag(bytes: &[u8]) -> String {
+    match without_generated_at(bytes).filter(|_| !js::may_hold_halves(bytes)) {
+        Some(rest) => format!("W/\"{}\"", crate::util::hex(&Sha256::new().chain_update(b"{").chain_update(rest).finalize())),
+        None => parsed_etag(bytes),
+    }
+}
+
+/// What follows the first field of an answer, when that is `generated_at` as `Ctx::now_iso` gives it. The pages of
+/// tasks are written the same again after they were read, so they need not be read: the list of all tasks has 130 MB. (That is not
+/// so for JSON with a number as the name of a field, which JavaScript puts first, or with -0. These pages have neither; one that had
+/// would get another validator, as stable as this one.)
+fn without_generated_at(bytes: &[u8]) -> Option<&[u8]> {
+    let rest = bytes.strip_prefix(b"{\"generated_at\":\"")?;
+    let end = rest.iter().position(|b| !matches!(b, b'0'..=b'9' | b'-' | b':' | b'.' | b'T' | b'Z'))?;
+    let rest = rest[end..].strip_prefix(b"\"")?;
+    rest.strip_prefix(b",").or_else(|| (rest == b"}").then_some(rest))
+}
+
+fn parsed_etag(bytes: &[u8]) -> String {
     if let Some(serde_json::Value::Object(mut object)) = js::parse(&js::from_utf8(bytes)) {
         if object.shift_remove("generated_at").is_some() {
             use crate::js::Utf8 as _;
@@ -749,12 +816,21 @@ fn snapshot_cache(ctx: &Ctx, c: &TaskRequest, handler: Handler) -> Res<Reply> {
     if !r.encoded {
         return Ok(r);
     }
-    let gzip = if r.body.len() < GZIP_CACHE_MIN_BYTES { None } else { Some(snapshot_service::gzip(&r.body)?) };
-    let etag = (r.status == 200).then(|| {
-        if page_etag_path(&c.path) { Some(semantic_etag(r.body.as_ref())) }
+    let etag = || {
+        if r.status != 200 { None }
+        else if page_etag_path(&c.path) { Some(semantic_etag(r.body.as_ref())) }
         else if is_snapshot_path(&c.path) { Some(etag_for(r.body.as_ref())) }
         else { None }
-    }).flatten();
+    };
+    let (gzip, etag) = if r.body.len() < GZIP_CACHE_MIN_BYTES {
+        (None, etag())
+    } else {
+        std::thread::scope(|s| {
+            let other = std::thread::Builder::new().name("etag".into()).spawn_scoped(s, etag);
+            let gzip = snapshot_service::gzip(&r.body)?;
+            Ok::<_, Error>((Some(gzip), other.ok().and_then(|t| t.join().ok()).unwrap_or_else(etag)))
+        })?
+    };
     let r = CachedReply { status: r.status, body: r.body, gzip, etag };
     if c.path != "/api/v1/status" || key == public_cache_key(&ctx.app, c) {
         ctx.app.cache.lock().set(&key, r.clone(), ctx.now());
@@ -801,6 +877,25 @@ mod tests {
         assert_eq!(at("GET", "/api/v1/status/"), None);
         assert_eq!(at("GET", "/api/v1/Status"), None);
         assert_eq!(at("DELETE", "/auth/sessions/current"), one("/auth/sessions/:id", "current"));
+    }
+
+    #[test]
+    fn the_etag_of_a_page_is_that_of_its_json_without_the_time() {
+        use serde_json::json;
+        let now = "2026-12-28T10:34:06.123Z";
+        for (page, short) in [
+            (json!({ "generated_at": now, "tasks": [{ "a": 1.5e300, "b": 0, "c": "\u{2028} é \u{1}\"\\", "z": 1, "d": null }], "generated_at2": now }), true),
+            (json!({ "generated_at": now }), true),
+            (json!({ "generated_at": null, "total": 1 }), false),
+            (json!({ "generated_at": "a\"b", "total": 1 }), false),
+            (json!({ "total": 1, "generated_at": now }), false),
+            (json!({ "total": 1 }), false),
+            (json!([1]), false),
+        ] {
+            let bytes = js::stringify(&page).into_bytes();
+            assert_eq!(without_generated_at(&bytes).is_some(), short, "{page}");
+            assert_eq!(semantic_etag(&bytes), parsed_etag(&bytes), "{page}");
+        }
     }
 
     /// Twenty requests for one answer at once, and again after it is too old.

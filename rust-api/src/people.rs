@@ -38,6 +38,7 @@ const PASSIVE_ORIGIN_CREDIT_EVENT: &str = "misalignment-finding-origin-credit";
 /// (issue #36401). Their ledger sequence ranges and posting times are immutable: the ledger is append-only.
 const TEMPORARY_BOOT_SEQ: std::ops::RangeInclusive<i64> = 145_826..=155_593;
 const TEMPORARY_SYNC_SEQ: std::ops::RangeInclusive<i64> = 156_850..=166_654;
+use crate::checker::points::{RECONCILE_ADJUST_EVENT, is_reversal_event};
 pub use crate::checker::points::REVERSAL_EVENT;
 
 pub fn person_row(ctx: &Ctx, id: i64) -> Res<Option<PersonRow>> {
@@ -221,8 +222,32 @@ struct TierLedgerCache(Mutex<HashMap<i64, LedgerProjection>>);
 
 fn compute_ledger_part(entries: &[LedgerInputRow]) -> (ProjectInputs, Option<String>) {
     let distinct_days = |at: &mut dyn Iterator<Item = &String>| at.map(|a| js::parse_date(a).map(utc_day).unwrap_or_default()).collect::<FxHashSet<_>>().len() as f64;
-    let reversed: FxHashSet<i64> = entries.iter().filter_map(|e| e.reverses).collect();
-    let accepted: Vec<&LedgerInputRow> = entries.iter().filter(|e| ACCEPTED_EVENTS.contains(&e.event.as_str()) && e.centipoints > 0.0 && !reversed.contains(&e.seq)).collect();
+    let by_seq: FxHashMap<i64, &LedgerInputRow> = entries.iter().map(|e| (e.seq, e)).collect();
+    let original = |e: &LedgerInputRow| e.reverses.and_then(|s| by_seq.get(&s).copied());
+    fn key(e: &LedgerInputRow) -> (&str, &str) {
+        (&e.event, &e.subject)
+    }
+    // Exclude an entry from accepted/decided counts when reversed by a true `reversal`, or when a `reconcile-adjust`
+    // is followed by a later non-reversal replacement entry of the same `(event, subject)` key (preventing
+    // double-counting on repricing). A lone `reconcile-adjust` with no replacement means the outcome still stands
+    // (e.g., repriced to 0 under a daily cap or policy exclusion) and must keep counting (#132901).
+    let mut latest_non_reversal: FxHashMap<(&str, &str), i64> = FxHashMap::default();
+    for e in entries.iter().filter(|e| !is_reversal_event(&e.event) && e.reverses.is_none()) {
+        let v = latest_non_reversal.entry(key(e)).or_insert(-1);
+        *v = e.seq.max(*v);
+    }
+    let mut excluded: FxHashSet<i64> = FxHashSet::default();
+    for e in entries {
+        let Some(target) = e.reverses else { continue };
+        if e.event == RECONCILE_ADJUST_EVENT {
+            if let Some(orig) = original(e) && latest_non_reversal.get(&key(orig)).is_some_and(|&last| last > e.seq) {
+                excluded.insert(target);
+            }
+        } else {
+            excluded.insert(target);
+        }
+    }
+    let accepted: Vec<&LedgerInputRow> = entries.iter().filter(|e| ACCEPTED_EVENTS.contains(&e.event.as_str()) && e.centipoints > 0.0 && !excluded.contains(&e.seq)).collect();
     // Only a `reversal` of a positive credit counts: a decided outcome changed and the credit no longer stands. A
     // `reconcile-adjust` (an amount the reconcile changed, including to 0 under a daily cap) never counts, a positive
     // `reversal` refunding an overturned penalty (e.g. reversing `review-mismatched`, issue #37226) never counts, and
@@ -230,11 +255,6 @@ fn compute_ledger_part(entries: &[LedgerInputRow]) -> (ProjectInputs, Option<Str
     // written before `reconcile-adjust` existed or from stale-boot settlements, issue #36323). A reversal of passive
     // `misalignment-finding-origin-credit` cancels derivative credit on someone else's finding, not own-work fault, so it
     // never counts either (issue #54627). ADR 4004 amendment of 2026-12-12.
-    let by_seq: FxHashMap<i64, &LedgerInputRow> = entries.iter().map(|e| (e.seq, e)).collect();
-    let original = |e: &LedgerInputRow| e.reverses.and_then(|s| by_seq.get(&s).copied());
-    fn key(e: &LedgerInputRow) -> (&str, &str) {
-        (&e.event, &e.subject)
-    }
     let mut first_credit: FxHashMap<(&str, &str), i64> = FxHashMap::default();
     let mut last_credit: FxHashMap<(&str, &str), i64> = FxHashMap::default();
     for e in entries.iter().filter(|e| e.centipoints > 0.0 && e.reverses.is_none()) {
@@ -297,8 +317,8 @@ fn compute_ledger_part(entries: &[LedgerInputRow]) -> (ProjectInputs, Option<Str
         accepted_distinct_days: distinct_days(&mut accepted.iter().map(|e| &e.at)),
         matched_reviews: 0.0, matched_distinct_days: 0.0, match_rate: 0.0, independence_violations: 0.0,
         centipoints: entries.iter().map(|e| e.centipoints).sum(),
-        findings_refuted: entries.iter().filter(|e| e.event == "finding-refuted" && !reversed.contains(&e.seq)).count() as f64,
-        findings_accepted: entries.iter().filter(|e| e.event == "finding-accepted" && !reversed.contains(&e.seq)).count() as f64,
+        findings_refuted: entries.iter().filter(|e| e.event == "finding-refuted" && !excluded.contains(&e.seq)).count() as f64,
+        findings_accepted: entries.iter().filter(|e| e.event == "finding-accepted" && !excluded.contains(&e.seq)).count() as f64,
         ..ProjectInputs::default()
     }, latest_credit_reversal_at)
 }

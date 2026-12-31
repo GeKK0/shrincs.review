@@ -133,8 +133,6 @@ locals {
   ))
 
   user_data = templatefile("${path.module}/cloud-init.yaml.tftpl", {
-    region                 = var.region
-    log_group_name         = aws_cloudwatch_log_group.api.name
     proxy_url              = var.proxy_url
     no_proxy               = local.no_proxy
     packages               = var.api_apt_packages
@@ -828,10 +826,24 @@ resource "aws_wafv2_web_acl" "site" {
             count {}
           }
         }
-        # Markdown drafts in MCP validate_draft and bug-report JSON bodies legitimately quote `../` include paths (#102577);
-        # count here so `block-generic-lfi-body-non-markdown` (priority 35) blocks everywhere else.
+        # Markdown drafts in MCP validate_draft, bug reports, questions, and lease notes legitimately quote `../`
+        # include paths (#102577), angle-bracket code/script tags (#217973, #124078), HTML error bodies (#133362),
+        # and upstream URLs (#150425, #190631); count here so the scoped rules below (priorities 35-36) keep blocking
+        # everywhere outside those JSON text-payload endpoints.
         rule_action_override {
           name = "GenericLFI_BODY"
+          action_to_use {
+            count {}
+          }
+        }
+        rule_action_override {
+          name = "CrossSiteScripting_BODY"
+          action_to_use {
+            count {}
+          }
+        }
+        rule_action_override {
+          name = "GenericRFI_BODY"
           action_to_use {
             count {}
           }
@@ -878,7 +890,7 @@ resource "aws_wafv2_web_acl" "site" {
                 }
                 statement {
                   regex_match_statement {
-                    regex_string = "^/api/v1/(?:mcp|reports/[a-z-]+)$"
+                    regex_string = "^/api/v1/(?:mcp|reports/[a-z-]+|questions|leases/LSE-[0-9]+/(?:notes|release))$"
                     field_to_match {
                       uri_path {}
                     }
@@ -897,6 +909,72 @@ resource "aws_wafv2_web_acl" "site" {
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "${var.name_prefix}-waf-generic-lfi-body"
+      sampled_requests_enabled   = true
+    }
+  }
+
+  rule {
+    name     = "block-xss-rfi-body-non-markdown"
+    priority = 36
+    action {
+      block {}
+    }
+    statement {
+      and_statement {
+        statement {
+          or_statement {
+            statement {
+              label_match_statement {
+                scope = "LABEL"
+                key   = "awswaf:managed:aws:core-rule-set:CrossSiteScripting_Body"
+              }
+            }
+            statement {
+              label_match_statement {
+                scope = "LABEL"
+                key   = "awswaf:managed:aws:core-rule-set:GenericRFI_Body"
+              }
+            }
+          }
+        }
+        statement {
+          not_statement {
+            statement {
+              and_statement {
+                statement {
+                  byte_match_statement {
+                    search_string         = "POST"
+                    positional_constraint = "EXACTLY"
+                    field_to_match {
+                      method {}
+                    }
+                    text_transformation {
+                      priority = 0
+                      type     = "NONE"
+                    }
+                  }
+                }
+                statement {
+                  regex_match_statement {
+                    regex_string = "^/api/v1/(?:mcp|reports/[a-z-]+|questions|leases/LSE-[0-9]+/(?:notes|release))$"
+                    field_to_match {
+                      uri_path {}
+                    }
+                    text_transformation {
+                      priority = 0
+                      type     = "NONE"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "${var.name_prefix}-waf-xss-rfi-body"
       sampled_requests_enabled   = true
     }
   }
@@ -1633,11 +1711,36 @@ data "aws_iam_policy_document" "api" {
     actions   = ["s3:PutObject"]
     resources = ["${aws_s3_bucket.site.arn}/data/api/*.json", "${aws_s3_bucket.site.arn}/data/api-manifest.json"]
   }
-  # Keep the API host's `data/api/*.json` wildcard out of the merge-train's status prefix.
+  # Export GC (hostctl gcExports): delete content-addressed exports no recent manifest names. On 2026-12-25 nothing
+  # deleted them and data/api/ held 232 GB, growing about 40 GB/day. The listing only covers the data/api/ "folder".
+  statement {
+    sid       = "ApiDataExportGc"
+    actions   = ["s3:DeleteObject"]
+    resources = ["${aws_s3_bucket.site.arn}/data/api/*.json"]
+  }
+  statement {
+    sid       = "ApiDataExportList"
+    actions   = ["s3:ListBucket"]
+    resources = [aws_s3_bucket.site.arn]
+    condition {
+      test     = "StringEquals"
+      variable = "s3:prefix"
+      values   = ["data/api/"]
+    }
+  }
+  # The stylesheet manifest of /node/ pages (ADR 0050; rust-api/src/node_ssr.rs), read every 60 s through the S3 gateway
+  # endpoint. The egress proxy does not let the API host reach the site's own name, so it cannot read the manifest there.
+  # One public object, read only.
+  statement {
+    sid       = "SsrAssetsRead"
+    actions   = ["s3:GetObject"]
+    resources = ["${aws_s3_bucket.site.arn}/site/data/ssr-assets.json"]
+  }
+  # Keep the API host's `data/api/*.json` wildcards out of the merge-train's status prefix.
   statement {
     sid       = "DenyMergeTrainStatusOverwrite"
     effect    = "Deny"
-    actions   = ["s3:PutObject"]
+    actions   = ["s3:PutObject", "s3:DeleteObject"]
     resources = ["${aws_s3_bucket.site.arn}/data/api/merge-train/*"]
   }
   statement {

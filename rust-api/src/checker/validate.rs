@@ -1,6 +1,10 @@
 //! The rules on single records that the MCP tool `validate_draft` uses. Mirrors the helpers of checker/src/validate.ts.
 //! Not ported: `validateContent` and the checks over the whole repository, which are the gate's.
-use super::plain_writing::is_date;
+use super::{
+    issues::{Issue, err},
+    plain_writing::is_date,
+};
+pub use super::pr::check_graveyard_failed_refutation_task_kind;
 use crate::js;
 use indexmap::IndexSet;
 use regex::Regex;
@@ -67,4 +71,56 @@ pub fn prefix_of_record_id(id: &str) -> &str {
 /// The number at the end of an ID, or the largest one.
 pub fn seq_of_record_id(id: &str) -> f64 {
     id.rsplit_once('-').map(|(_, n)| n).filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).and_then(|n| n.parse().ok()).unwrap_or(9_007_199_254_740_991.0)
+}
+
+/// Emit `schema.date-future` when a new submission's `created` or `updated` date exceeds the UTC `submission_date`
+/// (`YYYY-MM-DD`; issue #186095). Mirrors `checkRecordFutureDates` in `checker/src/validate.ts`.
+pub fn check_future_dates(path: &str, data: &Value, submission_date: &str) -> Vec<Issue> {
+    if !is_date(submission_date) {
+        return vec![];
+    }
+    let submission_day = &submission_date[..10];
+    let mut out = vec![];
+    for field in ["created", "updated"] {
+        let Some(raw) = data.get(field).and_then(Value::as_str) else { continue };
+        let day: Option<String> = if raw.len() == 10 && is_date(raw) {
+            Some(raw.to_owned())
+        } else if raw.len() > 10 && is_date(raw) && raw.as_bytes()[10] == b'T' {
+            Some(js::parse_date(raw).map_or_else(|| raw[..10].to_owned(), |ms| js::iso(ms)[..10].to_owned()))
+        } else {
+            None
+        };
+        if let Some(d) = day && d.as_str() > submission_day {
+            out.push(err(
+                path,
+                "schema.date-future",
+                format!("{field} ({raw}) is in the future relative to UTC submission date {submission_day}"),
+            ));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn future_created_and_updated_dates_emit_schema_date_future() {
+        let path = "findings/FND-099999/finding.md";
+        let today = "2026-12-27";
+
+        assert!(check_future_dates(path, &json!({ "created": "2026-12-27", "updated": "2026-12-27" }), today).is_empty());
+        assert!(check_future_dates(path, &json!({ "created": "2026-12-26T23:59:59Z", "updated": "2026-12-27T12:00:00Z" }), today).is_empty());
+        // Local offset that converts to 2026-12-27 UTC is valid.
+        assert!(check_future_dates(path, &json!({ "created": "2026-12-28T01:00:00+02:00" }), today).is_empty());
+
+        let future_created = check_future_dates(path, &json!({ "created": "2026-12-28", "updated": "2026-12-27" }), today);
+        assert_eq!(future_created.iter().map(|i| i.rule.as_str()).collect::<Vec<_>>(), vec!["schema.date-future"]);
+        assert!(future_created[0].message.contains("created"));
+
+        let future_both = check_future_dates(path, &json!({ "created": "2026-12-28T00:00:01Z", "updated": "2026-12-29" }), today);
+        assert_eq!(future_both.iter().map(|i| i.rule.as_str()).collect::<Vec<_>>(), vec!["schema.date-future", "schema.date-future"]);
+    }
 }
